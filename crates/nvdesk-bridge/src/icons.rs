@@ -1,0 +1,856 @@
+//! Desktop-icon visibility: `WM_COMMAND 0x7402` to SHELLDLL_DefView (the
+//! "View → Show desktop icons" toggle) with the SysListView32/FolderView
+//! fallback the report recommends (iconHider/IconSwitch approach).
+
+#![cfg(windows)]
+
+use anyhow::{Context, Result};
+use std::ffi::c_void;
+
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, HANDLE, HWND, LPARAM, POINT, RECT, WPARAM,
+};
+use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
+use windows_sys::Win32::System::Diagnostics::Debug::{ReadProcessMemory, WriteProcessMemory};
+use windows_sys::Win32::System::Memory::{
+    VirtualAllocEx, VirtualFreeEx, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
+};
+use windows_sys::Win32::System::Threading::{
+    OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_VM_OPERATION, PROCESS_VM_READ,
+    PROCESS_VM_WRITE,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    FindWindowExW, FindWindowW, GetClientRect, GetWindowLongPtrW, GetWindowThreadProcessId,
+    IsWindowVisible, SendMessageTimeoutW, SMTO_ABORTIFHUNG, SW_HIDE, SW_SHOW,
+};
+
+const WM_COMMAND: u32 = 0x0111;
+const ID_TOGGLE_DESKTOP_ICONS: usize = 0x7402;
+
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// The top-level window owning SHELLDLL_DefView (Progman, or a WorkerW on
+/// some builds). Does NOT send 0x052C — pure read.
+fn shell_host() -> Option<HWND> {
+    unsafe {
+        let progman_class = wide("Progman");
+        let progman = FindWindowW(progman_class.as_ptr(), std::ptr::null());
+        if !progman.is_null() {
+            let def_class = wide("SHELLDLL_DefView");
+            let def = FindWindowExW(progman, std::ptr::null_mut(), def_class.as_ptr(), std::ptr::null());
+            if !def.is_null() {
+                return Some(progman);
+            }
+        }
+        // Fallback: scan top-level windows for one that owns DefView.
+        struct Ctx {
+            found: HWND,
+        }
+        unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> i32 {
+            let ctx = &mut *(lparam as *mut Ctx);
+            let def_class = wide("SHELLDLL_DefView");
+            if !FindWindowExW(hwnd, std::ptr::null_mut(), def_class.as_ptr(), std::ptr::null())
+                .is_null()
+            {
+                ctx.found = hwnd;
+                return 0;
+            }
+            1
+        }
+        let mut ctx = Ctx {
+            found: std::ptr::null_mut(),
+        };
+        windows_sys::Win32::UI::WindowsAndMessaging::EnumWindows(
+            Some(cb),
+            &mut ctx as *mut Ctx as LPARAM,
+        );
+        (!ctx.found.is_null()).then_some(ctx.found)
+    }
+}
+
+/// The icons list view: `host → SHELLDLL_DefView → SysListView32("FolderView")`.
+fn icon_list() -> Option<HWND> {
+    let host = shell_host()?;
+    unsafe {
+        let def_class = wide("SHELLDLL_DefView");
+        let def = FindWindowExW(host, std::ptr::null_mut(), def_class.as_ptr(), std::ptr::null());
+        if def.is_null() {
+            return None;
+        }
+        let list_class = wide("SysListView32");
+        let list_name = wide("FolderView");
+        let list = FindWindowExW(def, std::ptr::null_mut(), list_class.as_ptr(), list_name.as_ptr());
+        (!list.is_null()).then_some(list)
+    }
+}
+
+/// Current desktop-icon visibility; `true` when icons are shown (or unknown).
+pub fn icons_visible() -> bool {
+    match icon_list() {
+        Some(list) => unsafe { IsWindowVisible(list) != 0 },
+        None => true,
+    }
+}
+
+/// Set icon visibility to an absolute state (only toggles when needed).
+pub fn set_icons_visible(visible: bool) -> Result<()> {
+    let host = shell_host().context("no shell host (SHELLDLL_DefView) found")?;
+    let current = icons_visible();
+    if current == visible {
+        return Ok(());
+    }
+    let mut result: usize = 0;
+    unsafe {
+        let ok = SendMessageTimeoutW(
+            host,
+            WM_COMMAND,
+            ID_TOGGLE_DESKTOP_ICONS as WPARAM,
+            0,
+            SMTO_ABORTIFHUNG,
+            1000,
+            &mut result,
+        );
+        if ok == 0 {
+            anyhow::bail!("SendMessageTimeoutW(0x7402) timed out");
+        }
+    }
+    Ok(())
+}
+
+/// Fallback for builds where 0x7402 is a no-op: show/hide the list view itself.
+pub fn set_icons_visible_hardway(visible: bool) -> Result<()> {
+    let list = icon_list().context("no desktop icon list view found")?;
+    unsafe {
+        windows_sys::Win32::UI::WindowsAndMessaging::ShowWindow(
+            list,
+            if visible { SW_SHOW } else { SW_HIDE },
+        );
+    }
+    Ok(())
+}
+
+/// Toggle; returns the resulting visibility.
+pub fn toggle_icons() -> Result<bool> {
+    let target = !icons_visible();
+    set_icons_visible(target)?;
+    if icons_visible() != target {
+        set_icons_visible_hardway(target)?;
+    }
+    Ok(icons_visible())
+}
+
+// --- grid tidy (v0.5 subset: snap-to-grid + restore, no drag orchestration) --
+
+const LVM_FIRST: u32 = 0x1000;
+const LVM_GETITEMCOUNT: u32 = LVM_FIRST + 4;
+const LVM_SETITEMPOSITION: u32 = LVM_FIRST + 15;
+const LVM_GETITEMPOSITION: u32 = LVM_FIRST + 16;
+const LVM_SETITEMPOSITION32: u32 = LVM_FIRST + 49;
+const LVM_GETITEMSPACING: u32 = LVM_FIRST + 51;
+/// LVM_GETITEMTEXTW — reads one item's label through a remote LVITEMW whose
+/// pszText points at a remote UTF-16 buffer.
+const LVM_GETITEMTEXTW: u32 = LVM_FIRST + 115;
+const LVIF_TEXT: u32 = 0x0001;
+/// LVS_AUTOARRANGE — Explorer re-snaps every position itself, so manual
+/// placement is a silent no-op and tidying is unnecessary.
+const LVS_AUTOARRANGE: i32 = 0x0100;
+const GWL_STYLE: i32 = -16;
+const SMTO_ABORTIFHUNG_TIMEOUT_MS: u32 = 1000;
+
+/// Cross-process LVITEMW (x64, 88 bytes — layout asserted below).
+#[repr(C)]
+struct LVITEMW {
+    mask: u32,
+    i_item: i32,
+    i_sub_item: i32,
+    state: u32,
+    state_mask: u32,
+    psz_text: *mut u16,
+    cch_text_max: i32,
+    i_image: i32,
+    l_param: isize,
+    i_indent: i32,
+    i_group_id: i32,
+    c_columns: u32,
+    pu_columns: *mut i32,
+    pi_col_fmt: *mut i32,
+    i_group: *mut i32,
+}
+const _: () = assert!(size_of::<LVITEMW>() == 88);
+
+/// One saved icon position (list-view index + position at snapshot time).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct IconPosition {
+    index: i32,
+    x: i32,
+    y: i32,
+}
+
+/// What a tidy pass did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TidyReport {
+    /// Icons seen in the desktop list view.
+    pub total: usize,
+    /// Icons whose snapped position differs from where they were.
+    pub moved: usize,
+    /// Grid dimensions used (columns, rows).
+    pub grid: (usize, usize),
+}
+
+fn list_message(hwnd: HWND, msg: u32, wparam: usize, lparam: isize) -> isize {
+    let mut result: usize = 0;
+    unsafe {
+        SendMessageTimeoutW(
+            hwnd,
+            msg,
+            wparam,
+            lparam,
+            SMTO_ABORTIFHUNG,
+            SMTO_ABORTIFHUNG_TIMEOUT_MS,
+            &mut result,
+        );
+    }
+    result as isize
+}
+
+/// `true` when the message was actually delivered (not timed out / aborted).
+fn list_message_delivered(hwnd: HWND, msg: u32, wparam: usize, lparam: isize) -> bool {
+    let mut result: usize = 0;
+    unsafe {
+        SendMessageTimeoutW(
+            hwnd,
+            msg,
+            wparam,
+            lparam,
+            SMTO_ABORTIFHUNG,
+            SMTO_ABORTIFHUNG_TIMEOUT_MS,
+            &mut result,
+        ) != 0
+    }
+}
+
+/// The explorer process that owns `hwnd`, opened for cross-process ListView
+/// reads (LVM_GETITEMPOSITION writes the POINT through a remote buffer;
+/// LVM_GETITEMTEXTW writes through a remote LVITEMW + UTF-16 text buffer).
+struct RemoteProcess {
+    process: HANDLE,
+    buffer: *mut c_void,
+    /// remote staging: [0..88) = LVITEMW, [128..) = label text buffer
+    text_buf: *mut c_void,
+}
+
+const TEXT_BUF_SIZE: usize = 2048;
+const TEXT_AREA_OFFSET: usize = 128;
+const TEXT_MAX_CHARS: i32 = ((TEXT_BUF_SIZE - TEXT_AREA_OFFSET) / 2 - 1) as i32;
+
+impl RemoteProcess {
+    fn for_window(hwnd: HWND) -> Result<Self> {
+        unsafe {
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid == 0 {
+                anyhow::bail!("no pid for the icon list view");
+            }
+            let process = OpenProcess(
+                PROCESS_QUERY_INFORMATION | PROCESS_VM_OPERATION | PROCESS_VM_READ | PROCESS_VM_WRITE,
+                0,
+                pid,
+            );
+            if process.is_null() {
+                anyhow::bail!("OpenProcess(explorer) failed win32={}", GetLastError());
+            }
+            let buffer = VirtualAllocEx(
+                process,
+                std::ptr::null(),
+                8,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            );
+            if buffer.is_null() {
+                CloseHandle(process);
+                anyhow::bail!("VirtualAllocEx failed");
+            }
+            let text_buf = VirtualAllocEx(
+                process,
+                std::ptr::null(),
+                TEXT_BUF_SIZE,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            );
+            if text_buf.is_null() {
+                VirtualFreeEx(process, buffer, 0, MEM_RELEASE);
+                CloseHandle(process);
+                anyhow::bail!("VirtualAllocEx(text) failed");
+            }
+            Ok(Self { process, buffer, text_buf })
+        }
+    }
+
+    /// One icon's label (Explorer shows files without extension by default).
+    fn get_item_text(&self, list: HWND, index: i32) -> Result<String> {
+        unsafe {
+            let item = LVITEMW {
+                mask: LVIF_TEXT,
+                i_item: index,
+                i_sub_item: 0,
+                state: 0,
+                state_mask: 0,
+                psz_text: self.text_buf.add(TEXT_AREA_OFFSET) as *mut u16,
+                cch_text_max: TEXT_MAX_CHARS,
+                i_image: 0,
+                l_param: 0,
+                i_indent: 0,
+                i_group_id: 0,
+                c_columns: 0,
+                pu_columns: std::ptr::null_mut(),
+                pi_col_fmt: std::ptr::null_mut(),
+                i_group: std::ptr::null_mut(),
+            };
+            if WriteProcessMemory(
+                self.process,
+                self.text_buf,
+                (&item as *const LVITEMW) as *const c_void,
+                size_of::<LVITEMW>(),
+                std::ptr::null_mut(),
+            ) == 0
+            {
+                anyhow::bail!("WriteProcessMemory(LVITEMW) failed win32={}", GetLastError());
+            }
+            list_message(list, LVM_GETITEMTEXTW, index as usize, self.text_buf as isize);
+            let mut raw = vec![0u8; TEXT_BUF_SIZE - TEXT_AREA_OFFSET];
+            if ReadProcessMemory(
+                self.process,
+                self.text_buf.add(TEXT_AREA_OFFSET),
+                raw.as_mut_ptr() as *mut c_void,
+                raw.len(),
+                std::ptr::null_mut(),
+            ) == 0
+            {
+                anyhow::bail!("ReadProcessMemory(text) failed");
+            }
+            let units: Vec<u16> = raw
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .take_while(|&u| u != 0)
+                .collect();
+            Ok(String::from_utf16_lossy(&units))
+        }
+    }
+
+    /// Send the message and read back the 8-byte struct the remote side wrote
+    /// through the shared buffer.
+    fn get_position(&self, list: HWND, index: i32) -> Result<(i32, i32)> {
+        unsafe {
+            list_message(list, LVM_GETITEMPOSITION, index as usize, self.buffer as isize);
+            let mut raw = [0u8; 8];
+            if ReadProcessMemory(
+                self.process,
+                self.buffer,
+                raw.as_mut_ptr() as *mut c_void,
+                8,
+                std::ptr::null_mut(),
+            ) == 0
+            {
+                anyhow::bail!("ReadProcessMemory failed");
+            }
+            let x = i32::from_le_bytes(raw[0..4].try_into()?);
+            let y = i32::from_le_bytes(raw[4..8].try_into()?);
+            Ok((x, y))
+        }
+    }
+
+    /// Move one icon. Returns the position read back afterwards; `changed`
+    /// tells whether the move took at all. Explorer may snap coordinates onto
+    /// its own grid origin, so the caller compares against the read-back, not
+    /// against the request.
+    fn set_position(&self, list: HWND, index: i32, x: i32, y: i32) -> Result<((i32, i32), bool)> {
+        let before = self.get_position(list, index)?;
+        if before == (x, y) {
+            return Ok((before, false));
+        }
+        let packed = (((y as u32) & 0xFFFF) << 16 | (x as u32) & 0xFFFF) as isize;
+        list_message_delivered(list, LVM_SETITEMPOSITION, index as usize, packed);
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        let after = self.get_position(list, index)?;
+        if after != before {
+            return Ok((after, true));
+        }
+        unsafe {
+            let point = [x, y];
+            if WriteProcessMemory(
+                self.process,
+                self.buffer,
+                point.as_ptr() as *const c_void,
+                8,
+                std::ptr::null_mut(),
+            ) == 0
+            {
+                anyhow::bail!("WriteProcessMemory failed win32={}", GetLastError());
+            }
+        }
+        list_message_delivered(list, LVM_SETITEMPOSITION32, index as usize, self.buffer as isize);
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        let after = self.get_position(list, index)?;
+        if after != before {
+            return Ok((after, true));
+        }
+        // Explorer snapped it back where it was — treat as settled, not fatal.
+        Ok((before, false))
+    }
+}
+
+impl Drop for RemoteProcess {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.buffer.is_null() {
+                VirtualFreeEx(self.process, self.buffer, 0, MEM_RELEASE);
+            }
+            if !self.text_buf.is_null() {
+                VirtualFreeEx(self.process, self.text_buf, 0, MEM_RELEASE);
+            }
+            if !self.process.is_null() {
+                CloseHandle(self.process);
+            }
+        }
+    }
+}
+
+/// Snapshot file: one `index x y` line per icon, written before a tidy so
+/// `restore_icons` can put everything back.
+fn snapshot_path() -> std::path::PathBuf {
+    let base = std::env::var("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| std::path::PathBuf::from("."));
+    let dir = base.join("nvdesk");
+    let _ = std::fs::create_dir_all(&dir);
+    dir.join("icon-positions.txt")
+}
+
+fn save_snapshot(positions: &[IconPosition]) -> Result<()> {
+    let mut body = String::new();
+    for p in positions {
+        body.push_str(&format!("{} {} {}\n", p.index, p.x, p.y));
+    }
+    let path = snapshot_path();
+    // Keep one generation of the previous layout: a tidy overwrites the
+    // snapshot, and the previous file is the only way back if the tidy is
+    // regretted (restore always targets the newest snapshot).
+    if path.exists() {
+        let mut backup = path.clone();
+        backup.set_file_name("icon-positions.prev.txt");
+        let _ = std::fs::copy(&path, &backup);
+    }
+    std::fs::write(&path, body).context("writing icon position snapshot")
+}
+
+fn load_snapshot() -> Result<Vec<IconPosition>> {
+    let raw = std::fs::read_to_string(snapshot_path()).context("no icon position snapshot")?;
+    let mut positions = Vec::new();
+    for line in raw.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(index), Some(x), Some(y)) = (parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
+        if let (Ok(index), Ok(x), Ok(y)) = (index.parse(), x.parse(), y.parse()) {
+            positions.push(IconPosition { index, x, y });
+        }
+    }
+    if positions.is_empty() {
+        anyhow::bail!("snapshot is empty");
+    }
+    Ok(positions)
+}
+
+/// The grid slot order, persisted across tidy passes: Explorer snaps moves
+/// onto its own label-aware grid, so re-sorting from snapped positions on a
+/// second pass would reshuffle the slots forever. One icon index per line,
+/// line k = slot k.
+fn order_path() -> std::path::PathBuf {
+    let mut path = snapshot_path();
+    path.set_file_name("icon-order.txt");
+    path
+}
+
+fn load_order(count: usize) -> Option<Vec<i32>> {
+    let raw = std::fs::read_to_string(order_path()).ok()?;
+    let indices: Vec<i32> = raw
+        .lines()
+        .filter_map(|line| line.trim().parse().ok())
+        .collect();
+    let unique = indices.len() == count
+        && {
+            let mut seen = indices.clone();
+            seen.sort_unstable();
+            seen.dedup();
+            seen.len() == count
+        }
+        && indices.iter().all(|i| (0..count as i32).contains(i));
+    unique.then_some(indices)
+}
+
+fn save_order(indices: &[i32]) -> Result<()> {
+    let mut body = String::new();
+    for index in indices {
+        body.push_str(&format!("{index}\n"));
+    }
+    std::fs::write(order_path(), body).context("writing icon order journal")
+}
+
+/// Raw look at the first `n` icon positions (probe/diagnostics only).
+pub fn peek_positions(n: usize) -> Result<Vec<(i32, i32)>> {
+    let list = icon_list().context("no desktop icon list view found")?;
+    let remote = RemoteProcess::for_window(list)?;
+    let mut out = Vec::new();
+    for i in 0..n as i32 {
+        out.push(remote.get_position(list, i)?);
+    }
+    Ok(out)
+}
+
+/// Icon spacing (cx, cy) and the list-view client rect — diagnostics.
+pub fn peek_metrics() -> Result<(i32, i32, i32, i32)> {
+    let list = icon_list().context("no desktop icon list view found")?;
+    let spacing = list_message(list, LVM_GETITEMSPACING, 0, 0);
+    let mut client = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    unsafe {
+        GetClientRect(list, &mut client);
+    }
+    Ok((
+        (spacing & 0xFFFF) as i32,
+        ((spacing >> 16) & 0xFFFF) as i32,
+        client.right,
+        client.bottom,
+    ))
+}
+
+/// Try LVM_ARRANGE(LVA_SNAPTOGRID) and report a few positions before/after.
+/// Probe/diagnostics only.
+pub fn diagnose_arrange() -> Result<String> {
+    const LVM_ARRANGE: u32 = LVM_FIRST + 22;
+    const LVA_SNAPTOGRID: isize = 5;
+    let list = icon_list().context("no desktop icon list view found")?;
+    let remote = RemoteProcess::for_window(list)?;
+    let before: Vec<(i32, i32)> = (0..5)
+        .map(|i| remote.get_position(list, i))
+        .collect::<Result<_>>()?;
+    let delivered = list_message_delivered(list, LVM_ARRANGE, 0, LVA_SNAPTOGRID);
+    std::thread::sleep(std::time::Duration::from_millis(600));
+    let after: Vec<(i32, i32)> = (0..5)
+        .map(|i| remote.get_position(list, i))
+        .collect::<Result<_>>()?;
+    Ok(format!("delivered={delivered} before={before:?} after={after:?}"))
+}
+
+/// Derive the desktop's own grid origin: the modal residue of every icon
+/// position modulo the cell size. Icons on an "align to grid" desktop sit on
+/// a lattice whose origin is NOT (0,0), and Explorer accepts exact lattice
+/// targets while snapping off-lattice ones unpredictably.
+fn derive_lattice(positions: &[IconPosition], cell_w: i32, cell_h: i32) -> (i32, i32) {
+    let mut xs = vec![0i32; cell_w as usize];
+    let mut ys = vec![0i32; cell_h as usize];
+    let xs_len = xs.len();
+    let ys_len = ys.len();
+    for p in positions {
+        xs[(p.x.rem_euclid(cell_w) as usize) % xs_len] += 1;
+        ys[(p.y.rem_euclid(cell_h) as usize) % ys_len] += 1;
+    }
+    let x0 = xs
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, n)| **n)
+        .map(|(i, _)| i as i32)
+        .unwrap_or(0);
+    let y0 = ys
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, n)| **n)
+        .map(|(i, _)| i as i32)
+        .unwrap_or(0);
+    (x0, y0)
+}
+
+/// Snap every desktop icon onto the spacing grid (column-major, preserving
+/// the current visual order). The pre-tidy layout is saved for
+/// `restore_icons`. Icons stay on the primary desktop area — no drag
+/// orchestration, no grouping (report §Lattice stays out of scope here).
+pub fn tidy_icons() -> Result<TidyReport> {
+    let list = icon_list().context("no desktop icon list view found")?;
+    let style = unsafe { GetWindowLongPtrW(list, GWL_STYLE) } as i32;
+    if style & LVS_AUTOARRANGE != 0 {
+        anyhow::bail!("auto-arrange is enabled (icons are already gridded)");
+    }
+    let count = list_message(list, LVM_GETITEMCOUNT, 0, 0);
+    if count <= 0 {
+        anyhow::bail!("desktop icon list reports {count} items");
+    }
+    let spacing = list_message(list, LVM_GETITEMSPACING, 0, 0);
+    let cell_w = (spacing & 0xFFFF) as i32;
+    let cell_h = ((spacing >> 16) & 0xFFFF) as i32;
+    if !(8..=512).contains(&cell_w) || !(8..=512).contains(&cell_h) {
+        anyhow::bail!("implausible icon spacing {cell_w}x{cell_h}");
+    }
+
+    let remote = RemoteProcess::for_window(list)?;
+    let mut positions = Vec::with_capacity(count as usize);
+    for i in 0..count {
+        let (x, y) = remote.get_position(list, i as i32)?;
+        positions.push(IconPosition { index: i as i32, x, y });
+    }
+    save_snapshot(&positions)?;
+
+    // Visual order: top-to-bottom, left-to-right; the grid is filled
+    // column-major like Explorer's own auto-arrange. A persisted order (from
+    // an earlier tidy of the same icon set) is reused so repeated tidies
+    // converge instead of reshuffling.
+    let order_indices: Vec<i32> = match load_order(count as usize) {
+        Some(order) => order,
+        None => {
+            let mut sorted = positions.clone();
+            sorted.sort_by_key(|p| (p.y, p.x));
+            let indices: Vec<i32> = sorted.iter().map(|p| p.index).collect();
+            save_order(&indices)?;
+            indices
+        }
+    };
+
+    let mut client = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    unsafe {
+        if GetClientRect(list, &mut client) == 0 {
+            anyhow::bail!("GetClientRect(icon list) failed");
+        }
+    }
+    let client_w = (client.right - client.left).max(cell_w);
+    let client_h = (client.bottom - client.top).max(cell_h);
+    let (origin_x, origin_y) = derive_lattice(&positions, cell_w, cell_h);
+    let cols = (((client_w - origin_x) / cell_w).max(0) + 1) as usize;
+    let rows = (((client_h - origin_y) / cell_h).max(0) + 1) as usize;
+    if cols.saturating_mul(rows) < positions.len() {
+        anyhow::bail!("grid {cols}x{rows} is too small for {} icons", positions.len());
+    }
+
+    // Lattice targets are accepted verbatim by Explorer (see derive_lattice),
+    // so an icon already on its slot is settled (a second tidy is a no-op).
+    let mut moved = 0usize;
+    let mut stuck = 0usize;
+    for (k, &icon_index) in order_indices.iter().enumerate() {
+        let item = &positions[icon_index as usize];
+        let col = (k / rows) as i32;
+        let row = (k % rows) as i32;
+        let gx = origin_x + col * cell_w;
+        let gy = origin_y + row * cell_h;
+        if (item.x, item.y) == (gx, gy) {
+            continue; // exactly on its slot
+        }
+        match remote.set_position(list, item.index, gx, gy) {
+            Ok((after, changed)) => {
+                if after == (gx, gy) || !changed {
+                    if !changed {
+                        stuck += 1;
+                    } else {
+                        moved += 1;
+                    }
+                } else {
+                    moved += 1;
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    if stuck > positions.len() / 2 {
+        anyhow::bail!("desktop refused most position changes ({stuck} stuck)");
+    }
+    Ok(TidyReport { total: positions.len(), moved, grid: (cols, rows) })
+}
+
+/// Put every icon back where `tidy_icons` found it. Requires the icon count
+/// to be unchanged since the snapshot.
+pub fn restore_icons() -> Result<usize> {
+    let list = icon_list().context("no desktop icon list view found")?;
+    let count = list_message(list, LVM_GETITEMCOUNT, 0, 0);
+    let snapshot = load_snapshot()?;
+    if count != snapshot.len() as isize {
+        anyhow::bail!(
+            "icon count changed since the snapshot (now {count}, snapshot {})",
+            snapshot.len()
+        );
+    }
+    let remote = RemoteProcess::for_window(list)?;
+    for p in &snapshot {
+        let (actual, _changed) = remote.set_position(list, p.index, p.x, p.y)?;
+        if actual != (p.x, p.y) {
+            // Snap may keep it one cell off; re-issue once.
+            remote.set_position(list, p.index, p.x, p.y)?;
+        }
+    }
+    // Positions are back to the pre-tidy layout; the slot order journal is
+    // stale for a fresh sort but harmless to keep — drop it so the next tidy
+    // re-derives the order from where the icons actually are.
+    let _ = std::fs::remove_file(order_path());
+    Ok(snapshot.len())
+}
+
+// --- organizer support: one-sweep snapshot + a moving handle -----------------
+
+/// One desktop icon as the organizer sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DesktopIcon {
+    /// SysListView32 item index (stable for the sweep).
+    pub index: i32,
+    /// Position in list-view CLIENT coordinates.
+    pub x: i32,
+    pub y: i32,
+    /// Label as Explorer renders it (files: usually without extension).
+    pub label: String,
+}
+
+/// Everything one organizer pass needs from the icon list view, gathered in a
+/// single cross-process sweep.
+#[derive(Debug, Clone)]
+pub struct IconSnapshot {
+    pub icons: Vec<DesktopIcon>,
+    /// Explorer's label-aware icon cell spacing (LVM_GETITEMSPACING).
+    pub spacing: (i32, i32),
+    /// Modal lattice origin in client coords (see derive_lattice) — slot
+    /// targets must sit exactly on this lattice or Explorer mangles them.
+    pub lattice: (i32, i32),
+    /// List-view client size (spans the whole desktop).
+    pub client: (i32, i32),
+    /// Where client (0,0) sits in SCREEN coordinates — converts panel rects
+    /// for a background window.
+    pub client_origin_screen: (i32, i32),
+}
+
+/// One-sweep snapshot: count, positions, labels, spacing, lattice, geometry.
+///
+/// Spacing candidates: LVM_GETITEMSPACING wParam 0 = small-icon spacing,
+/// 1 = normal. The desktop's ACTIVE grid matches either depending on view
+/// mode / Windows build (measured: 150x244 then 75x103 on the same machine),
+/// and targeting the wrong one gets every move unpredictably re-snapped.
+/// Pick the candidate whose lattice explains the most current positions.
+pub fn snapshot_icons() -> Result<IconSnapshot> {
+    let list = icon_list().context("no desktop icon list view found")?;
+    let style = unsafe { GetWindowLongPtrW(list, GWL_STYLE) } as i32;
+    if style & LVS_AUTOARRANGE != 0 {
+        anyhow::bail!("auto-arrange is enabled (Explorer owns the grid)");
+    }
+    let count = list_message(list, LVM_GETITEMCOUNT, 0, 0);
+    if count <= 0 {
+        anyhow::bail!("desktop icon list reports {count} items");
+    }
+
+    let raw_small = list_message(list, LVM_GETITEMSPACING, 0, 0);
+    let raw_normal = list_message(list, LVM_GETITEMSPACING, 1, 0);
+    let mut deduped: Vec<(i32, i32)> = Vec::new();
+    for raw in [raw_small, raw_normal] {
+        let w = (raw & 0xFFFF) as i32;
+        let h = ((raw >> 16) & 0xFFFF) as i32;
+        if (8..=512).contains(&w) && (8..=512).contains(&h) && !deduped.contains(&(w, h)) {
+            deduped.push((w, h));
+        }
+    }
+    if deduped.is_empty() {
+        anyhow::bail!("implausible icon spacing from LVM_GETITEMSPACING");
+    }
+
+    let remote = RemoteProcess::for_window(list)?;
+    let mut icons = Vec::with_capacity(count as usize);
+    let mut positions = Vec::with_capacity(count as usize);
+    for i in 0..count as i32 {
+        let (x, y) = remote.get_position(list, i)?;
+        let label = remote.get_item_text(list, i)?;
+        positions.push(IconPosition { index: i, x, y });
+        icons.push(DesktopIcon { index: i, x, y, label });
+    }
+
+    // spacing + lattice by best on-lattice hit count across candidates
+    let mut best: Option<((i32, i32), (i32, i32), usize)> = None;
+    for &(w, h) in &deduped {
+        let lattice = derive_lattice(&positions, w, h);
+        let hits = positions
+            .iter()
+            .filter(|p| (p.x - lattice.0) % w == 0 && (p.y - lattice.1) % h == 0)
+            .count();
+        let better = match &best {
+            Some((_, _, best_hits)) => hits > *best_hits,
+            None => true,
+        };
+        if better {
+            best = Some(((w, h), lattice, hits));
+        }
+    }
+    let Some((spacing, lattice, _hits)) = best else {
+        anyhow::bail!("no usable icon spacing candidate");
+    };
+
+    let mut client = RECT::default();
+    unsafe { GetClientRect(list, &mut client) };
+    let mut pt = windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
+    unsafe { ClientToScreen(list, &mut pt) };
+    Ok(IconSnapshot {
+        icons,
+        spacing,
+        lattice,
+        client: (client.right, client.bottom),
+        client_origin_screen: (pt.x, pt.y),
+    })
+}
+
+/// Persistent moving handle for one organizer pass (one remote allocation set
+/// for the whole sweep instead of per-icon).
+pub struct IconMover {
+    list: HWND,
+    remote: RemoteProcess,
+}
+
+/// Save the CURRENT icon positions as the restore point (same file the grid
+/// tidy uses, so `restore_icons` covers organizer moves too).
+pub fn save_restore_point() -> Result<usize> {
+    let list = icon_list().context("no desktop icon list view found")?;
+    let count = list_message(list, LVM_GETITEMCOUNT, 0, 0);
+    if count <= 0 {
+        anyhow::bail!("desktop icon list reports {count} items");
+    }
+    let remote = RemoteProcess::for_window(list)?;
+    let mut positions = Vec::with_capacity(count as usize);
+    for i in 0..count as i32 {
+        let (x, y) = remote.get_position(list, i)?;
+        positions.push(IconPosition { index: i, x, y });
+    }
+    save_snapshot(&positions)?;
+    Ok(positions.len())
+}
+
+impl IconMover {
+    pub fn open() -> Result<Self> {
+        let list = icon_list().context("no desktop icon list view found")?;
+        Ok(Self { list, remote: RemoteProcess::for_window(list)? })
+    }
+
+    /// Move one icon; returns the position Explorer accepted (read back).
+    pub fn move_icon(&self, index: i32, x: i32, y: i32) -> Result<(i32, i32)> {
+        self.remote.set_position(self.list, index, x, y).map(|(pos, _)| pos)
+    }
+}
+
+#[allow(dead_code)]
+fn _unused(_: *mut c_void) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // These touch the real desktop; run with `cargo test -- --ignored`.
+    #[test]
+    #[ignore]
+    fn toggle_roundtrip() {
+        let before = icons_visible();
+        toggle_icons().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert_ne!(icons_visible(), before);
+        toggle_icons().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert_eq!(icons_visible(), before);
+    }
+}

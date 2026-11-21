@@ -1,0 +1,151 @@
+import { LineEdit } from "std-widgets.slint";
+
+// One display's wallpaper, placed at the position it covers on the virtual
+// desktop. The coordinates are the window's own (logical) pixels, so the
+// tiles line up with the physical displays the window spans.
+export struct WallpaperTile {
+    image: image,
+    x: length,
+    y: length,
+    width: length,
+    height: length,
+}
+
+export component AmbientScreen inherits Window {
+    title: "";
+    no-frame: true;
+    always-on-top: true;
+    background: #10151c;
+
+    // The wallpaper of every display, in virtual-desktop order.
+    in property <[WallpaperTile]> wallpaper-tiles;
+    // The input panel is sized for the invoking display and positioned at
+    // that display's center, even when the wallpaper overlay spans monitors.
+    in property <length> panel-x: (root.width - 900px) / 2;
+    in property <length> panel-y: (root.height - 620px) / 2;
+    in property <length> panel-width: 900px;
+    in property <length> panel-height: 620px;
+    in property <length> input-x: 108px;
+    in property <length> input-width: 684px;
+    // The scratch text. It never leaves this component: it is not written to
+    // the config, the state file, the log or the daemon socket, and it is
+    // wiped when the overlay closes.
+    in-out property <string> temporary-text: "";
+    // The system clock, formatted with the user's own locale.
+    in property <string> clock-text: "";
+    in property <string> date-text: "";
+    callback exit-requested();
+
+    // The input box takes the keyboard focus as soon as the overlay opens, so
+    // the user can type right away.
+    forward-focus: input-line;
+
+    for tile in root.wallpaper-tiles: Image {
+        source: tile.image;
+        x: tile.x;
+        y: tile.y;
+        width: tile.width;
+        height: tile.height;
+        // "Fill" is how the engine applies wallpapers, so the overlay crops
+        // the picture the same way the desktop does.
+        image-fit: cover;
+    }
+
+    panel := Rectangle {
+        x: 0;
+        y: 0;
+        width: 100%;
+        height: 100%;
+        background: #080b10;
+        opacity: 0.35;
+    }
+
+    Rectangle {
+        x: root.panel-x;
+        y: root.panel-y;
+        width: root.panel-width;
+        height: root.panel-height;
+        background: #171b22e8;
+        border-radius: 18px;
+
+        // The clock sits where Windows puts it: above the input, centered.
+        clock := Text {
+            text: root.clock-text;
+            x: 0;
+            y: root.panel-height * 0.16;
+            width: 100%;
+            horizontal-alignment: center;
+            color: #f4f6fa;
+            font-size: 92px;
+            font-weight: 600;
+        }
+
+        Text {
+            text: root.date-text;
+            x: 0;
+            y: clock.y + clock.height + 14px;
+            width: 100%;
+            horizontal-alignment: center;
+            color: #dfe4ec;
+            font-size: 26px;
+        }
+
+        // A focus scope around the panel catches Escape wherever the focus
+        // is. It does not take the focus on click, so clicking the input box
+        // still focuses the input box.
+        FocusScope {
+            x: 0;
+            y: 0;
+            width: 100%;
+            height: 100%;
+            focus-on-click: false;
+            // The capture phase runs before the focused element sees the
+            // key, so Escape is caught even while the input box has the
+            // focus and swallows it.
+            capture-key-pressed(event) => {
+                if (event.text == Key.Escape) {
+                    root.temporary-text = "";
+                    root.exit-requested();
+                    accept
+                }
+                reject
+            }
+            key-pressed(event) => {
+                if (event.text == Key.Escape) {
+                    root.temporary-text = "";
+                    root.exit-requested();
+                    accept
+                }
+                reject
+            }
+
+            input-line := LineEdit {
+                x: root.input-x;
+                y: root.panel-height * 0.45;
+                width: root.input-width;
+                height: 64px;
+                text: root.temporary-text;
+                font-size: 22px;
+                // Masked like a real lock screen: what is typed is never
+                // shown on screen, so a stray keystroke cannot leak.
+                input-type: password;
+                placeholder-text: "";
+                edited(text) => {
+                    root.temporary-text = text;
+                }
+            }
+        }
+
+        // The one place the overlay says what it is: Escape leaves, and this
+        // never locks the session.
+        Text {
+            text: "按 Esc 退出 · 仿锁屏保活，不锁定会话";
+            x: 0;
+            y: root.panel-height - 58px;
+            width: 100%;
+            horizontal-alignment: center;
+            color: #98a2b3;
+            font-size: 17px;
+        }
+    }
+}
