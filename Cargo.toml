@@ -1,0 +1,14 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/aura-core",
+    "crates/aura",
+    "crates/aura-ui",
+    "crates/nvdesk-bridge",
+]
+
+# Release profile shared by the daemon and the window process.
+[profile.release]
+strip = true    # Automatically strip symbols from the binary.
+opt-level = 3
+lto = true

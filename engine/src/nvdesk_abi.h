@@ -1,0 +1,111 @@
+// nvdesk ABI v5 — the single source of truth for the engine's named-pipe protocol.
+// Mirrored byte-for-byte by crates/nvdesk-bridge/src/abi.rs (asserted at compile time).
+//
+// Rules (see docs/adr/0001-architecture.md):
+//   * All structs are POD, fixed-size, stdcall-neutral, no std types cross the boundary.
+//   * Strings are UTF-16, fixed length, NUL-terminated when shorter than the field.
+//   * Lyrics are fed per line (not per frame) — cross-process bandwidth stays < 1 KB/s.
+//   * Organizer boxes are streamed as BEGIN → META* → ITEM* → COMMIT chunks
+//     (same framing rationale as lyrics: one variable-length list, fixed-size frames).
+#pragma once
+
+#include <cstdint>
+
+#define NVDESK_ABI_VERSION 5
+
+typedef enum NvCmdType {
+    NV_SET_MEDIA = 1,     // path = media file (utf-16). Empty path = hide/detach content,
+                          // UNLESS flags has NV_SET_MEDIA_FLAGS_DEMO (then empty = demo gradient).
+                          // a[0] = loop (0/1), a[1] = muted (0/1), a[2] = volume permille (0..1000)
+    NV_PAUSE = 2,
+    NV_RESUME = 3,
+    NV_SET_VOLUME = 4,    // a[0] = permille 0..1000
+    NV_WIDGET_UPSERT = 5, // a[0] = widget kind (0 = clock, 1 = lyrics, 2 = text), a[1] = enabled,
+                          // a[2] = align, a[3] = reserved; rgba = font scale ppm (1000 = 1.0x)
+    NV_LYRIC_FEED = 6,    // path = current lyric line (utf-16), a[0] = fade-in ms
+    NV_LYRIC_NEXT = 7,    // path = next lyric line (utf-16, drawn dim under current)
+    NV_LYRIC_CLEAR = 8,
+    NV_REHOOK = 9,        // force a desktop re-mount
+    NV_QUERY_STATS = 10,  // engine answers with one NvStats
+    NV_EXIT = 11,
+    NV_TEXT_FEED = 12,    // path = text-widget content (utf-16, \n = line break). Empty = clear.
+                          // a[0] = widget kind the content belongs to (NV_WIDGET_TEXT by default).
+    NV_BOX_BEGIN = 13,    // organizer batch start: a[0] = total box count, a[1] = batch serial
+    NV_BOX_META = 14,     // one box header: path = title, monitor = anchor display, a[0..3] =
+                          // x,y,w,h (monitor-local physical px), reserved = box index,
+                          // rgba = accent ARGB (0 = engine default style)
+    NV_BOX_ITEM = 15,     // one file entry: path = full file path, a[0] = box index,
+                          // a[1] = item index inside the box
+    NV_BOX_COMMIT = 16,   // end of batch: atomically swap the staged boxes into the live set
+    NV_BOX_HOVER = 17,    // pointer feedback: a[0] = box index, a[1] = item index,
+                          // a[1] < 0 clears the highlight
+} NvCmdType;
+
+typedef enum NvWidgetKind {
+    NV_WIDGET_CLOCK = 0,
+    NV_WIDGET_LYRICS = 1,
+    NV_WIDGET_TEXT = 2,   // generic text widget slot 0 (weather / RSS headlines / …)
+    NV_WIDGET_SYSMON = 3, // generic text widget slot 1 (CPU / RAM monitor)
+    NV_WIDGET_NOTE = 4,   // generic text widget slot 2 (sticky note)
+} NvWidgetKind;
+
+typedef enum NvAlign {
+    NV_ALIGN_BOTTOM_CENTER = 0,
+    NV_ALIGN_TOP_LEFT = 1,
+    NV_ALIGN_TOP_CENTER = 2,
+    NV_ALIGN_TOP_RIGHT = 3,
+    NV_ALIGN_BOTTOM_LEFT = 4,
+    NV_ALIGN_BOTTOM_RIGHT = 5,
+} NvAlign;
+
+typedef enum NvTopology {
+    NV_TOPOLOGY_CLASSIC = 0,  // WorkerW behind SHELLDLL_DefView (Win10 .. Win11 23H2)
+    NV_TOPOLOGY_LAYERED = 1,  // raised desktop, layered child under Progman (Win11 24H2+)
+    NV_TOPOLOGY_NONE = 2,
+} NvTopology;
+
+// Pause reasons bitmask (NvStats::paused)
+#define NV_PAUSE_FULLSCREEN 0x01
+#define NV_PAUSE_LOCK       0x02
+#define NV_PAUSE_MONITOROFF 0x04
+#define NV_PAUSE_BATTERY    0x08
+#define NV_PAUSE_REMOTE     0x10
+#define NV_PAUSE_HIDDEN     0x20  // NV_SET_MEDIA with empty path (another mode owns the desktop)
+#define NV_PAUSE_NOMEDIA    0x40
+#define NV_PAUSE_MANUAL     0x80  // NV_PAUSE command from the shell
+
+// NV_SET_MEDIA flags
+#define NV_SET_MEDIA_FLAGS_DEMO 0x01  // empty path = demo gradient (not detach)
+
+typedef struct NvCmd {
+    uint32_t ver;
+    uint32_t type;        // NvCmdType
+    uint32_t monitor;     // reserved (0 = all)
+    uint32_t flags;
+    wchar_t  path[260];
+    int32_t  a[4];
+    uint32_t rgba;
+    uint32_t reserved;
+} NvCmd;                  // 560 bytes
+
+typedef enum NvMediaKind {
+    NV_MEDIA_NONE = 0,
+    NV_MEDIA_VIDEO = 1,
+    NV_MEDIA_IMAGE = 2,
+    NV_MEDIA_GIF = 3,
+    NV_MEDIA_DEMO = 4,
+} NvMediaKind;
+
+typedef struct NvStats {
+    uint32_t ver;
+    uint32_t hooked;       // 0/1 — window is parented under the desktop host
+    uint32_t topology;     // NvTopology
+    uint32_t fps;          // presents in the last second
+    uint64_t frames;       // total presents
+    uint32_t dropped;
+    uint32_t paused;       // NV_PAUSE_* bitmask
+    uint32_t priv_mb;      // private bytes / 1MB
+    uint32_t cpu_permille; // cpu % * 10 over the last second
+    uint32_t media_kind;   // NvMediaKind
+    wchar_t  decoder[64];  // "mf" / "wic" / "demo"
+} NvStats;                 // 192 bytes (8-byte aligned via the u64)

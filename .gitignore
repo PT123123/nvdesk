@@ -1,0 +1,19 @@
+dist/
+/aura.hcl
+.workbuddy/
+__pycache__/
+/shaders/**/target
+/shaders/*.spv
+/shaders/**/Cargo.lock
+/target
+ui/node_modules/
+ui/.tanstack/
+ui/dist/
+target-workshop-rebuild/
+
+# nvdesk local additions
+build/
+*.log
+.env
+.env.*
+.zcode/
