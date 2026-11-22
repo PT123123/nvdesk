@@ -93,6 +93,26 @@ pub fn shell_available() -> bool {
     shell_host().is_some()
 }
 
+/// Resurrect a missing Explorer shell (desktop + taskbar). Windows normally
+/// restarts explorer after a crash, but 25H2 can be left with only a
+/// folder-host `explorer.exe /factory,...` process while Progman and
+/// Shell_TrayWnd are gone — the whole screen stays black until a new
+/// explorer.exe is launched (verified on this machine).
+pub fn ensure_shell_running(timeout: std::time::Duration) -> bool {
+    if shell_available() {
+        return true;
+    }
+    let _ = std::process::Command::new("explorer.exe").spawn();
+    let deadline = std::time::Instant::now() + timeout;
+    while std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        if shell_available() {
+            return true;
+        }
+    }
+    false
+}
+
 /// Current desktop-icon visibility; `true` when icons are shown (or unknown).
 pub fn icons_visible() -> bool {
     match icon_list() {

@@ -1157,6 +1157,7 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                 break;
             }
             _ = monitor_poll.tick() => {
+                shell_watchdog_tick();
                 organizer_watchdog_tick();
                 let current = aura_core::wallpaper::monitor_keys_for(&*backend);
                 if current != known_monitors {
@@ -2324,6 +2325,37 @@ fn organizer_watchdog_tick() {
             nvdesk_bridge::boxbg::reassert(&panels);
         })
         .expect("spawn organize watchdog thread");
+}
+
+/// Shell watchdog (2s tick, rate-limited to one revive attempt per 15s):
+/// when Explorer's desktop shell disappears, the whole screen (desktop +
+/// taskbar) goes black. Relaunching explorer.exe restores it; without this
+/// the daemon would just keep painting wallpaper into a dead shell.
+#[cfg(windows)]
+fn shell_watchdog_tick() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static LAST_ATTEMPT_MS: AtomicU64 = AtomicU64::new(0);
+    if nvdesk_bridge::icons::shell_available() {
+        return;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    if now.saturating_sub(LAST_ATTEMPT_MS.load(Ordering::Relaxed)) < 15_000 {
+        return;
+    }
+    LAST_ATTEMPT_MS.store(now, Ordering::Relaxed);
+    std::thread::Builder::new()
+        .name("nvdesk-shell-revive".into())
+        .spawn(|| {
+            if nvdesk_bridge::icons::ensure_shell_running(std::time::Duration::from_secs(8)) {
+                warn!("Explorer desktop shell was missing; explorer.exe relaunched");
+            } else {
+                warn!("Explorer desktop shell is missing and could not be relaunched");
+            }
+        })
+        .ok();
 }
 
 fn log_config_warnings(warnings: &[ConfigWarning]) {
