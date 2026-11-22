@@ -52,7 +52,7 @@ const RADIUS: i32 = 18;
 struct PaintInfo {
     origin: (i32, i32),
     panels: Vec<(i32, i32, i32, i32)>, // window-relative rects
-    titles: Vec<String>,
+    titles: Vec<Option<String>>,       // None = no room for the title strip
 }
 
 static PAINT_STATE: Mutex<Option<PaintInfo>> = Mutex::new(None);
@@ -200,7 +200,10 @@ fn show_on_worker(state: &mut Option<HWND>, panels: &[Panel]) -> Result<()> {
                     )
                 })
                 .collect(),
-            titles: panels.iter().map(|p| p.title.clone()).collect(),
+            titles: panels
+                .iter()
+                .map(|p| p.show_title.then(|| p.title.clone()))
+                .collect(),
         };
         *PAINT_STATE.lock().unwrap_or_else(|e| e.into_inner()) = Some(info);
     }
@@ -279,13 +282,15 @@ unsafe fn paint_from_state(hwnd: HWND, hdc: HDC) {
             FrameRgn(hdc, rgn, border, 2, 2);
             DeleteObject(rgn);
         }
+        let Some(title) = info.titles.get(i).and_then(|t| t.clone()) else {
+            continue; // panel was clipped to the monitor top: no title room
+        };
         let mut rc = RECT {
             left: rel.0 + 14,
             top: rel.1 + 10,
             right: rel.2 - 14,
             bottom: rel.1 + 10 + 30,
         };
-        let title = info.titles.get(i).cloned().unwrap_or_default();
         let label: Vec<u16> = title.encode_utf16().collect();
         DrawTextW(hdc, label.as_ptr(), label.len() as i32, &mut rc, 0x20 | 0x4); // SINGLELINE | VCENTER
     }

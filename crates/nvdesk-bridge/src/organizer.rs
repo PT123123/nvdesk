@@ -175,6 +175,9 @@ pub struct Panel {
     pub slots_client: Vec<(i32, i32)>,
     /// Labels assigned in slot order (diagnostics/journal).
     pub labels: Vec<String>,
+    /// False when the measured panel had to be clipped to the monitor top —
+    /// there is no room for the title strip above the icons.
+    pub show_title: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -249,6 +252,7 @@ fn compute_panels(
                 rect_screen: (0, 0, 0, 0),
                 slots_client: slots,
                 labels: chunk.to_vec(),
+                show_title: true,
             };
             panel.rect_client = (
                 slot_x(c0) - PANEL_PAD_X,
@@ -390,6 +394,7 @@ pub fn arrange(monitor: u32) -> Result<OrganizeOutput> {
 
     let mut mover = IconMover::open()?;
     let mut moved_total = 0usize;
+    let mut previous_moved = usize::MAX;
     for pass in 1..=MAX_ARRANGE_PASSES {
         let snap = snapshot_icons().context("icon snapshot failed")?;
         let mut moved_this_pass = 0usize;
@@ -405,9 +410,16 @@ pub fn arrange(monitor: u32) -> Result<OrganizeOutput> {
         }
         moved_total += moved_this_pass;
         info!(pass, moved = moved_this_pass, "organizer pass done");
-        if moved_this_pass == 0 || pass == 1 {
-            break; // one move sweep + one refinement sweep is enough
+        if moved_this_pass == 0 {
+            break; // settled: every icon sits on its slot target
         }
+        if moved_this_pass >= previous_moved {
+            // Explorer snaps these targets every pass (collisions with icons
+            // that are not ours to move); more sweeps cannot converge.
+            info!(pass, stuck = moved_this_pass, "organizer pass stalled");
+            break;
+        }
+        previous_moved = moved_this_pass;
     }
 
     // MEASURE, then draw: the 25H2 desktop is a label-aware FLOW — absolute
@@ -433,11 +445,17 @@ pub fn arrange(monitor: u32) -> Result<OrganizeOutput> {
         let max_x = pts.iter().map(|p| p.0).max().unwrap();
         let min_y = pts.iter().map(|p| p.1).min().unwrap();
         let max_y = pts.iter().map(|p| p.1).max().unwrap();
+        // Clip to the monitor: an icon Explorer snapped to the very top row
+        // would otherwise push the panel above the screen (title strip lost
+        // off-screen, square corner instead of the rounded glass edge).
+        let raw_top = min_y - TITLE_H - PANEL_EDGE;
+        let top = raw_top.max(monitor_client.1);
+        panel.show_title = top == raw_top;
         panel.rect_client = (
-            min_x - PANEL_PAD_X,
-            min_y - TITLE_H - PANEL_EDGE,
-            max_x + fsx + PANEL_PAD_X,
-            max_y + fsy - 6,
+            (min_x - PANEL_PAD_X).max(monitor_client.0),
+            top,
+            (max_x + fsx + PANEL_PAD_X).min(monitor_client.2),
+            (max_y + fsy - 6).min(monitor_client.3),
         );
         panel.rect_screen = (
             panel.rect_client.0 + cox,
