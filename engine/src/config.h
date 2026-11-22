@@ -26,6 +26,10 @@ struct EngineConfig {
     int note_enabled = 0;     // generic text widget slot 2 (sticky note)
     int note_align = 1;
     int note_scale_ppm = 1000;
+    // Slots 3..8 (calendar/network/disk/uptime/countdown/battery) are persisted
+    // directly by main.cpp's NV_WIDGET_UPSERT handler via the INI keys array;
+    // the INI is a write-only state cache, boot() seeds runtime state from HCL.
+
     // Widget display anchor: 0 = whole virtual screen (legacy), 1..N = monitor.
     int clock_monitor = 0;
     int lyrics_monitor = 0;

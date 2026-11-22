@@ -1,4 +1,4 @@
-// nvdesk ABI v5 — the single source of truth for the engine's named-pipe protocol.
+// nvdesk ABI v7 — the single source of truth for the engine's named-pipe protocol.
 // Mirrored byte-for-byte by crates/nvdesk-bridge/src/abi.rs (asserted at compile time).
 //
 // Rules (see docs/adr/0001-architecture.md):
@@ -11,7 +11,7 @@
 
 #include <cstdint>
 
-#define NVDESK_ABI_VERSION 5
+#define NVDESK_ABI_VERSION 8
 
 typedef enum NvCmdType {
     NV_SET_MEDIA = 1,     // path = media file (utf-16). Empty path = hide/detach content,
@@ -44,10 +44,29 @@ typedef enum NvCmdType {
 typedef enum NvWidgetKind {
     NV_WIDGET_CLOCK = 0,
     NV_WIDGET_LYRICS = 1,
-    NV_WIDGET_TEXT = 2,   // generic text widget slot 0 (weather / RSS headlines / …)
-    NV_WIDGET_SYSMON = 3, // generic text widget slot 1 (CPU / RAM monitor)
-    NV_WIDGET_NOTE = 4,   // generic text widget slot 2 (sticky note)
+    // Generic text widget slots, fed via NV_TEXT_FEED. The engine treats all
+    // of them identically (DWrite text on a monitor-anchored layer); only the
+    // shell decides what each one shows. Kind order == slot order.
+    NV_WIDGET_TEXT = 2,        // slot 0: weather / RSS headlines
+    NV_WIDGET_SYSMON = 3,      // slot 1: CPU / RAM monitor
+    NV_WIDGET_NOTE = 4,        // slot 2: sticky note
+    NV_WIDGET_CALENDAR = 5,    // slot 3: date + weekday / month grid
+    NV_WIDGET_NETWORK = 6,     // slot 4: live up/down throughput
+    NV_WIDGET_DISK = 7,        // slot 5: per-volume usage
+    NV_WIDGET_UPTIME = 8,      // slot 6: system uptime
+    NV_WIDGET_COUNTDOWN = 9,   // slot 7: days until a target date
+    NV_WIDGET_BATTERY = 10,    // slot 8: battery % + charge/discharge state
+    NV_WIDGET_STOCKS = 11,     // slot 9: stock / index quotes
+    NV_WIDGET_PROCTOP = 12,    // slot 10: top processes by CPU (resource hotspot digest)
 } NvWidgetKind;
+
+// Number of generic text slots (NV_WIDGET_TEXT .. NV_WIDGET_PROCTOP).
+#define NVDESK_TEXT_SLOT_COUNT 11
+
+// Highest generic text-widget kind. Bound checks MUST use this instead of a
+// hard-coded kind: a stale upper bound silently drops upserts (the slot never
+// gets enabled) — that is exactly how the six local widgets stayed invisible.
+#define NV_WIDGET_LAST_GENERIC (NV_WIDGET_TEXT + NVDESK_TEXT_SLOT_COUNT - 1)
 
 typedef enum NvAlign {
     NV_ALIGN_BOTTOM_CENTER = 0,
@@ -76,6 +95,10 @@ typedef enum NvTopology {
 
 // NV_SET_MEDIA flags
 #define NV_SET_MEDIA_FLAGS_DEMO 0x01  // empty path = demo gradient (not detach)
+// empty path = overlay: no media surface, but the window stays mounted and
+// the widget layers (clock / lyrics / text slots) keep painting on top of
+// whatever the shell draws (image mode owns the wallpaper in that case).
+#define NV_SET_MEDIA_FLAGS_OVERLAY 0x02
 
 typedef struct NvCmd {
     uint32_t ver;

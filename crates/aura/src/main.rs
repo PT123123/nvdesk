@@ -33,6 +33,17 @@ use aura_core::updater::{RestartContext, UpdateTrigger, UpdaterEvent, UpdaterSta
 use aura_core::wallpaper;
 use dirs as aura_core_dirs;
 
+#[cfg(windows)]
+mod proc_snapshot;
+
+/// Mouse actions sent up from the desktop card chrome (boxbg worker thread).
+#[derive(Debug, Clone)]
+enum DesktopCardEvent {
+    Rearrange,
+    HideCards,
+    MoveCard(String, i32, i32),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveMode {
     Image,
@@ -63,10 +74,16 @@ enum ReloadRendererAction {
 #[cfg(windows)]
 struct VideoRenderer {
     engine: std::sync::Arc<std::sync::Mutex<nvdesk_bridge::engine_client::EngineClient>>,
+    /// Overlay session: the engine paints only the widget layers, the
+    /// shell renderer keeps the wallpaper.
+    overlay: bool,
     lyrics_options: std::sync::Arc<std::sync::Mutex<nvdesk_bridge::lyrics::LyricsOptions>>,
     lyrics_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     weather_state: std::sync::Arc<std::sync::Mutex<WeatherState>>,
     weather_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Stock ticker service (Eastmoney quotes → NV_TEXT_FEED).
+    stocks_state: std::sync::Arc<std::sync::Mutex<StocksState>>,
+    stocks_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Combined sysmon/note/organizer service state (reloaded on apply_config).
     services_state: std::sync::Arc<std::sync::Mutex<ServicesState>>,
     widget_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -107,8 +124,11 @@ impl VideoRenderer {
     fn push_engine_config(
         engine: &std::sync::Arc<std::sync::Mutex<nvdesk_bridge::engine_client::EngineClient>>,
         config: &aura_core::config::AuraConfig,
+        overlay: bool,
     ) -> Result<()> {
-        use nvdesk_bridge::abi::{NvCmd, NV_SET_MEDIA, NV_WIDGET_CLOCK, NV_WIDGET_LYRICS, NV_WIDGET_UPSERT};
+        use nvdesk_bridge::abi::{
+            NvCmd, NV_SET_MEDIA, NV_SET_MEDIA_FLAGS_OVERLAY, NV_WIDGET_CLOCK, NV_WIDGET_LYRICS,
+        };
         let mut engine = engine.lock().expect("nvdesk engine lock poisoned");
         engine.ensure_running()?;
         engine.send(&widget_upsert(NV_WIDGET_CLOCK, config.clock.enabled, config.clock.align.to_nv(), config.clock.font_scale, config.clock.monitor), false)?;
@@ -116,9 +136,15 @@ impl VideoRenderer {
         let mut cmd = NvCmd::new(NV_SET_MEDIA).with_path(config.video.path.to_string_lossy());
         cmd.a[1] = config.video.muted as i32;
         cmd.a[2] = config.video.volume as i32;
-        // Empty path + DEMO flag = the configured "demo gradient" mode
-        // (README semantics); empty path WITHOUT the flag means detach.
-        if config.video.path.as_os_str().is_empty() {
+        if overlay {
+            // Overlay session: no media at all. The engine stays mounted and
+            // paints ONLY its widget layers, on top of the wallpaper the
+            // shell renderer owns (image/shader mode).
+            cmd.path = [0u16; 260];
+            cmd.flags = NV_SET_MEDIA_FLAGS_OVERLAY;
+        } else if config.video.path.as_os_str().is_empty() {
+            // Empty path + DEMO flag = the configured "demo gradient" mode
+            // (README semantics); empty path WITHOUT the flag means detach.
             cmd.flags = nvdesk_bridge::abi::NV_SET_MEDIA_FLAGS_DEMO;
         }
         engine.send(&cmd, false)?;
@@ -126,6 +152,17 @@ impl VideoRenderer {
     }
 
     fn start(config: &aura_core::config::AuraConfig) -> Result<Self> {
+        Self::start_with(config, false)
+    }
+
+    /// Overlay session: the engine owns no wallpaper, only the desktop widget
+    /// layers (clock, stocks, weather, sysmon, note). Used by the image and
+    /// shader renderers, which own the wallpaper themselves.
+    fn start_overlay(config: &aura_core::config::AuraConfig) -> Result<Self> {
+        Self::start_with(config, true)
+    }
+
+    fn start_with(config: &aura_core::config::AuraConfig, overlay: bool) -> Result<Self> {
         use std::sync::atomic::AtomicBool;
         use std::sync::{Arc, Mutex};
 
@@ -138,8 +175,12 @@ impl VideoRenderer {
             // input latency and blanks some screenshot tools (measured; ADR
             // 0001). Without the experimental opt-in, video mode refuses and
             // the caller falls back to image mode.
+            //
+            // The overlay session is exempt: it paints no wallpaper, so the
+            // desktop widgets work in every renderer mode.
             let stats = e.query_stats()?;
-            if stats.topology == nvdesk_bridge::abi::NV_TOPOLOGY_LAYERED
+            if !overlay
+                && stats.topology == nvdesk_bridge::abi::NV_TOPOLOGY_LAYERED
                 && !config.video.force_raised_render
             {
                 return Err(anyhow::anyhow!(
@@ -149,7 +190,7 @@ impl VideoRenderer {
             }
         }
 
-        Self::push_engine_config(&engine, config)?;
+        Self::push_engine_config(&engine, config, overlay)?;
 
         let lyrics_options = Arc::new(Mutex::new(nvdesk_bridge::lyrics::LyricsOptions {
             enabled: config.lyrics.enabled,
@@ -167,6 +208,10 @@ impl VideoRenderer {
         let weather_state = Arc::new(Mutex::new(WeatherState::from_config(config)));
         let weather_cancel = Arc::new(AtomicBool::new(false));
         spawn_weather_service(engine.clone(), weather_state.clone(), weather_cancel.clone());
+
+        let stocks_state = Arc::new(Mutex::new(StocksState::from_config(config)));
+        let stocks_cancel = Arc::new(AtomicBool::new(false));
+        spawn_stocks_service(engine.clone(), stocks_state.clone(), stocks_cancel.clone());
 
         // Live input-latency metric: the injected-move probe samples the same
         // pipeline real mouse input uses; degradation shows up here long
@@ -191,9 +236,10 @@ impl VideoRenderer {
         // re-locks the same mutex inside wait_for_first_frame (deadlock).
         let startup_stats = engine.lock().expect("nvdesk engine lock poisoned").query_stats();
         match startup_stats {
-            Ok(stats) if stats.topology == nvdesk_bridge::abi::NV_TOPOLOGY_LAYERED => {
+            Ok(stats)
+                if stats.topology == nvdesk_bridge::abi::NV_TOPOLOGY_LAYERED && !overlay =>
+            {
                 raised_run.store(true, std::sync::atomic::Ordering::Relaxed);
-                aura_core::tray::set_desktop_menu_enabled(true);
                 let was_visible = nvdesk_bridge::icons::icons_visible();
                 icons_prev_visible.store(was_visible, std::sync::atomic::Ordering::Relaxed);
                 // Only hide the icons once the engine actually presents a
@@ -207,6 +253,11 @@ impl VideoRenderer {
                     icons_hidden_by_us.store(true, std::sync::atomic::Ordering::Relaxed);
                     info!("desktop icons hidden for the raised-desktop wallpaper");
                 }
+            }
+            Ok(stats) if overlay => {
+                // Overlay: the band is transparent, so the shell's wallpaper
+                // and the desktop icons stay exactly where they are.
+                info!(topology = stats.topology, "overlay session started (widgets only)");
             }
             Ok(stats) => {
                 info!(topology = stats.topology, "raised-desktop icon hide skipped (not layered)");
@@ -224,13 +275,20 @@ impl VideoRenderer {
         let widget_cancel = Arc::new(AtomicBool::new(false));
         spawn_widget_services(engine.clone(), services_state.clone(), widget_cancel.clone());
 
-        info!("video renderer started (engine hooked)");
+        if overlay {
+            info!("overlay session started (engine hooked, widgets only)");
+        } else {
+            info!("video renderer started (engine hooked)");
+        }
         Ok(Self {
             engine,
+            overlay,
             lyrics_options,
             lyrics_cancel,
             weather_state,
             weather_cancel,
+            stocks_state,
+            stocks_cancel,
             services_state,
             widget_cancel,
             icons_prev_visible,
@@ -241,13 +299,14 @@ impl VideoRenderer {
     }
 
     fn apply_config(&self, config: &aura_core::config::AuraConfig) -> Result<()> {
-        Self::push_engine_config(&self.engine, config)?;
+        Self::push_engine_config(&self.engine, config, self.overlay)?;
         {
             let mut options = self.lyrics_options.lock().expect("lyrics options lock");
             options.enabled = config.lyrics.enabled;
             options.offset_ms = config.lyrics.offset_ms;
         }
         *self.weather_state.lock().expect("weather state lock") = WeatherState::from_config(config);
+        *self.stocks_state.lock().expect("stocks state lock") = StocksState::from_config(config);
         *self.services_state.lock().expect("services state lock") = ServicesState::from_config(config);
         Ok(())
     }
@@ -265,12 +324,13 @@ impl VideoRenderer {
             .store(true, std::sync::atomic::Ordering::Relaxed);
         self.weather_cancel
             .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.stocks_cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         self.widget_cancel
             .store(true, std::sync::atomic::Ordering::Relaxed);
         self.input_monitor_shutdown
             .store(true, std::sync::atomic::Ordering::Relaxed);
         if self.raised_run.swap(false, std::sync::atomic::Ordering::Relaxed) {
-            aura_core::tray::set_desktop_menu_enabled(false);
             // The wallpaper covered the icons this whole session — bring them
             // back regardless of who hid them (us or a killed predecessor).
             if let Err(error) = nvdesk_bridge::icons::set_icons_visible(true) {
@@ -281,7 +341,11 @@ impl VideoRenderer {
         }
         let _ = &self.icons_prev_visible;
         let _ = &self.icons_hidden_by_us;
-        info!(reason, "video renderer stopped (engine idle, resident)");
+        if self.overlay {
+            info!(reason, "overlay session stopped (engine idle, resident)");
+        } else {
+            info!(reason, "video renderer stopped (engine idle, resident)");
+        }
     }
 }
 
@@ -454,8 +518,149 @@ fn widget_upsert(
     cmd
 }
 
-// --- widget services: sysmon + note --------------------------------------------
-// (the organizer 桌面格子 is NOT here: it moves real desktop icons through
+/// Shared state of the stock ticker widget (written by config reloads, read by
+/// the service thread).
+#[cfg(windows)]
+#[derive(Debug, Clone)]
+struct StocksState {
+    enabled: bool,
+    align: i32,
+    font_scale: u32,
+    monitor: u32,
+    /// Comma-separated symbol list (`1.000001,600519,usAAPL`).
+    symbols: String,
+    refresh_sec: u64,
+}
+
+#[cfg(windows)]
+impl StocksState {
+    fn from_config(config: &aura_core::config::AuraConfig) -> Self {
+        Self {
+            enabled: config.stocks.enabled,
+            align: config.stocks.align.to_nv(),
+            font_scale: config.stocks.font_scale,
+            monitor: config.stocks.monitor,
+            symbols: config.stocks.value.clone(),
+            refresh_sec: config.stocks.refresh_sec,
+        }
+    }
+}
+
+/// Stock quotes → NV_TEXT_FEED (Eastmoney push2, no API key). One dedicated OS
+/// thread with a small current-thread runtime for the async fetches; the
+/// engine keeps rendering whatever strings arrive.
+#[cfg(windows)]
+fn spawn_stocks_service(
+    engine: std::sync::Arc<std::sync::Mutex<nvdesk_bridge::engine_client::EngineClient>>,
+    state: std::sync::Arc<std::sync::Mutex<StocksState>>,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::Builder::new()
+        .name("nvdesk-stocks".into())
+        .spawn(move || run_stocks_service(engine, state, cancel))
+        .expect("spawn stocks thread")
+}
+
+#[cfg(windows)]
+fn run_stocks_service(
+    engine: std::sync::Arc<std::sync::Mutex<nvdesk_bridge::engine_client::EngineClient>>,
+    state: std::sync::Arc<std::sync::Mutex<StocksState>>,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    use aura_core::stocks::{format_quotes, parse_symbols, QuoteFetcher};
+    use nvdesk_bridge::abi::{NvCmd, NV_TEXT_FEED, NV_WIDGET_STOCKS};
+    use std::sync::atomic::Ordering;
+    use std::time::Instant;
+
+    let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+        Ok(rt) => rt,
+        Err(error) => {
+            warn!(%error, "stocks thread: tokio runtime failed");
+            return;
+        }
+    };
+    let fetcher = QuoteFetcher::new(aura_core::sources::rss::shared_client().clone());
+
+    let mut last_payload: Option<String> = None;
+    let mut upsert_left: u32 = 0;
+    let mut next_fetch_at = Instant::now();
+    // The floor keeps a 1-second refresh setting from hammering the endpoint.
+    const MIN_FETCH_GAP_SEC: u64 = 10;
+
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            info!("stocks service cancelled; exiting thread");
+            return;
+        }
+        std::thread::sleep(Duration::from_secs(2));
+        let cfg = state.lock().expect("stocks state lock").clone();
+        if !cfg.enabled {
+            if last_payload.take().is_some() {
+                if let Ok(mut e) = engine.lock() {
+                    let feed = NvCmd::new(NV_TEXT_FEED).with_a([NV_WIDGET_STOCKS, 0, 0, 0]);
+                    let _ = e.send(&feed, false);
+                }
+            }
+            continue;
+        }
+
+        // Re-upsert every ~60s and whenever the service starts: the engine
+        // forgets widget state when it restarts.
+        if upsert_left == 0 {
+            upsert_left = 30;
+            if let Ok(mut e) = engine.lock() {
+                let _ = e.send(
+                    &widget_upsert(
+                        NV_WIDGET_STOCKS,
+                        true,
+                        cfg.align,
+                        cfg.font_scale,
+                        cfg.monitor,
+                    ),
+                    false,
+                );
+            }
+        }
+        upsert_left -= 1;
+
+        if Instant::now() < next_fetch_at {
+            continue;
+        }
+        let symbols = parse_symbols(&cfg.symbols);
+        if symbols.is_empty() {
+            next_fetch_at = Instant::now() + Duration::from_secs(60);
+            continue;
+        }
+
+        match rt.block_on(fetcher.quotes(&symbols)) {
+            Ok(quotes) => {
+                if quotes.is_empty() {
+                    warn!(symbols = %cfg.symbols, "stock feed returned no quotes");
+                    next_fetch_at = Instant::now() + Duration::from_secs(60);
+                    continue;
+                }
+                let text = format_quotes(&quotes);
+                if last_payload.as_deref() != Some(text.as_str()) {
+                    if let Ok(mut e) = engine.lock() {
+                        let feed = NvCmd::new(NV_TEXT_FEED)
+                            .with_a([NV_WIDGET_STOCKS, 0, 0, 0])
+                            .with_path(&text);
+                        let _ = e.send(&feed, false);
+                    }
+                    last_payload = Some(text);
+                }
+                next_fetch_at = Instant::now()
+                    + Duration::from_secs(cfg.refresh_sec.clamp(MIN_FETCH_GAP_SEC, 3600));
+            }
+            Err(error) => {
+                warn!(%error, "stock fetch failed; retrying in 2 min");
+                next_fetch_at = Instant::now() + Duration::from_secs(120);
+            }
+        }
+    }
+}
+
+// --- widget services: sysmon + note --------------------------------------------// (the organizer 桌面格子 is NOT here: it moves real desktop icons through
 // icons.rs and paints panel backgrounds via boxbg — it is applied from the
 // config path / tray toggle and watched by the monitor poll, see
 // `apply_organizer` below.)
@@ -467,11 +672,19 @@ fn widget_upsert(
 struct ServicesState {
     sysmon: SysmonState,
     note: NoteState,
+    /// Six additional local-data widgets, keyed by their engine kind constant.
+    /// The tuple is (engine kind, config) so the service loop can drive all of
+    /// them uniformly.
+    extra: Vec<(i32, aura_core::config::DesktopWidgetConfig)>,
 }
 
 #[cfg(windows)]
 impl ServicesState {
     fn from_config(config: &aura_core::config::AuraConfig) -> Self {
+        use nvdesk_bridge::abi::{
+            NV_WIDGET_BATTERY, NV_WIDGET_CALENDAR, NV_WIDGET_COUNTDOWN, NV_WIDGET_DISK,
+            NV_WIDGET_NETWORK, NV_WIDGET_PROCTOP, NV_WIDGET_UPTIME,
+        };
         Self {
             sysmon: SysmonState {
                 enabled: config.sysmon.enabled,
@@ -487,6 +700,15 @@ impl ServicesState {
                 monitor: config.note.monitor,
                 text: config.note.text.clone(),
             },
+            extra: vec![
+                (NV_WIDGET_CALENDAR, config.calendar.clone()),
+                (NV_WIDGET_NETWORK, config.network.clone()),
+                (NV_WIDGET_DISK, config.disk.clone()),
+                (NV_WIDGET_UPTIME, config.uptime.clone()),
+                (NV_WIDGET_COUNTDOWN, config.countdown.clone()),
+                (NV_WIDGET_BATTERY, config.battery.clone()),
+                (NV_WIDGET_PROCTOP, config.proctop.clone()),
+            ],
         }
     }
 }
@@ -540,6 +762,17 @@ fn run_widget_services(
     let mut last_sysmon_upsert: Option<(bool, i32, u32, u32)> = None;
     let mut last_note_upsert: Option<(bool, i32, u32, u32)> = None;
     let mut sysmon_sampler = SysmonSampler::new();
+
+    // Per-widget runtime for the six additional local widgets, keyed by their
+    // engine kind. `entry(kind).or_insert_with` keeps this decoupled from the
+    // exact order of `ServicesState::extra`.
+    use std::collections::HashMap;
+    let mut extra_runtime: HashMap<i32, ExtraWidgetRuntime> = HashMap::new();
+    // Network needs a cumulative-counter baseline to compute a rate.
+    let mut net_prev: Option<(u64, u64)> = network_counters();
+    let mut net_prev_time = std::time::Instant::now();
+    // Process-top needs a prior snapshot to diff CPU times; first tick is warm-up.
+    let mut proctop_sampler = proc_snapshot::ProcTopSampler::new();
 
     loop {
         if cancel.load(Ordering::Relaxed) {
@@ -625,6 +858,97 @@ fn run_widget_services(
                 last_note_text = Some(feed_text);
             }
         }
+
+        // --- six additional local widgets ---------------------------------
+        // Driven uniformly: refresh cadence per widget, text fed only on
+        // change. Disabled widgets get a single clear feed then go idle.
+        use windows_sys::Win32::Foundation::SYSTEMTIME;
+        let mut now_st = SYSTEMTIME {
+            wYear: 0, wMonth: 0, wDayOfWeek: 0, wDay: 0,
+            wHour: 0, wMinute: 0, wSecond: 0, wMilliseconds: 0,
+        };
+        unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut now_st) };
+
+        // Network counters are sampled every tick so the rate baseline stays
+        // fresh even when the widget's own refresh interval is longer.
+        let net_curr = network_counters();
+        let net_elapsed = net_prev_time.elapsed().as_secs_f64();
+        if let Some(c) = net_curr {
+            net_prev = Some(c);
+            net_prev_time = std::time::Instant::now();
+        }
+        let net_elapsed = net_elapsed.max(0.0);
+
+        for (kind, wcfg) in &cfg.extra {
+            let rt = extra_runtime.entry(*kind).or_insert_with(ExtraWidgetRuntime::new);
+            rt.tick += 1;
+
+            let upsert = (wcfg.enabled, wcfg.align.to_nv(), wcfg.font_scale, wcfg.monitor);
+            // Re-assert periodically so an engine restart doesn't leave a
+            // widget invisible (same pattern as sysmon/note).
+            let upsert_due = rt.last_upsert.as_ref() != Some(&upsert) || tick % 30 == 0;
+            if upsert_due {
+                if let Ok(mut e) = engine.lock() {
+                    let _ = e.send(&widget_upsert(*kind, wcfg.enabled, upsert.1, upsert.2, upsert.3), false);
+                }
+                rt.last_upsert = Some(upsert);
+            }
+
+            if !wcfg.enabled {
+                if rt.last_payload.take().is_some() {
+                    if let Ok(mut e) = engine.lock() {
+                        let feed = NvCmd::new(NV_TEXT_FEED).with_a([*kind, 0, 0, 0]);
+                        let _ = e.send(&feed, false);
+                    }
+                }
+                if *kind == nvdesk_bridge::abi::NV_WIDGET_PROCTOP {
+                    proctop_sampler.reset();
+                }
+                continue;
+            }
+
+            let interval = wcfg.refresh_sec.max(1);
+            if rt.tick < interval && rt.last_payload.is_some() {
+                continue;
+            }
+            rt.tick = 0;
+
+            let text = match *kind {
+                nvdesk_bridge::abi::NV_WIDGET_CALENDAR => {
+                    if wcfg.value.trim() == "date" {
+                        Some(calendar_date_line(&now_st))
+                    } else {
+                        Some(calendar_month_grid(&now_st))
+                    }
+                }
+                nvdesk_bridge::abi::NV_WIDGET_NETWORK => net_curr
+                    .zip(net_prev)
+                    .map(|(curr, prev)| network_line(curr, prev, net_elapsed)),
+                nvdesk_bridge::abi::NV_WIDGET_DISK => disk_lines(&wcfg.value),
+                nvdesk_bridge::abi::NV_WIDGET_UPTIME => {
+                    unsafe { Some(format_uptime(windows_sys::Win32::System::SystemInformation::GetTickCount64())) }
+                }
+                nvdesk_bridge::abi::NV_WIDGET_COUNTDOWN => Some(countdown_line(&wcfg.value, &now_st)),
+                nvdesk_bridge::abi::NV_WIDGET_BATTERY => battery_line(),
+                nvdesk_bridge::abi::NV_WIDGET_PROCTOP => {
+                    let max_rows = wcfg.value.trim().parse::<usize>().unwrap_or(5).clamp(1, 10);
+                    proctop_sampler.sample(max_rows)
+                }
+                _ => None,
+            };
+
+            if let Some(text) = text {
+                if rt.last_payload.as_deref() != Some(text.as_str()) || upsert_due {
+                    if let Ok(mut e) = engine.lock() {
+                        let feed = NvCmd::new(NV_TEXT_FEED)
+                            .with_a([*kind, 0, 0, 0])
+                            .with_path(&text);
+                        let _ = e.send(&feed, false);
+                    }
+                    rt.last_payload = Some(text);
+                }
+            }
+        }
     }
 }
 
@@ -698,12 +1022,338 @@ impl SysmonSampler {
     }
 }
 
+// --- additional local desktop widgets ----------------------------------------
+// All six samplers are pure local data (no network, no external services).
+// The service thread drives them on their own cadence and only pushes a
+// NV_TEXT_FEED when the rendered string actually changes (zero idle traffic).
+
 #[cfg(windows)]
-fn stop_video_renderer(video: &mut Option<VideoRenderer>, reason: &str) {
+struct ExtraWidgetRuntime {
+    /// Seconds elapsed since this widget last sampled.
+    tick: u64,
+    /// Last pushed text (avoids redundant feeds).
+    last_payload: Option<String>,
+    /// Last (enabled, align, scale, monitor) pushed via NV_WIDGET_UPSERT.
+    last_upsert: Option<(bool, i32, u32, u32)>,
+}
+
+#[cfg(windows)]
+impl ExtraWidgetRuntime {
+    fn new() -> Self {
+        Self { tick: u64::MAX, last_payload: None, last_upsert: None }
+    }
+}
+
+/// Format a `SYSTEMTIME` as `YYYY年M月D日 星期X`.
+#[cfg(windows)]
+fn calendar_date_line(st: &windows_sys::Win32::Foundation::SYSTEMTIME) -> String {
+    const WEEKDAYS: [&str; 7] = ["日", "一", "二", "三", "四", "五", "六"];
+    let wd = (st.wDayOfWeek % 7) as usize;
+    format!(
+        "{}年{}月{}日  星期{}",
+        st.wYear, st.wMonth, st.wDay, WEEKDAYS[wd]
+    )
+}
+
+/// Build a month grid for the current month: header + 7-column calendar with
+/// `today` highlighted via 〔〕. Monday-first like the Windows calendar.
+#[cfg(windows)]
+fn calendar_month_grid(st: &windows_sys::Win32::Foundation::SYSTEMTIME) -> String {
+    // wDayOfWeek: 0=Sunday. Convert to Monday-first index 0..6.
+    let first_wd = ((st.wDayOfWeek + 6) % 7) as usize;
+    let days_in_month = days_in_month(st.wYear, st.wMonth);
+
+    let mut lines = Vec::new();
+    lines.push(calendar_date_line(st));
+    lines.push("  一  二  三  四  五  六  日".to_string());
+
+    let mut cells: Vec<String> = vec![String::from("   "); first_wd];
+    for day in 1..=days_in_month {
+        let is_today = day == st.wDay as u32;
+        let marker = if is_today { "[" } else { " " };
+        let closer = if is_today { "]" } else { " " };
+        cells.push(format!("{marker}{day:>2}{closer}"));
+    }
+    for row in cells.chunks(7) {
+        lines.push(row.join(" "));
+    }
+    lines.join("\n")
+}
+
+#[cfg(windows)]
+fn days_in_month(year: u16, month: u16) -> u32 {
+    let leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => if leap { 29 } else { 28 },
+        _ => 30,
+    }
+}
+
+/// Parse `YYYY-MM-DD [label]` from the countdown widget's `value` and produce
+/// a "还有 N 天" line, or an explanatory line when the value is empty/invalid.
+#[cfg(windows)]
+fn countdown_line(value: &str, today: &windows_sys::Win32::Foundation::SYSTEMTIME) -> String {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return "倒计时：在配置中设置 countdown.value = \"YYYY-MM-DD 事件名\"".to_string();
+    }
+    let mut parts = trimmed.splitn(2, char::is_whitespace);
+    let date = parts.next().unwrap_or("");
+    let label = parts.next().unwrap_or("").trim();
+    let date_parts: Vec<&str> = date.split('-').collect();
+    if date_parts.len() != 3 {
+        return format!("倒计时：日期格式应为 YYYY-MM-DD（当前 {trimmed}）");
+    }
+    let (Ok(ty), Ok(tm), Ok(td)) = (
+        date_parts[0].parse::<i32>(),
+        date_parts[1].parse::<u32>(),
+        date_parts[2].parse::<u32>(),
+    ) else {
+        return format!("倒计时：日期无效（当前 {trimmed}）");
+    };
+    if tm == 0 || tm > 12 || td == 0 || td > days_in_month(ty as u16, tm as u16) {
+        return format!("倒计时：日期无效（当前 {trimmed}）");
+    }
+    let target = days_from_civil(ty, tm, td);
+    let now = days_from_civil(today.wYear as i32, today.wMonth as u32, today.wDay as u32);
+    let delta = target - now;
+    let name = if label.is_empty() { "目标" } else { label };
+    if delta > 0 {
+        format!("距{name}还有 {delta} 天")
+    } else if delta == 0 {
+        format!("今天就是{name}！")
+    } else {
+        format!("{name}已过去 {} 天", -delta)
+    }
+}
+
+/// Days since 1970-01-01 for a Gregorian date (Howard Hinnant's algorithm).
+#[cfg(windows)]
+fn days_from_civil(year: i32, month: u32, day: u32) -> i64 {
+    let y = year - i32::from(month <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = month as i32 + if month > 2 { -3 } else { 9 };
+    let doy = (153 * mp + 2) / 5 + day as i32 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    (era * 146097 + doe - 719468) as i64
+}
+
+/// Format milliseconds into `N天 HH:MM:SS`.
+#[cfg(windows)]
+fn format_uptime(ms: u64) -> String {
+    let total_secs = ms / 1000;
+    let days = total_secs / 86400;
+    let hours = (total_secs % 86400) / 3600;
+    let mins = (total_secs % 3600) / 60;
+    let secs = total_secs % 60;
+    if days > 0 {
+        format!("已开机 {days}天 {hours:02}:{mins:02}:{secs:02}")
+    } else {
+        format!("已开机 {hours:02}:{mins:02}:{secs:02}")
+    }
+}
+
+/// Sample aggregate bytes across all physical (non-loopback) interfaces.
+/// Returns (in_octets, out_octets) or None on API failure.
+#[cfg(windows)]
+fn network_counters() -> Option<(u64, u64)> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        FreeMibTable, GetIfTable2, MIB_IF_TYPE_LOOPBACK, MIB_IF_TABLE2,
+    };
+    // MIB_IF_TYPE_SOFTWARE_LOOPBACK (= 27) is not exported by windows-sys; the
+    // numeric value is part of the Win32 ABI (ifa_type.h).
+    const MIB_IF_TYPE_SOFTWARE_LOOPBACK: u32 = 27;
+    let mut table: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
+    let status = unsafe { GetIfTable2(&mut table) };
+    if status != 0 || table.is_null() {
+        return None;
+    }
+    let rows = unsafe { std::slice::from_raw_parts((*table).Table.as_ptr(), (*table).NumEntries as usize) };
+    let mut in_total = 0u64;
+    let mut out_total = 0u64;
+    for row in rows {
+        // Skip loopback/software interfaces and anything explicitly down.
+        if row.Type == MIB_IF_TYPE_LOOPBACK || row.Type == MIB_IF_TYPE_SOFTWARE_LOOPBACK {
+            continue;
+        }
+        if row.OperStatus != 1 { // IfOperStatusUp
+            continue;
+        }
+        in_total = in_total.saturating_add(row.InOctets);
+        out_total = out_total.saturating_add(row.OutOctets);
+    }
+    unsafe { FreeMibTable(table as *const std::ffi::c_void) };
+    Some((in_total, out_total))
+}
+
+/// Render a throughput line from cumulative counters and elapsed seconds.
+#[cfg(windows)]
+fn network_line(curr: (u64, u64), prev: (u64, u64), secs: f64) -> String {
+    if secs <= 0.0 { return "网络：采样中…".to_string(); }
+    let din = curr.0.saturating_sub(prev.0) as f64 / secs;
+    let dout = curr.1.saturating_sub(prev.1) as f64 / secs;
+    let fmt = |bps: f64| -> String {
+        if bps >= 1024.0 * 1024.0 {
+            format!("{:.1} MB/s", bps / (1024.0 * 1024.0))
+        } else if bps >= 1024.0 {
+            format!("{:.0} KB/s", bps / 1024.0)
+        } else {
+            format!("{bps:.0} B/s")
+        }
+    };
+    format!("↓ {}   ↑ {}", fmt(din), fmt(dout))
+}
+
+/// Sample fixed drives. `filter` is a comma-separated list of drive letters
+/// (`C:,D:`); empty means all fixed drives. One line per volume.
+#[cfg(windows)]
+fn disk_lines(filter: &str) -> Option<String> {
+    use windows_sys::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetDriveTypeW};
+    let wanted: Vec<char> = filter
+        .split(',')
+        .filter_map(|s| {
+            let s = s.trim().trim_end_matches(':').chars().next()?;
+            Some(s.to_ascii_uppercase())
+        })
+        .collect();
+
+    let mut lines = Vec::new();
+    for letter in b'A'..=b'Z' {
+        if !wanted.is_empty() && !wanted.contains(&(letter as char)) {
+            continue;
+        }
+        let root: Vec<u16> = [letter as u16, b':' as u16, b'\\' as u16, 0].to_vec();
+        let drive_type = unsafe { GetDriveTypeW(root.as_ptr()) };
+        if drive_type != 3 { // DRIVE_FIXED
+            continue;
+        }
+        let mut free_avail = 0u64;
+        let mut total = 0u64;
+        let mut free_total = 0u64;
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(
+                root.as_ptr(),
+                &mut free_avail,
+                &mut total,
+                &mut free_total,
+            )
+        };
+        if ok == 0 || total == 0 {
+            continue;
+        }
+        let used_pct = ((total - free_total) as f64 / total as f64 * 100.0).round() as u32;
+        let gb = 1024.0 * 1024.0 * 1024.0;
+        lines.push(format!(
+            "{}: {used_pct}%  {:.0}/{:.0} GB",
+            letter as char,
+            (total - free_total) as f64 / gb,
+            total as f64 / gb
+        ));
+    }
+    if lines.is_empty() {
+        None
+    } else {
+        Some(lines.join("\n"))
+    }
+}
+
+/// Render battery state. Returns None when the machine has no battery (desktop).
+#[cfg(windows)]
+fn battery_line() -> Option<String> {
+    use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+    let mut status = SYSTEM_POWER_STATUS {
+        ACLineStatus: 0, BatteryFlag: 0, BatteryLifePercent: 0,
+        SystemStatusFlag: 0, BatteryLifeTime: 0, BatteryFullLifeTime: 0,
+    };
+    if unsafe { GetSystemPowerStatus(&mut status) } == 0 {
+        return None;
+    }
+    // BatteryFlag 128 = BATTERY_FLAG_NO_BATTERY, or percent sentinel 255.
+    if status.BatteryFlag == 128 || status.BatteryLifePercent == 255 {
+        return None;
+    }
+    let pct = status.BatteryLifePercent.min(100);
+    let charging = status.ACLineStatus == 1;
+    let state = if charging { "充电中" } else { "放电中" };
+    let time = if !charging && status.BatteryLifeTime != u32::MAX && status.BatteryLifeTime > 0 {
+        let mins = status.BatteryLifeTime / 60;
+        format!("  剩余约 {mins} 分钟")
+    } else {
+        String::new()
+    };
+    Some(format!("电量 {pct}%  {state}{time}"))
+}
+
+#[cfg(windows)]
+fn stop_engine_session(video: &mut Option<VideoRenderer>, reason: &str) {
     if let Some(renderer) = video.as_mut() {
         renderer.stop(reason);
     }
     *video = None;
+}
+
+/// Does the config ask for any desktop widget? The widgets live in the
+/// engine's text layers, so without one there is no reason to keep the
+/// engine mounted in overlay mode.
+#[cfg(windows)]
+fn desktop_widgets_enabled(config: &aura_core::config::AuraConfig) -> bool {
+    config.clock.enabled
+        || config.lyrics.enabled
+        || config.weather.enabled
+        || config.stocks.enabled
+        || config.sysmon.enabled
+        || config.note.enabled
+        || config.battery.enabled
+        || config.calendar.enabled
+        || config.countdown.enabled
+        || config.disk.enabled
+        || config.network.enabled
+        || config.uptime.enabled
+        || config.proctop.enabled
+}
+
+/// Keep exactly ONE engine session alive: the video wallpaper when the video
+/// renderer owns the desktop, otherwise the overlay session that carries the
+/// desktop widgets. The two share one engine pipe, so they are exclusive.
+#[cfg(windows)]
+fn reconcile_engine_sessions(
+    video: &mut Option<VideoRenderer>,
+    overlay: &mut Option<VideoRenderer>,
+    active_mode: ActiveMode,
+    config: &aura_core::config::AuraConfig,
+) {
+    if active_mode == ActiveMode::Video {
+        if overlay.is_some() {
+            stop_engine_session(overlay, "video mode took over the engine");
+        }
+        return;
+    }
+    if desktop_widgets_enabled(config) {
+        if video.is_some() {
+            stop_engine_session(video, "left video mode for the overlay session");
+        }
+        match overlay.as_ref() {
+            Some(session) => {
+                if let Err(error) = session.apply_config(config) {
+                    warn!(error = %error, "failed to apply the overlay session config");
+                }
+            }
+            None => match VideoRenderer::start_overlay(config) {
+                Ok(session) => {
+                    *overlay = Some(session);
+                    info!("overlay session started for the desktop widgets");
+                }
+                Err(error) => {
+                    warn!(error = %error, "overlay session failed to start");
+                }
+            },
+        }
+    } else if overlay.is_some() {
+        stop_engine_session(overlay, "every desktop widget is disabled");
+    }
 }
 
 #[derive(Debug)]
@@ -806,7 +1456,7 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
             None => {
                 let _ = writeln!(
                     std::io::stderr(),
-                    "another Aura instance is already running; activating it"
+                    "another nvdesk instance is already running; activating it"
                 );
                 macos_app::activate_existing_instance();
                 return Ok(());
@@ -826,7 +1476,7 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
     log_config_warnings(&loaded_config.warnings);
     // 桌面格子: real-icon arrangement is independent of the wallpaper mode —
     // applied eagerly here, on config reloads and from the tray toggle.
-    apply_organizer_async(config.organizer.enabled, config.organizer.monitor);
+    apply_organizer_async(&config.organizer);
     write_startup_stage(debug_requested, "ensure_startup_registered");
     match aura_core::installer::ensure_startup_registered() {
         Ok(StartupRegistrationStatus::SkippedNotInstalled) => {
@@ -932,6 +1582,45 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
     session_stats.set_total_images(local_images_count + remote_images_count);
 
     let (tray_event_tx, mut tray_event_rx) = tokio::sync::mpsc::unbounded_channel::<TrayEvent>();
+
+    // Desktop-card mouse events (hover/click/drag) come from the boxbg worker
+    // thread over a std channel. Bridge them into a tokio channel so the main
+    // select loop can handle re-arrange / hide / card-move without blocking.
+    let (_box_event_tx, mut box_event_rx) = {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<DesktopCardEvent>();
+        #[cfg(windows)]
+        {
+            let (std_tx, std_rx) = std::sync::mpsc::channel::<nvdesk_bridge::boxbg::BoxEvent>();
+            if let Err(error) = nvdesk_bridge::boxbg::set_event_sender(std_tx) {
+                warn!(error = %error, "failed to register boxbg event sender");
+            }
+            let bridge_tx = tx.clone();
+            std::thread::Builder::new()
+                .name("nvdesk-boxevents".into())
+                .spawn(move || {
+                    while let Ok(ev) = std_rx.recv() {
+                        let event = match ev {
+                            nvdesk_bridge::boxbg::BoxEvent::Rearrange => {
+                                DesktopCardEvent::Rearrange
+                            }
+                            nvdesk_bridge::boxbg::BoxEvent::HideCards => {
+                                DesktopCardEvent::HideCards
+                            }
+                            nvdesk_bridge::boxbg::BoxEvent::MoveCard {
+                                group,
+                                dx_cells,
+                                dy_cells,
+                            } => DesktopCardEvent::MoveCard(group, dx_cells, dy_cells),
+                        };
+                        if bridge_tx.send(event).is_err() {
+                            break;
+                        }
+                    }
+                })
+                .expect("spawn boxbg event bridge");
+        }
+        (tx, rx)
+    };
     let mut _tray_controller: Option<aura_core::tray::TrayController> = None;
     #[cfg(windows)]
     if options.tray_enabled {
@@ -977,6 +1666,9 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
         match aura_core::ipc::start_server(tray_event_tx.clone()).await {
             Ok(endpoint) => {
                 debug!(port = endpoint.port, token = %endpoint.token, "ui IPC endpoint ready");
+                // Advertise it so `nvdesk-ui.exe` can open the picker/settings
+                // window directly when the tray icon is not reachable.
+                aura_core::ipc::publish_endpoint(&endpoint);
                 Some(endpoint)
             }
             Err(error) => {
@@ -1110,6 +1802,17 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
         }
     }
 
+    // The desktop widgets (clock, stocks, weather, ...) live in the engine's
+    // text layers, so they need the engine even when the shell renderer owns
+    // the wallpaper. The overlay session mounts it without any media.
+    let mut overlay_session: Option<VideoRenderer> = None;
+    reconcile_engine_sessions(
+        &mut video_renderer,
+        &mut overlay_session,
+        active_mode,
+        &config,
+    );
+
     if active_mode == ActiveMode::Image && !initial_image_applied {
         if let Some(next_id) = try_switch_once(
             &mut rotation,
@@ -1145,14 +1848,15 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
             info!("startup app update check requested");
         }
     }
-    info!("aura is running");
+    info!("nvdesk is running");
 
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
                 info!("ctrl-c received, stopping aura");
                 stop_renderer(&mut renderer, "ctrl-c shutdown").await;
-                stop_video_renderer(&mut video_renderer, "ctrl-c shutdown");
+                stop_engine_session(&mut video_renderer, "ctrl-c shutdown");
+                stop_engine_session(&mut overlay_session, "ctrl-c shutdown");
                 persist_state(&state_store, &rotation, &favorites, last_image_id.clone())?;
                 break;
             }
@@ -1306,6 +2010,47 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                     }
                 }
             }
+            Some(box_event) = box_event_rx.recv() => {
+                match box_event {
+                    DesktopCardEvent::Rearrange => {
+                        info!("card menu requested re-arrange");
+                        if let Some(current) = ORGANIZER_CONFIG
+                            .lock().expect("organizer config lock").clone()
+                        {
+                            apply_organizer_async(&current);
+                        }
+                    }
+                    DesktopCardEvent::HideCards => {
+                        info!("card menu requested hide (restore icons)");
+                        let had = ORGANIZER_CONFIG.lock().expect("organizer config lock").take();
+                        if had.is_some() {
+                            match set_hcl_section_enabled(&config_path, "organizer", false) {
+                                Ok(()) => {
+                                    // disable path restores the icons + hides the cards
+                                    apply_organizer_async(&aura_core::config::OrganizerConfig {
+                                        enabled: false,
+                                        ..Default::default()
+                                    });
+                                }
+                                Err(error) => warn!(error = %error, "card menu hide failed to update config"),
+                            }
+                        }
+                    }
+                    DesktopCardEvent::MoveCard(group, dx_cells, dy_cells) => {
+                        match nvdesk_bridge::organizer::save_offset(&group, dx_cells, dy_cells) {
+                            Ok(()) => {
+                                info!(group = %group, dx = dx_cells, dy = dy_cells, "card moved");
+                                if let Some(current) = ORGANIZER_CONFIG
+                                    .lock().expect("organizer config lock").clone()
+                                {
+                                    apply_organizer_async(&current);
+                                }
+                            }
+                            Err(error) => warn!(error = %error, "failed to persist card move"),
+                        }
+                    }
+                }
+            }
             tray_event = tray_event_rx.recv() => {
                 match tray_event {
                     Some(TrayEvent::NextWallpaper) => {
@@ -1425,7 +2170,7 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                         );
 
                         config = new_config;
-                        apply_organizer_async(config.organizer.enabled, config.organizer.monitor);
+                        apply_organizer_async(&config.organizer);
                         cache = new_cache;
                         sources = new_sources;
                         spawn_remote_prefetch(
@@ -1502,7 +2247,7 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                             }
                             ReloadRendererAction::StartShader(shader_config) => {
                                 stop_renderer(&mut renderer, "settings reload restarting shader mode").await;
-                                stop_video_renderer(&mut video_renderer, "settings reload switched to shader mode");
+                                stop_engine_session(&mut video_renderer, "settings reload switched to shader mode");
                                 renderer = None;
                                 renderer_event_rx = None;
                                 active_mode = ActiveMode::Image;
@@ -1578,7 +2323,7 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                                         .unwrap_or(Err(anyhow::anyhow!("video renderer missing")))
                                     {
                                         warn!(error = %error, "failed to re-apply video config; stopping video mode");
-                                        stop_video_renderer(&mut video_renderer, "video apply failed");
+                                        stop_engine_session(&mut video_renderer, "video apply failed");
                                         active_mode = ActiveMode::Image;
                                     }
                                 }
@@ -1587,7 +2332,10 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                                 stop_renderer(&mut renderer, "settings reload switched to video mode").await;
                                 renderer = None;
                                 renderer_event_rx = None;
-                                stop_video_renderer(&mut video_renderer, "settings reload restarting video mode");
+                                stop_engine_session(&mut video_renderer, "settings reload restarting video mode");
+                                // The video session owns the engine pipe; the
+                                // overlay session has to let go of it first.
+                                stop_engine_session(&mut overlay_session, "settings reload switched to video mode");
                                 active_mode = ActiveMode::Image;
                                 session_stats.set_shader_active(false);
                                 session_stats.set_shader_name(String::new());
@@ -1603,11 +2351,21 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                                 }
                             }
                             ReloadRendererAction::StopVideo => {
-                                stop_video_renderer(&mut video_renderer, "settings reload switched runtime to image mode");
+                                stop_engine_session(&mut video_renderer, "settings reload switched runtime to image mode");
                                 active_mode = ActiveMode::Image;
                                 info!("settings reload switched runtime to image mode");
                             }
                         }
+
+                        // The desktop widgets follow the renderer: they live
+                        // in the engine, which the video session owns when the
+                        // video renderer is active.
+                        reconcile_engine_sessions(
+                            &mut video_renderer,
+                            &mut overlay_session,
+                            active_mode,
+                            &config,
+                        );
 
                         if active_mode == ActiveMode::Image {
                             match try_switch_once(
@@ -1915,14 +2673,16 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                     Some(TrayEvent::Exit) => {
                         info!("tray requested exit, stopping aura");
                         stop_renderer(&mut renderer, "tray exit").await;
-                        stop_video_renderer(&mut video_renderer, "tray exit");
+                        stop_engine_session(&mut video_renderer, "tray exit");
+                        stop_engine_session(&mut overlay_session, "tray exit");
                         persist_state(&state_store, &rotation, &favorites, last_image_id.clone())?;
                         break;
                     }
                     None => {
                         info!("tray event channel closed, stopping aura");
                         stop_renderer(&mut renderer, "tray event channel closed").await;
-                        stop_video_renderer(&mut video_renderer, "tray channel closed");
+                        stop_engine_session(&mut video_renderer, "tray channel closed");
+                        stop_engine_session(&mut overlay_session, "tray channel closed");
                         persist_state(&state_store, &rotation, &favorites, last_image_id.clone())?;
                         break;
                     }
@@ -1936,9 +2696,10 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                         // Flip `lyrics.enabled` in the config file, then reload
                         // through the normal settings path so the engine, the
                         // lyrics service and the tray label stay consistent.
-                        match flip_hcl_lyrics_enabled(&config_path) {
-                            Ok(new_enabled) => {
-                                info!(enabled = new_enabled, "lyrics toggled from tray");
+                        let enabled = !config.lyrics.enabled;
+                        match set_hcl_section_enabled(&config_path, "lyrics", enabled) {
+                            Ok(()) => {
+                                info!(enabled, "lyrics toggled from tray");
                                 let _ = tray_event_tx.send(TrayEvent::ReloadSettings);
                             }
                             Err(error) => warn!(error = %error, "failed to toggle lyrics"),
@@ -1947,12 +2708,46 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                     Some(TrayEvent::ToggleOrganizer) => {
                         // Same pattern as ToggleLyrics: rewrite the HCL, reload
                         // so the organizer service and the tray label agree.
-                        match flip_hcl_organizer_enabled(&config_path) {
-                            Ok(new_enabled) => {
-                                info!(enabled = new_enabled, "organizer toggled from tray");
+                        let enabled = !config.organizer.enabled;
+                        match set_hcl_section_enabled(&config_path, "organizer", enabled) {
+                            Ok(()) => {
+                                info!(enabled, "organizer toggled from tray");
                                 let _ = tray_event_tx.send(TrayEvent::ReloadSettings);
                             }
                             Err(error) => warn!(error = %error, "failed to toggle organizer"),
+                        }
+                    }
+                    Some(TrayEvent::ToggleWidget(widget)) => {
+                        // One arm for every desktop widget: rewrite the widget's
+                        // `enabled` flag in the config and reload, so the menu
+                        // checkmark, the service and the engine stay in sync.
+                        let section = widget.section();
+                        let enabled = !desktop_widget_enabled(&config, section);
+                        match set_hcl_section_enabled(&config_path, section, enabled) {
+                            Ok(()) => {
+                                info!(widget = widget.label(), enabled, "desktop widget toggled from the desktop menu");
+                                let _ = tray_event_tx.send(TrayEvent::ReloadSettings);
+                            }
+                            Err(error) => warn!(
+                                error = %error,
+                                widget = widget.label(),
+                                "failed to toggle desktop widget"
+                            ),
+                        }
+                    }
+                    Some(TrayEvent::ReorganizeOrganizer) => {
+                        // Re-lay the icons with the config already in memory;
+                        // new files and drag overrides are picked up.
+                        let current = ORGANIZER_CONFIG
+                            .lock()
+                            .expect("organizer config lock")
+                            .clone();
+                        match current {
+                            Some(current) => {
+                                info!("organizer re-arrange requested from tray");
+                                apply_organizer_async(&current);
+                            }
+                            None => info!("organizer re-arrange ignored: organizer is not active"),
                         }
                     }
                     Some(TrayEvent::TidyIcons) => match nvdesk_bridge::icons::tidy_icons() {
@@ -2115,142 +2910,300 @@ fn determine_reload_renderer_action(
     }
 }
 
-/// Flips `lyrics.enabled` in the HCL file via a targeted section edit. The
-/// full settings round-trip lives in aura-ui; the tray toggle only needs this
-/// one boolean and reuses the normal reload path afterwards.
-fn flip_hcl_lyrics_enabled(config_path: &Path) -> Result<bool> {
+/// Writes `<section>.enabled = enabled` into the HCL config file.
+///
+/// The shipped config carries a widget in one of three shapes: an inline
+/// object (`stocks = { enabled = true, ... }`), a multi-line object
+/// (`lyrics = { ... }`) or the commented-out template the config generator
+/// writes. A commented template is uncommented in place, a section that is
+/// missing entirely is appended. Only the boolean token of the `enabled` key
+/// is rewritten, so the other settings of the section survive the edit.
+fn set_hcl_section_enabled(config_path: &Path, section: &str, enabled: bool) -> Result<()> {
     let text = std::fs::read_to_string(config_path)?;
-    let mut out: Vec<String> = Vec::with_capacity(text.len());
-    let mut in_lyrics = false;
-    let mut new_enabled: Option<bool> = None;
-    for line in text.lines() {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("lyrics") && trimmed.contains('{') {
-            in_lyrics = true;
-            // inline form
-            if trimmed.contains("enabled") {
-                new_enabled = Some(true);
-                out.push(line.replace("false", "true"));
-                in_lyrics = false;
-                continue;
-            }
-            out.push(line.to_string());
+    let trailing_newline = text.ends_with('\n');
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+
+    let Some((start, commented)) = find_hcl_section(&lines, section) else {
+        if !lines.is_empty() && !lines.last().map(|l| l.trim().is_empty()).unwrap_or(true) {
+            lines.push(String::new());
+        }
+        lines.push(format!("{section} = {{ enabled = {enabled} }}"));
+        let body = lines.join("\n");
+        let body = if trailing_newline {
+            format!("{body}\n")
+        } else {
+            body
+        };
+        std::fs::write(config_path, body)?;
+        return Ok(());
+    };
+
+    let end = find_hcl_section_end(&lines, start, commented);
+    if commented {
+        for index in start..=end {
+            lines[index] = uncomment_hcl_line(&lines[index]);
+        }
+    }
+
+    let mut written = false;
+    for index in start..=end {
+        if lines[index].trim_start().starts_with('#') {
             continue;
         }
-        if in_lyrics {
-            if trimmed.contains('}') {
-                in_lyrics = false;
-                out.push(line.to_string());
-                continue;
-            }
-            if trimmed.starts_with("enabled") {
-                let was_enabled = trimmed.contains("true");
-                new_enabled = Some(!was_enabled);
-                if was_enabled {
-                    out.push(line.replace("true", "false"));
-                } else {
-                    out.push(line.replace("false", "true"));
-                }
-                continue;
-            }
+        if let Some((new_line, _previous)) = set_hcl_bool_token(&lines[index], "enabled", enabled) {
+            lines[index] = new_line;
+            written = true;
+            break;
         }
-        out.push(line.to_string());
     }
-    let Some(new_enabled) = new_enabled else {
-        anyhow::bail!("no lyrics.enabled line found in {}", config_path.display());
-    };
-    let mut body = out.join("\n");
-    if !text.ends_with('\n') {
-        // original file had no trailing newline
-    } else {
+    if !written {
+        if end == start {
+            if let Some(brace) = lines[start].find('{') {
+                let insert_at = brace + 1;
+                let mut updated = String::with_capacity(lines[start].len() + 24);
+                updated.push_str(&lines[start][..insert_at]);
+                updated.push_str(&format!(" enabled = {enabled},"));
+                updated.push_str(&lines[start][insert_at..]);
+                lines[start] = updated;
+            }
+        } else {
+            let indent: String = lines[start]
+                .chars()
+                .take_while(|c| c.is_whitespace())
+                .collect();
+            lines.insert(start + 1, format!("{indent}\tenabled = {enabled}"));
+        }
+    }
+
+    let mut body = lines.join("\n");
+    if trailing_newline {
         body.push('\n');
     }
     std::fs::write(config_path, body)?;
-    Ok(new_enabled)
+    Ok(())
 }
 
-/// Flips `organizer.enabled` in the HCL file. Unlike the lyrics flipper this
-/// one also APPENDS an `organizer` block when the config only carries the
-/// commented-out template (the default), so the tray toggle works from a
-/// pristine install.
-fn flip_hcl_organizer_enabled(config_path: &Path) -> Result<bool> {
-    let text = std::fs::read_to_string(config_path)?;
-    let mut out: Vec<String> = Vec::with_capacity(text.len());
-    let mut in_section = false;
-    let mut new_enabled: Option<bool> = None;
-    for line in text.lines() {
+/// Finds the header line of a top-level `section` object: the active one, or
+/// the commented-out template when the section is not active yet.
+fn find_hcl_section(lines: &[String], section: &str) -> Option<(usize, bool)> {
+    let mut depth = 0i32;
+    let mut commented: Option<usize> = None;
+    for (index, line) in lines.iter().enumerate() {
         let trimmed = line.trim_start();
-        if trimmed.starts_with("organizer") && trimmed.contains('{') && !trimmed.starts_with('#') {
-            in_section = true;
-            // inline form: `organizer = { enabled = true, monitor = 0 }`
-            if trimmed.contains("enabled") {
-                let was = trimmed.contains("true");
-                new_enabled = Some(!was);
-                out.push(if was {
-                    line.replace("true", "false")
-                } else {
-                    line.replace("false", "true")
-                });
-                in_section = false;
-                continue;
+        let is_comment = trimmed.starts_with('#');
+        let payload = if is_comment {
+            trimmed.trim_start_matches('#').trim_start()
+        } else {
+            trimmed
+        };
+        if depth == 0 && is_hcl_section_start(payload, section) {
+            if is_comment {
+                if commented.is_none() {
+                    commented = Some(index);
+                }
+            } else {
+                return Some((index, false));
             }
-            out.push(line.to_string());
+        }
+        if is_comment {
             continue;
         }
-        if in_section {
-            if trimmed.contains('}') {
-                in_section = false;
-                out.push(line.to_string());
-                continue;
-            }
-            if trimmed.starts_with("enabled") {
-                let was = trimmed.contains("true");
-                new_enabled = Some(!was);
-                out.push(if was {
-                    line.replace("true", "false")
-                } else {
-                    line.replace("false", "true")
-                });
-                continue;
-            }
+        depth += hcl_brace_delta(line);
+        if depth < 0 {
+            depth = 0;
         }
-        out.push(line.to_string());
     }
-    let body = match new_enabled {
-        Some(_) => out.join("\n"),
-        None => {
-            // no active organizer block: append one (enabled state = on)
-            new_enabled = Some(true);
-            let mut b = out.join("\n");
-            if !b.ends_with('\n') {
-                b.push('\n');
+    commented.map(|index| (index, true))
+}
+
+/// Last line of the section object that starts at `start`.
+fn find_hcl_section_end(lines: &[String], start: usize, commented: bool) -> usize {
+    let mut depth = 0i32;
+    for index in start..lines.len() {
+        let line = &lines[index];
+        let trimmed = line.trim_start();
+        if commented {
+            if !trimmed.starts_with('#') {
+                return index.saturating_sub(1).max(start);
             }
-            b.push_str("\norganizer = { enabled = true, monitor = 0 }\n");
-            b
+            depth += hcl_brace_delta(trimmed.trim_start_matches('#').trim_start());
+        } else {
+            depth += hcl_brace_delta(line);
         }
+        if depth <= 0 {
+            return index;
+        }
+    }
+    lines.len().saturating_sub(1)
+}
+
+/// True when `text` opens a top-level object named `section`.
+fn is_hcl_section_start(text: &str, section: &str) -> bool {
+    let Some(rest) = text.strip_prefix(section) else {
+        return false;
     };
-    std::fs::write(config_path, body)?;
-    Ok(new_enabled.expect("set in both branches"))
+    let boundary = rest
+        .chars()
+        .next()
+        .map(|c| c == ' ' || c == '\t' || c == '=' || c == '{')
+        .unwrap_or(false);
+    boundary && rest.contains('{')
+}
+
+/// Net brace depth of one line, ignoring braces inside strings and comments.
+fn hcl_brace_delta(line: &str) -> i32 {
+    let mut depth = 0i32;
+    let mut in_string = false;
+    for ch in line.chars() {
+        match ch {
+            '"' => in_string = !in_string,
+            '#' if !in_string => break,
+            '{' if !in_string => depth += 1,
+            '}' if !in_string => depth -= 1,
+            _ => {}
+        }
+    }
+    depth
+}
+
+/// Drops the comment marker from a line. The whitespace after the marker is
+/// kept: in the shipped template it is the indentation of the key.
+fn uncomment_hcl_line(line: &str) -> String {
+    let Some(hash) = line.find('#') else {
+        return line.to_string();
+    };
+    format!("{}{}", &line[..hash], &line[hash + 1..])
+}
+
+/// Rewrites the boolean value of `key` in one line, e.g. `enabled = false`
+/// becomes `enabled = true`. Returns the new line and the previous value.
+fn set_hcl_bool_token(line: &str, key: &str, value: bool) -> Option<(String, bool)> {
+    let (start, end) = find_hcl_bool_token(line, key)?;
+    let previous = &line[start..end] == "true";
+    let mut updated = String::with_capacity(line.len());
+    updated.push_str(&line[..start]);
+    updated.push_str(if value { "true" } else { "false" });
+    updated.push_str(&line[end..]);
+    Some((updated, previous))
+}
+
+/// Byte range of the boolean literal assigned to `key` on one line.
+fn find_hcl_bool_token(line: &str, key: &str) -> Option<(usize, usize)> {
+    let bytes = line.as_bytes();
+    let mut from = 0usize;
+    while from < line.len() {
+        let relative = line[from..].find(key)?;
+        let start = from + relative;
+        let end = start + key.len();
+        let before_ok = start == 0 || !is_hcl_ident_byte(bytes[start - 1]);
+        let after_ok = end >= bytes.len() || !is_hcl_ident_byte(bytes[end]);
+        if before_ok && after_ok {
+            let rest = &line[end..];
+            let trimmed = rest.trim_start();
+            if let Some(after_eq) = trimmed.strip_prefix('=') {
+                let _ = after_eq;
+                let value_start = end + (rest.len() - trimmed.len()) + 1;
+                let value_rest = &line[value_start..];
+                let value_trimmed = value_rest.trim_start();
+                let value_start = value_start + (value_rest.len() - value_trimmed.len());
+                if value_trimmed.starts_with("true") {
+                    return Some((value_start, value_start + 4));
+                }
+                if value_trimmed.starts_with("false") {
+                    return Some((value_start, value_start + 5));
+                }
+                return None;
+            }
+        }
+        from = end;
+    }
+    None
+}
+
+fn is_hcl_ident_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-'
+}
+
+/// Whether a desktop widget is currently on, read from the parsed config.
+fn desktop_widget_enabled(config: &aura_core::config::AuraConfig, section: &str) -> bool {
+    match section {
+        "clock" => config.clock.enabled,
+        "lyrics" => config.lyrics.enabled,
+        "weather" => config.weather.enabled,
+        "note" => config.note.enabled,
+        "sysmon" => config.sysmon.enabled,
+        "calendar" => config.calendar.enabled,
+        "network" => config.network.enabled,
+        "disk" => config.disk.enabled,
+        "uptime" => config.uptime.enabled,
+        "countdown" => config.countdown.enabled,
+        "battery" => config.battery.enabled,
+        "stocks" => config.stocks.enabled,
+        "proctop" => config.proctop.enabled,
+        _ => false,
+    }
 }
 
 // --- organizer (桌面格子) wiring ------------------------------------------------
 
-/// Organizer enabled flag: drives the 2s monitor-poll watchdog.
-static ORGANIZER_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Last applied organizer config. Kept so an Explorer restart can re-apply the
+/// same cards without waiting for a config reload.
+#[cfg(windows)]
+static ORGANIZER_CONFIG: std::sync::Mutex<Option<aura_core::config::OrganizerConfig>> =
+    std::sync::Mutex::new(None);
+/// Last SHELLDLL_DefView host HWND: a new one means Explorer restarted and
+/// re-flowed every desktop icon, so the panels must be laid out again.
+#[cfg(windows)]
+static ORGANIZER_SHELL: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 /// Last applied panel layout (screen coords) — the watchdog repaints from it.
 #[cfg(windows)]
 static ORGANIZER_PANELS: std::sync::Mutex<Vec<nvdesk_bridge::organizer::Panel>> =
     std::sync::Mutex::new(Vec::new());
+
+/// Map the editable config cards onto the bridge's planner structs.
+#[cfg(windows)]
+fn organizer_group_specs(
+    config: &aura_core::config::OrganizerConfig,
+) -> Vec<nvdesk_bridge::organizer::GroupSpec> {
+    use aura_core::config::DesktopGroupKind;
+    use nvdesk_bridge::organizer::{GroupKind, GroupSpec};
+    config
+        .groups
+        .iter()
+        .map(|group| GroupSpec {
+            title: group.title.clone(),
+            kind: match group.kind {
+                DesktopGroupKind::Dirs => GroupKind::Dirs,
+                DesktopGroupKind::Ext => GroupKind::Ext,
+                DesktopGroupKind::Other => GroupKind::Other,
+            },
+            extensions: group.extensions.clone(),
+            include: group.include.clone(),
+            color: group.color.map(|[r, g, b]| {
+                ((b as u32) << 16) | ((g as u32) << 8) | r as u32
+            }),
+            enabled: group.enabled,
+        })
+        .collect()
+}
 
 /// Apply the organizer config: arrange the REAL desktop icons into panels and
 /// paint panel backgrounds on the wallpaper-level window, or restore the
 /// icons and hide. Cross-process moves are slow (60ms per moved icon) so the
 /// work runs on a worker thread — callers stay responsive.
 #[cfg(windows)]
-fn apply_organizer_async(enabled: bool, monitor: u32) {
+fn apply_organizer_async(config: &aura_core::config::OrganizerConfig) {
     use std::sync::atomic::Ordering;
+    let enabled = config.enabled;
+    let monitor = config.monitor;
+    let groups = organizer_group_specs(config);
+    let options = nvdesk_bridge::organizer::OrganizerOptions {
+        fill_alpha: ((config.opacity as u32 * 255 / 100).clamp(8, 230)) as u8,
+        ignored: config.ignore.clone(),
+        overrides: nvdesk_bridge::organizer::load_overrides(),
+    };
     if !enabled {
-        ORGANIZER_ON.store(false, Ordering::Relaxed);
+        ORGANIZER_CONFIG.lock().expect("organizer config lock").take();
         nvdesk_bridge::boxbg::hide();
         if nvdesk_bridge::organizer::has_journal() {
             std::thread::Builder::new()
@@ -2271,7 +3224,7 @@ fn apply_organizer_async(enabled: bool, monitor: u32) {
     // would only add to the broken state. Wait for the shell to come back.
     if !nvdesk_bridge::icons::shell_available() {
         info!("organizer skipped: Explorer desktop shell is not running");
-        ORGANIZER_ON.store(false, Ordering::Relaxed);
+        ORGANIZER_CONFIG.lock().expect("organizer config lock").take();
         nvdesk_bridge::boxbg::hide();
         return;
     }
@@ -2279,12 +3232,14 @@ fn apply_organizer_async(enabled: bool, monitor: u32) {
     // covers the panels anyway, so arranging is pointless there.
     if !nvdesk_bridge::icons::icons_visible() {
         info!("organizer skipped: desktop icons are hidden (video mode owns the desktop)");
+        ORGANIZER_CONFIG.lock().expect("organizer config lock").take();
         return;
     }
-    ORGANIZER_ON.store(true, Ordering::Relaxed);
+    *ORGANIZER_CONFIG.lock().expect("organizer config lock") = Some(config.clone());
+    ORGANIZER_SHELL.store(nvdesk_bridge::icons::shell_host_window(), Ordering::Relaxed);
     std::thread::Builder::new()
         .name("nvdesk-organize".into())
-        .spawn(move || match nvdesk_bridge::organizer::arrange(monitor) {
+        .spawn(move || match nvdesk_bridge::organizer::arrange(monitor, &groups, &options) {
             Ok(output) => {
                 *ORGANIZER_PANELS.lock().expect("panels lock") = output.panels.clone();
                 if let Err(error) = nvdesk_bridge::boxbg::show(&output.panels) {
@@ -2301,7 +3256,7 @@ fn apply_organizer_async(enabled: bool, monitor: u32) {
             Err(error) => {
                 warn!(error = %error, "organizer arrange failed");
                 nvdesk_bridge::boxbg::hide();
-                ORGANIZER_ON.store(false, Ordering::Relaxed);
+                ORGANIZER_CONFIG.lock().expect("organizer config lock").take();
             }
         })
         .expect("spawn organize thread");
@@ -2312,19 +3267,35 @@ fn apply_organizer_async(enabled: bool, monitor: u32) {
 #[cfg(windows)]
 fn organizer_watchdog_tick() {
     use std::sync::atomic::Ordering;
-    if !ORGANIZER_ON.load(Ordering::Relaxed) {
+    let Some(config) =
+        ORGANIZER_CONFIG.lock().expect("organizer config lock").clone()
+    else {
         return;
+    };
+    // Explorer restarted (new DefView host): it re-flows every desktop icon,
+    // so the panels must be measured and painted again.
+    let shell = nvdesk_bridge::icons::shell_host_window();
+    if shell != 0 {
+        let previous = ORGANIZER_SHELL.swap(shell, Ordering::Relaxed);
+        if previous != 0 && previous != shell {
+            info!(previous, shell, "Explorer restarted; re-applying desktop panels");
+            apply_organizer_async(&config);
+            return;
+        }
     }
     let panels = ORGANIZER_PANELS.lock().expect("panels lock").clone();
     if panels.is_empty() {
         return;
     }
-    std::thread::Builder::new()
-        .name("nvdesk-organize-watch".into())
-        .spawn(move || {
-            nvdesk_bridge::boxbg::reassert(&panels);
-        })
-        .expect("spawn organize watchdog thread");
+    // Drag-to-regroup: an icon dropped inside another card permanently joins
+    // it (the daemon re-arranges with the new override).
+    if !nvdesk_bridge::organizer::harvest_drag_moves(&panels).is_empty() {
+        apply_organizer_async(&config);
+        return;
+    }
+    // Cheap: the boxbg worker owns the windows and refreshes on its own short
+    // cadence, so this is only a nudge (no thread needed).
+    nvdesk_bridge::boxbg::reassert(&panels);
 }
 
 /// Shell watchdog (2s tick, rate-limited to one revive attempt per 15s):
@@ -2807,7 +3778,7 @@ fn open_main_window(
     };
     match aura_core::ipc::spawn_ui_process(config_path, endpoint) {
         Some(handle) => *ui_worker_handle = Some(handle),
-        None => warn!("failed to spawn aura-ui; is aura-ui.exe installed next to the daemon?"),
+        None => warn!("failed to spawn nvdesk-ui; is nvdesk-ui.exe installed next to the daemon?"),
     }
 }
 
@@ -2834,7 +3805,7 @@ fn open_ambient_screen(child: &mut Option<std::process::Child>) {
     }
 
     let Some(executable) = aura_core::ipc::ui_executable() else {
-        warn!("aura-ui.exe is missing; cannot open ambient screen");
+        warn!("nvdesk-ui.exe is missing; cannot open ambient screen");
         return;
     };
     match std::process::Command::new(executable)
@@ -3321,6 +4292,66 @@ mod tests {
     use std::sync::Mutex;
     use std::time::Duration;
     use tempfile::tempdir;
+
+    #[cfg(windows)]
+    #[test]
+    fn widget_days_from_civil_is_consistent() {
+        assert_eq!(days_from_civil(1970, 1, 1), 0);
+        assert_eq!(days_from_civil(1970, 1, 2), 1);
+        assert_eq!(days_from_civil(2024, 3, 1) - days_from_civil(2024, 1, 1), 60); // leap
+        assert_eq!(days_from_civil(2027, 1, 1) - days_from_civil(2026, 1, 1), 365);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn widget_format_uptime_shapes() {
+        assert_eq!(format_uptime(0), "已开机 00:00:00");
+        assert_eq!(format_uptime(65_000), "已开机 00:01:05");
+        assert_eq!(format_uptime(86_400_000 + 3_600_000), "已开机 1天 01:00:00");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn widget_network_line_formats_rates() {
+        let line = network_line((1_048_576, 524_288), (0, 0), 2.0);
+        assert!(line.contains("512 KB/s"), "{line}");
+        assert!(line.contains("256 KB/s"), "{line}");
+        assert!(network_line((0, 0), (0, 0), 0.0).contains("采样中"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn widget_countdown_parses_target_and_handles_empty() {
+        use windows_sys::Win32::Foundation::SYSTEMTIME;
+        let today = SYSTEMTIME {
+            wYear: 2026, wMonth: 11, wDayOfWeek: 0, wDay: 22,
+            wHour: 0, wMinute: 0, wSecond: 0, wMilliseconds: 0,
+        };
+        let line = countdown_line("2026-12-01 发版", &today);
+        assert!(line.contains("9 天"), "{line}");
+        assert!(line.contains("发版"), "{line}");
+        assert!(countdown_line("2026-11-22 今天", &today).contains("今天就是"));
+        assert!(countdown_line("2026-11-20 已过", &today).contains("已过去 2 天"));
+        assert!(countdown_line("2026-11-20", &today).contains("目标已过去 2 天"));
+        assert!(countdown_line("", &today).contains("countdown.value"));
+        assert!(countdown_line("garbage", &today).contains("格式"));
+        assert!(countdown_line("not-a-date", &today).contains("无效"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn widget_calendar_month_grid_has_weekday_header_and_today_marker() {
+        use windows_sys::Win32::Foundation::SYSTEMTIME;
+        let st = SYSTEMTIME {
+            wYear: 2026, wMonth: 11, wDayOfWeek: 0, wDay: 22,
+            wHour: 0, wMinute: 0, wSecond: 0, wMilliseconds: 0,
+        };
+        let grid = calendar_month_grid(&st);
+        assert!(grid.contains("2026年11月22日"), "{grid}");
+        assert!(grid.contains("星期日"), "{grid}");
+        assert!(grid.contains("[22]"), "{grid}");
+        assert!(grid.lines().count() >= 7);
+    }
 
     #[test]
     fn reload_keeps_current_shader_when_shader_config_is_unchanged() {
@@ -4178,6 +5209,14 @@ mod tests {
             organizer: Default::default(),
             note: Default::default(),
             sysmon: Default::default(),
+            calendar: Default::default(),
+            network: Default::default(),
+            disk: Default::default(),
+            uptime: Default::default(),
+            countdown: Default::default(),
+            battery: Default::default(),
+            stocks: Default::default(),
+            proctop: Default::default(),
             proxy: None,
             tray_double_click: aura_core::config::TrayDoubleClickAction::Next,
         }
@@ -4202,5 +5241,88 @@ mod tests {
             .write_to(&mut out, ImageFormat::Png)
             .unwrap();
         out.into_inner()
+    }
+
+    #[test]
+    fn hcl_editor_flips_an_inline_section_and_keeps_the_rest() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("aura.hcl");
+        fs::write(
+            &path,
+            "updater = { enabled = true, checkInterval = \"6h\" }\nstocks = { enabled = false, align = \"top_right\", monitor = 0, value = \"1.000001\" }\n",
+        )
+        .expect("write config");
+
+        set_hcl_section_enabled(&path, "stocks", true).expect("flip stocks");
+
+        let text = fs::read_to_string(&path).expect("read config");
+        assert!(text.contains("stocks = { enabled = true"), "{text}");
+        assert!(text.contains("align = \"top_right\""), "{text}");
+        assert!(text.contains("value = \"1.000001\""), "{text}");
+        // the unrelated section keeps its own value
+        assert!(text.contains("updater = { enabled = true"), "{text}");
+    }
+
+    #[test]
+    fn hcl_editor_uncomments_a_template_block() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("aura.hcl");
+        fs::write(
+            &path,
+            "#lyrics = {\n#\tenabled = false\n#\talign = \"bottom_center\"\n#}\n",
+        )
+        .expect("write config");
+
+        set_hcl_section_enabled(&path, "lyrics", true).expect("flip lyrics");
+
+        let text = fs::read_to_string(&path).expect("read config");
+        assert!(text.contains("lyrics = {"), "{text}");
+        assert!(text.contains("\tenabled = true"), "{text}");
+        assert!(text.contains("align = \"bottom_center\""), "{text}");
+        assert!(!text.contains("#lyrics"), "{text}");
+        assert!(!text.contains("#\tenabled"), "{text}");
+    }
+
+    #[test]
+    fn hcl_editor_appends_a_missing_section() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("aura.hcl");
+        fs::write(&path, "updater = { enabled = true }\n").expect("write config");
+
+        set_hcl_section_enabled(&path, "stocks", true).expect("add stocks");
+
+        let text = fs::read_to_string(&path).expect("read config");
+        assert!(text.contains("stocks = { enabled = true }"), "{text}");
+    }
+
+    #[test]
+    fn hcl_editor_inserts_the_key_when_the_section_has_none() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("aura.hcl");
+        fs::write(&path, "stocks = { align = \"top_right\" }\n").expect("write config");
+
+        set_hcl_section_enabled(&path, "stocks", true).expect("flip stocks");
+
+        let text = fs::read_to_string(&path).expect("read config");
+        assert!(text.contains("enabled = true"), "{text}");
+        assert!(text.contains("align = \"top_right\""), "{text}");
+    }
+
+    #[test]
+    fn hcl_editor_result_parses_with_the_real_config_parser() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("aura.hcl");
+        fs::write(
+            &path,
+            "#stocks = { enabled = false, align = \"top_right\", monitor = 0, refresh_sec = 60, value = \"1.000001\" }\n",
+        )
+        .expect("write config");
+
+        set_hcl_section_enabled(&path, "stocks", true).expect("flip stocks");
+
+        let loaded = aura_core::config::load_from_path_with_warnings(&path).expect("parse config");
+        assert!(loaded.config.stocks.enabled);
+        assert_eq!(loaded.config.stocks.value, "1.000001");
+        assert_eq!(loaded.config.stocks.refresh_sec, 60);
     }
 }

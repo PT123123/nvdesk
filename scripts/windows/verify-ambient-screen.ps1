@@ -25,7 +25,7 @@ public static class AuraVerifyWindow {
 '@
 
 $root = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $PSCommandPath))
-$binary = Join-Path $root 'target\release\aura-ui.exe'
+$binary = Join-Path $root 'target\release\nvdesk-ui.exe'
 if (-not (Test-Path $binary)) {
     Write-Error "build the release binaries first: cargo build --release -p aura-ui"
     exit 1

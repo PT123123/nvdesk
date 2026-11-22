@@ -13,8 +13,8 @@ nvdesk = **报告路线B** 的实现 + **aura**（壁纸管理器）的完整融
 | 进程 | 语言 | 职责 |
 |---|---|---|
 | `wallpaper-engine.exe` | C++20（`/MT` 静态，约 205KB） | 双拓扑挂载（Win10 Classic / Win11 24H2+ raised）、D3D11+DComp 渲染、MF 视频帧服务器、WIC 图片/GIF、歌词/时钟文字层、暂停策略、命名管道服务 |
-| `aura.exe`（daemon，Rust） | 融合自 aura | 托盘、调度/轮换、六个图源、模式仲裁（image/shader/video）、歌词服务（SMTC→LRCLIB）、天气服务（Open-Meteo）、图标显隐/网格整理、引擎生命周期 |
-| `aura-ui.exe`（Rust+Slint） | 融合自 aura | 设置窗（壁纸/RSS/设置/**视频** 四标签页）、壁纸选择器 |
+| `nvdesk.exe`（daemon，Rust） | 融合自 aura | 托盘、调度/轮换、六个图源、模式仲裁（image/shader/video）、歌词服务（SMTC→LRCLIB）、天气服务（Open-Meteo）、图标显隐/网格整理、引擎生命周期 |
+| `nvdesk-ui.exe`（Rust+Slint） | 融合自 aura | 设置窗（壁纸/RSS/设置/**视频** 四标签页）、壁纸选择器 |
 
 ## ⚡ 功能
 
@@ -26,7 +26,7 @@ nvdesk = **报告路线B** 的实现 + **aura**（壁纸管理器）的完整融
 - **硬解零拷贝**：`IMFMediaEngine` 帧服务器直写交换链后台缓冲
 - **桌面歌词**：任意 SMTC 播放器（网易云/QQ音乐/foobar2000/Edge/mpv…）→ LRCLIB 逐行淡入
 - **桌面时钟**：DWrite 文字层，仅内容变化时重绘
-- **桌面天气**：Open-Meteo（免 API key，走 `proxy`）→ 通用文本 widget（ABI v4 `NV_TEXT_FEED`），
+- **桌面天气**：Open-Meteo（免 API key，走 `proxy`）→ 通用文本 widget（ABI v7 `NV_TEXT_FEED`），
   daemon 是唯一联网方，引擎只渲染字符串
 - **widget 显示器锚定**：时钟/歌词/天气可各自指定放在哪块显示器（`monitor = 1..N`）
 - **桌面格子（organizer，真图标路线）**：扫描桌面文件夹按类型分组（文档/图片/视频/
@@ -34,10 +34,37 @@ nvdesk = **报告路线B** 的实现 + **aura**（壁纸管理器）的完整融
   （icons.rs 跨进程 ListView 搬运，与 Explorer 吸附收敛），格子背景由常驻线程的
   HWND_BOTTOM 分层窗口绘制（25H2 探针验证的唯一图标层之下合成槽位，仅变化时重绘，
   空闲零开销）。图标保持真实可交互：右键菜单/拖拽/重命名/删除全是 Explorer 原生。
-  image 模式日常可用（video 模式下自动休眠），托盘开关，关闭自动还原图标布局
+  image 模式日常可用（video 模式下自动休眠），托盘开关，关闭自动还原图标布局。
+  卡片本身也可交互：悬停高亮、单击展开详情菜单（可直接打开卡片内项目）、右键菜单
+  （编辑/重排/隐藏），拖动卡片标题/空白处按图标格吸附移动并持久化位置
 - **桌面便签**：多行文本便签（`note.text`，设置 UI 可编辑），引擎重启后自动恢复
 - **系统监控**：CPU / 内存占用文本 widget（`GetSystemTimes` + `GlobalMemoryStatusEx`，
   默认 2s 刷新，仅变化时发送）
+- **资源热点 Proctop**：桌面上的 CPU 占用排行（Top-N 进程 + 各自工作集内存）。
+  守护进程每秒一次 `NtQuerySystemInformation(SystemProcessInformation)` 枚举全部进程，
+  按进程名聚合后对 user+kernel CPU 时间做差分算出百分比，只在文本变化时推给引擎。
+  首次采样只建基线（显示「采样中…」），禁用时重置基线。
+  默认锚定到**竖屏显示器**——竖着的侧屏天生适合放一张纵向的排行表；
+  没有竖屏时退回主屏。显示器选择器会直接列出真实设备（含分辨率与「竖屏/主屏」标记）。
+- **更多桌面小组件**（ABI v7，全部本地采集、无需联网）：
+  - **日历**：当日年月日 + 星期，或整月网格（今日用 `[ ]` 标出，`value = "month" | "date"`）
+  - **网速**：`GetIfTable2` 累计字节差分，实时上/下行速率，自动跳过环回与断开的网卡
+  - **磁盘**：`GetDiskFreeSpaceExW` 逐盘占用率与容量（`value = "C:,D:"` 过滤，留空 = 所有固定盘）
+  - **运行时长**：`GetTickCount64` 开机时间，`N天 HH:MM:SS`
+  - **倒计时**：`value = "YYYY-MM-DD 事件名"`，自动算出还剩/已过多少天
+  - **电量**：`GetSystemPowerStatus` 百分比 + 充放电状态与剩余时间（台式机无电池自动隐藏）
+  - 六个组件共用引擎通用文字槽（slot 3..8），daemon 仅在文本变化时推送，空闲零开销；
+    设置窗「视频」页可逐个开关、设对齐/字号/显示器/刷新间隔
+- **桌面股票行情**：东方财富 push2 行情（免 API key）→ 通用文字 widget（ABI v7
+  `NV_WIDGET_STOCKS`，slot 9）。自选列表写在 `stocks.value`（`1.000001,600519,hk00700,usAAPL`，
+  沪深/港/美代码自动识别），daemon 每 `refresh_sec` 秒拉一次并格式化
+  「上证指数 3533.79 ▼1.23%」，引擎只渲染字符串；联网失败自动退避重试
+- **接管桌面右键菜单**：10ms 轮询线程识别落在桌面（Progman / SHELLDLL_DefView / WorkerW /
+  引擎窗口）上的右键，关掉 Explorer 的原生菜单后弹出 nvdesk 菜单：下一张壁纸 / 打开设置 /
+  桌面组件（时钟·歌词·天气·便签·系统监控·日历·网速·磁盘·运行时长·倒计时·电量·股票，
+  每项带勾选） / 桌面格子开关 / 重新整理格子 / 图标整理 / 恢复图标位置 / 退出。
+  勾选状态用真实配置解析器读出，改动直接写回 `~/.config/aura.hcl` 并热重载，
+  菜单、组件服务与引擎渲染始终一致；图标上的右键仍留给 Explorer
 - **图标显隐**：托盘一键（`WM_COMMAND 0x7402` + FolderView 兜底）
 - **图标网格整理**：托盘一键吸附回 Explorer 原生网格（自动推导格点原点，幂等），
   整理前自动快照原布局，可一键恢复
@@ -57,7 +84,7 @@ scripts\build-release.ps1            # 引擎 → cargo → 导入表合规检�
 
 产物：
 - `build\Release\wallpaper-engine.exe`（单文件，导入表仅系统 DLL）
-- `target\release\aura.exe` + `aura-ui.exe`（同目录含 `wallpaper-engine.exe` 副本）
+- `target\release\nvdesk.exe` + `nvdesk-ui.exe`（同目录含 `wallpaper-engine.exe` 副本）
 
 ## 🚀 使用
 
@@ -71,7 +98,7 @@ scripts\verify-desktop.ps1           # PrintWindow 截图 + 管道 NvStats
 #      video = { path = "C:/wallpapers/loop.mp4", muted = true }
 #      lyrics = { enabled = true, offset_ms = 0 }
 #      clock = { enabled = true, align = "top_right" }
-target\release\aura.exe
+target\release\nvdesk.exe
 ```
 
 模式互斥：`video` 时引擎持有桌面窗口；切回 `image`/`shader` 时引擎自动解挂保持常驻，
@@ -99,6 +126,19 @@ clock  = { enabled = false, align = "top_right",    font_scale = 1000, monitor =
 # 天气 widget：Open-Meteo 免费 API，location 为任意可地理编码的城市名
 weather = { enabled = false, align = "top_left", location = "北京",
             refresh_min = 30, font_scale = 1000, monitor = 0 }
+
+# 本地数据小组件（全部可选，value 为组件专属参数）
+calendar  = { enabled = true, align = "top_left",    monitor = 0, value = "month" }
+network   = { enabled = true, align = "top_right",   monitor = 0, refresh_sec = 2 }
+disk      = { enabled = true, align = "top_left",    monitor = 0, refresh_sec = 60, value = "C:,D:" }
+uptime    = { enabled = true, align = "bottom_left", monitor = 0, refresh_sec = 60 }
+countdown = { enabled = true, align = "top_center",  monitor = 0, value = "2027-01-01 元旦" }
+battery   = { enabled = true, align = "top_right",   monitor = 0, refresh_sec = 30 }
+
+# 股票行情 widget：东方财富 push2（免 API key），value 为自选代码列表
+# 代码前缀：sh/sz/hk/us（"sh600519"），或直接写交易所.代码（"1.000001"）
+stocks    = { enabled = true, align = "top_right",   monitor = 0, refresh_sec = 60,
+             value = "1.000001,0.399001,600519,usAAPL" }
 ```
 
 ## 明确不做（产品边界）

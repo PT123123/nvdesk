@@ -14,9 +14,16 @@ pub enum TrayEvent {
     /// Toggle the nvdesk lyrics widget; the main loop rewrites `lyrics.enabled`
     /// in the config and reloads so the tray label and engine stay in sync.
     ToggleLyrics,
+    /// Toggle one of the desktop widgets by name; the main loop rewrites
+    /// `<section>.enabled` in the config and reloads so the menu checkmarks,
+    /// the services and the engine stay in sync.
+    ToggleWidget(DesktopWidget),
     /// Toggle the organizer boxes (桌面格子); rewrites `organizer.enabled` in
     /// the config and reloads through the normal settings path.
     ToggleOrganizer,
+    /// Lay the desktop icons out into the configured cards again (new files,
+    /// manual drags) without touching the config.
+    ReorganizeOrganizer,
     /// Snap desktop icons back onto the spacing grid (positions journal-saved).
     TidyIcons,
     /// Put icons back where the last `TidyIcons` found them.
@@ -47,6 +54,84 @@ pub enum TrayEvent {
     ReorderWallpapers(Vec<String>),
     CheckForUpdates,
     Exit,
+}
+
+/// The desktop widgets the right-click menu can switch on and off.
+///
+/// `section` is the HCL block the setting lives in; `label` is what the menu
+/// shows. The order of [`DesktopWidget::ALL`] is the menu order and the
+/// command-id offset, so both must stay in sync.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DesktopWidget {
+    Clock,
+    Lyrics,
+    Weather,
+    Note,
+    Sysmon,
+    Calendar,
+    Network,
+    Disk,
+    Uptime,
+    Countdown,
+    Battery,
+    Stocks,
+    Proctop,
+}
+
+impl DesktopWidget {
+    pub const ALL: [DesktopWidget; 13] = [
+        DesktopWidget::Clock,
+        DesktopWidget::Lyrics,
+        DesktopWidget::Weather,
+        DesktopWidget::Note,
+        DesktopWidget::Sysmon,
+        DesktopWidget::Calendar,
+        DesktopWidget::Network,
+        DesktopWidget::Disk,
+        DesktopWidget::Uptime,
+        DesktopWidget::Countdown,
+        DesktopWidget::Battery,
+        DesktopWidget::Stocks,
+        DesktopWidget::Proctop,
+    ];
+
+    /// The HCL section that holds this widget's settings.
+    pub fn section(self) -> &'static str {
+        match self {
+            DesktopWidget::Clock => "clock",
+            DesktopWidget::Lyrics => "lyrics",
+            DesktopWidget::Weather => "weather",
+            DesktopWidget::Note => "note",
+            DesktopWidget::Sysmon => "sysmon",
+            DesktopWidget::Calendar => "calendar",
+            DesktopWidget::Network => "network",
+            DesktopWidget::Disk => "disk",
+            DesktopWidget::Uptime => "uptime",
+            DesktopWidget::Countdown => "countdown",
+            DesktopWidget::Battery => "battery",
+            DesktopWidget::Stocks => "stocks",
+            DesktopWidget::Proctop => "proctop",
+        }
+    }
+
+    /// The Chinese label the menu shows.
+    pub fn label(self) -> &'static str {
+        match self {
+            DesktopWidget::Clock => "时钟",
+            DesktopWidget::Lyrics => "歌词",
+            DesktopWidget::Weather => "天气",
+            DesktopWidget::Note => "便签",
+            DesktopWidget::Sysmon => "系统监控",
+            DesktopWidget::Calendar => "日历",
+            DesktopWidget::Network => "网速",
+            DesktopWidget::Disk => "磁盘",
+            DesktopWidget::Uptime => "运行时长",
+            DesktopWidget::Countdown => "倒计时",
+            DesktopWidget::Battery => "电量",
+            DesktopWidget::Stocks => "股票行情",
+            DesktopWidget::Proctop => "资源热点",
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -241,8 +326,9 @@ pub enum ClaimOutcome {
 
 #[cfg(windows)]
 pub use windows::{
-    claim_single_instance, load_app_icon, open_settings, set_desktop_menu_enabled,
-    tray_hwnd, try_acquire_single_instance, SingleInstanceGuard, TrayController,
+    claim_single_instance, desktop_menu_enabled, load_app_icon, open_settings,
+    set_desktop_menu_enabled, take_over_desktop_menu_at, tray_hwnd,
+    try_acquire_single_instance, SingleInstanceGuard, TrayController,
 };
 
 #[cfg(not(windows))]

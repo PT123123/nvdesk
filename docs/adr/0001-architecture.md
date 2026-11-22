@@ -197,3 +197,61 @@ nvdesk 同款菜单（覆盖桌面右键行为，用户要求）。
 计时），video 运行期间每 5s 采样 10 次并记录 p50/max，>30ms WARN——
 用户可从日志直接观察"壁纸运行 vs 停止"的输入延迟因果。探针实现注意：
 SendInput 绝对坐标默认映射主屏 + DPI 虚拟化，反射判定用 ±2px 容差。
+
+### v0.4（2026-11-22——股票行情组件与桌面右键接管）
+
+**1. ABI 升到 v7，新增 `NV_WIDGET_STOCKS`（slot 9）**
+
+通用文字槽从 9 个加到 10 个（`NVDESK_TEXT_SLOT_COUNT = 10`），引擎侧新增
+`NV_WIDGET_STOCKS = 11`（kind − `NV_WIDGET_TEXT` = slot 9）。
+
+**顺带修掉一个存量 bug**：引擎 `apply_command` / 管道侧的 kind 上界写死成
+`NV_WIDGET_NOTE`（slot 2），于是 calendar / network / disk / uptime / countdown /
+battery 六种 upsert 全被丢弃——组件配置写对了、daemon 也推了，屏幕上就是不出来。
+现在两处统一用 `NV_WIDGET_LAST_GENERIC`（`NV_WIDGET_TEXT + NVDESK_TEXT_SLOT_COUNT - 1`），
+并在头文件里写明"上界检查不得再硬编码某个 kind"。Rust 侧
+（`crates/nvdesk-bridge/src/abi.rs`）同步镜像并加了
+`NV_WIDGET_STOCKS == NV_WIDGET_TEXT + 9` / `NV_WIDGET_LAST_GENERIC == NV_WIDGET_BATTERY + 1`
+的编译期断言。
+
+**2. 股票行情：东方财富 push2**
+
+- 端点 `https://push2.eastmoney.com/api/qt/ulist.np/get`，字段
+  `f1,f2,f3,f4,f12,f13,f14`，返回 UTF-8 JSON，**无需 API key**。
+- 市场号：1 = 沪、0 = 深、116 = 港、105 = NASDAQ、106 = NYSE。
+- 价格是定点数：`f1` 是小数位数，`f2 / 10^f1` 才是价格，`f3` 是百分比×100。
+- 代码归一化在 `aura-core/src/stocks.rs`：`sh/sz/hk/us` 前缀、6 位裸代码按首位
+  猜沪深（6/5/9 → 沪，其余 → 深）、`市场.代码` 直通；美股同时探测 105 与 106，
+  先命中者保留（同代码去重）。
+- 联网方仍然只有 daemon（与天气/歌词同一条纪律）：引擎只收字符串。
+  daemon 侧独立线程 + current-thread runtime 拉取，失败退避 120s，
+  文本不变不重推（与天气服务同构）。
+
+**3. 接管桌面右键菜单**
+
+- 沿用 v0.3.1 的 10ms 轮询（**不用 LL 钩子**，钩子会把输入量化到 50ms），
+  但把命中类补全为 `Progman / SHELLDLL_DefView / WorkerW / nvdesk_engine_window`：
+  引擎持有桌面时，点击落在引擎窗口上，只认 shell 类就永远等不到。
+- 流程：右键落下 → 等松开 → 等 140ms 让 Explorer 的 `#32768` 菜单弹出 →
+  关闭它 → 用 `WM_DESKTOP_MENU`（带点击坐标）把菜单请求投给托盘 HWND →
+  `TrackPopupMenu(TPM_RETURNCMD)`。
+- 菜单内容：下一张壁纸 / 打开设置 / **桌面组件子菜单**（12 个组件，带勾选）/
+  桌面格子开关 / 重新整理格子 / 图标整理 / 恢复图标位置 / 退出。
+- **勾选状态用真实解析器读**（`config::load_from_path_with_warnings`），不再用
+  手写行扫描——手写扫描会与 daemon 实际生效的配置漂移，而且配置被注释掉时
+  恒读成"关"。
+- **开关写回 HCL**：daemon 收到 `TrayEvent::ToggleWidget` 后改写
+  `~/.config/aura.hcl` 里对应段的 `enabled`，再走 `ReloadSettings` 热重载，
+  菜单勾选 / 组件服务 / 引擎渲染三边始终一致。
+  改写器（`set_hcl_section_enabled`）处理三种形态：单行内联对象、多行对象、
+  以及配置生成器写下的**注释模板**（就地取消注释并翻转 `enabled`）；
+  段完全缺失时追加一段。只翻 `enabled` 那一个布尔 token，段内其它设置不动。
+
+**本端选择**：HCL 是用文本改写而不是走完整设置窗的往返写回——设置窗写回会
+重排整个文件、丢注释、覆盖用户在别处的编辑；桌面菜单这种"改一个布尔"的
+高频操作要的是最小改动。代价是文本改写要自己处理 HCL 的三种形态，
+所以它单独有测试覆盖（含"改完后能被真实解析器读回来"这一条）。
+
+**4. 菜单里的组件开关与托盘开关共用一条路径**：歌词/桌面格子的旧翻版器
+（按行替换 `true`/`false`）在"配置里该段是注释"时直接失败，已一并换成
+上面的通用改写器。

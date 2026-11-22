@@ -1,7 +1,13 @@
 [package]
 name = "aura-ui"
-version = "1.2.21"
+version = "1.2.25"
 edition = "2021"
+# Built as `nvdesk-ui.exe`, next to `nvdesk.exe`.
+autobins = false
+
+[[bin]]
+name = "nvdesk-ui"
+path = "src/main.rs"
 
 [dependencies]
 aura-core = { path = "../aura-core" }

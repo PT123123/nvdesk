@@ -488,7 +488,7 @@ dependencies = [
 
 [[package]]
 name = "aura"
-version = "1.2.21"
+version = "1.2.25"
 dependencies = [
  "anyhow",
  "aura-core",
@@ -506,13 +506,14 @@ dependencies = [
 
 [[package]]
 name = "aura-core"
-version = "1.2.25"
+version = "1.2.29"
 dependencies = [
  "anyhow",
  "async-trait",
  "blake3",
  "bytemuck",
  "dirs",
+ "encoding_rs",
  "feed-rs",
  "futures-util",
  "gag",
@@ -552,7 +553,7 @@ dependencies = [
 
 [[package]]
 name = "aura-ui"
-version = "1.2.21"
+version = "1.2.25"
 dependencies = [
  "anyhow",
  "aura-core",

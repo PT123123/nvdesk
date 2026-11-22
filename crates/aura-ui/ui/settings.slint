@@ -1,4 +1,4 @@
-import { Button, CheckBox, ComboBox, GroupBox, HorizontalBox, LineEdit, ListView, ScrollView, Spinner, SpinBox, VerticalBox } from "std-widgets.slint";
+import { Button, CheckBox, ComboBox, GroupBox, HorizontalBox, LineEdit, ListView, ScrollView, Spinner, SpinBox, Switch, VerticalBox } from "std-widgets.slint";
 
 struct WallpaperCell {
     path: string,
@@ -56,6 +56,181 @@ struct SourceRow {
     kind: string,
     address: string,
     detail: string,
+}
+
+// One editable desktop card of the organizer ("文件夹 · 36 项"). `kind`:
+// 0 = folders, 1 = extensions, 2 = everything else. `color` indexes the
+// accent presets (0 = default glass white).
+export struct DesktopGroupRow {
+    title: string,
+    kind: int,
+    extensions: string,
+    color: int,
+    include: string,
+    enabled: bool,
+}
+
+// Shared settings card for every desktop text widget (clock / lyrics /
+// weather / note / sysmon / calendar / network / disk / uptime / countdown /
+// battery / stocks / proctop). Properties are two-way bound to the root's
+// per-widget fields at each use site (`<=>`), so one definition covers them
+// all.
+//
+// Layout: a header row (name + one-line purpose + on/off switch), a divider,
+// then a two-column field grid where every control carries a label that says
+// what it does. The old design crammed "对齐/字号/显示器" into one horizontal
+// strip with no explanation, which is why the page read as a wall of knobs.
+component WidgetCard inherits Rectangle {
+    in property <string> card-title;
+    /// One line explaining what the widget shows and where the data comes from.
+    in property <string> card-desc: "";
+    in-out property <bool> widget-enabled;
+    in-out property <int> align-index;
+    in-out property <int> font-scale;
+    in-out property <int> monitor;
+    in-out property <int> refresh-sec;
+    in-out property <string> value;
+    in property <string> value-label: "参数";
+    in property <string> value-placeholder: "";
+    in property <bool> show-value: false;
+    in property <bool> show-refresh: true;
+    in property <string> refresh-label: "刷新间隔";
+    in property <int> refresh-minimum: 1;
+    in property <int> refresh-maximum: 3600;
+    in property <string> refresh-unit: "秒";
+    /// A third numeric field (lyrics sync offset).
+    in-out property <int> offset-ms;
+    in property <bool> show-offset: false;
+    in property <string> offset-label: "偏移";
+    in property <int> offset-minimum: -10000;
+    in property <int> offset-maximum: 10000;
+    in property <string> offset-unit: "毫秒";
+    /// Real display list; index 0 = whole desktop.
+    in property <[string]> monitor-labels: ["整个桌面（跨所有显示器）"];
+
+    background: #262a31;
+    border-width: 1px;
+    border-color: root.widget-enabled ? #3f6ea8 : #333840;
+    border-radius: 10px;
+    vertical-stretch: 0;
+
+    VerticalBox {
+        padding: 14px;
+        spacing: 10px;
+
+        // --- header: name on the left, switch on the right ---
+        HorizontalBox {
+            spacing: 12px;
+            alignment: start;
+
+            VerticalBox {
+                spacing: 2px;
+                vertical-stretch: 1;
+                Text {
+                    text: root.card-title;
+                    color: #e8ecf2;
+                    font-size: 14px;
+                    font-weight: 600;
+                }
+                Text {
+                    text: root.card-desc;
+                    color: #8b94a3;
+                    font-size: 11px;
+                    wrap: word-wrap;
+                }
+            }
+
+            Rectangle { horizontal-stretch: 1; }
+
+            Switch {
+                checked: root.widget-enabled;
+                toggled => { root.widget-enabled = self.checked; }
+            }
+        }
+
+        Rectangle { height: 1px; background: #363b44; }
+
+        // --- field grid ---
+        HorizontalBox {
+            spacing: 16px;
+
+            // Column 1: position + size
+            VerticalBox {
+                spacing: 6px;
+                horizontal-stretch: 1;
+
+                HorizontalBox {
+                    spacing: 8px;
+                    Text { text: "位置"; color: #8b94a3; font-size: 12px; vertical-alignment: center; }
+                    ComboBox {
+                        horizontal-stretch: 1;
+                        model: ["底部居中", "左上", "顶部居中", "右上", "左下", "右下"];
+                        current-index: root.align-index;
+                        selected => { root.align-index = self.current-index; }
+                    }
+                }
+                HorizontalBox {
+                    spacing: 8px;
+                    Text { text: "字号"; color: #8b94a3; font-size: 12px; vertical-alignment: center; }
+                    SpinBox {
+                        horizontal-stretch: 1;
+                        minimum: 500;
+                        maximum: 4000;
+                        value: root.font-scale;
+                        edited => { root.font-scale = round(self.value); }
+                    }
+                }
+            }
+
+            // Column 2: display + the widget-specific fields
+            VerticalBox {
+                spacing: 6px;
+                horizontal-stretch: 1;
+
+                HorizontalBox {
+                    spacing: 8px;
+                    Text { text: "显示在"; color: #8b94a3; font-size: 12px; vertical-alignment: center; }
+                    ComboBox {
+                        horizontal-stretch: 1;
+                        model: root.monitor-labels;
+                        current-index: root.monitor;
+                        selected => { root.monitor = self.current-index; }
+                    }
+                }
+                HorizontalBox {
+                    spacing: 8px;
+                    if root.show-refresh: Text { text: root.refresh-label; color: #8b94a3; font-size: 12px; vertical-alignment: center; }
+                    if root.show-refresh: SpinBox {
+                        horizontal-stretch: 1;
+                        minimum: root.refresh-minimum;
+                        maximum: root.refresh-maximum;
+                        value: root.refresh-sec;
+                        edited => { root.refresh-sec = round(self.value); }
+                    }
+                    if root.show-refresh: Text { text: root.refresh-unit; color: #8b94a3; font-size: 12px; vertical-alignment: center; }
+                }
+                HorizontalBox {
+                    spacing: 8px;
+                    if root.show-offset: Text { text: root.offset-label; color: #8b94a3; font-size: 12px; vertical-alignment: center; }
+                    if root.show-offset: SpinBox {
+                        horizontal-stretch: 1;
+                        minimum: root.offset-minimum;
+                        maximum: root.offset-maximum;
+                        value: root.offset-ms;
+                        edited => { root.offset-ms = round(self.value); }
+                    }
+                    if root.show-offset: Text { text: root.offset-unit; color: #8b94a3; font-size: 12px; vertical-alignment: center; }
+                    if root.show-value: Text { text: root.value-label; color: #8b94a3; font-size: 12px; vertical-alignment: center; }
+                    if root.show-value: LineEdit {
+                        horizontal-stretch: 1;
+                        text: root.value;
+                        placeholder-text: root.value-placeholder;
+                        edited => { root.value = self.text; }
+                    }
+                }
+            }
+        }
+    }
 }
 
 // Small pill-shaped toggle used by the display chooser.
@@ -389,7 +564,7 @@ component TabButton inherits Rectangle {
 // fresh thread could silently fail to appear. One window, one event loop, one
 // thread fixes that and gives the picker a place to live next to settings.
 export component AuraWindow inherits Window {
-    title: "Aura";
+    title: "nvdesk";
     preferred-width: 1100px;
     preferred-height: 780px;
     min-width: 780px;
@@ -400,6 +575,17 @@ export component AuraWindow inherits Window {
     in-out property <int> current-tab: 0;
     /// Build version, shown in the tab bar and inside the settings form.
     in property <string> app-version: "";
+
+    /// Real attached displays, filled from the OS enumeration at startup.
+    /// Index 0 is "whole desktop"; index N maps to display N (1-based, the
+    /// same numbering the engine uses for `NvCmd.monitor`).
+    in property <[string]> monitor-labels: ["整个桌面（跨所有显示器）"];
+    /// The organizer's picker has a different index 0: the organizer anchors
+    /// to the primary display there, not to the whole virtual desktop.
+    in property <[string]> organizer-monitor-labels: ["主显示器"];
+    /// Index of the display the widgets prefer (the portrait one when there
+    /// is one). Used as the default when a widget has no explicit monitor.
+    in property <int> preferred-monitor: 0;
 
     // ================= settings form properties =================
     in-out property <int> renderer-index: 0;
@@ -459,6 +645,25 @@ export component AuraWindow inherits Window {
     in-out property <int> weather-monitor: 0;
     in-out property <bool> organizer-enabled: false;
     in-out property <int> organizer-monitor: 0;
+    // Card fill opacity in percent and the "leave alone" list.
+    in-out property <int> organizer-opacity: 20;
+    in-out property <string> organizer-ignore: "";
+    // Editable desktop cards, in layout order. The host mutates this model and
+    // writes it back to `organizer.groups` on save.
+    in-out property <[DesktopGroupRow]> desktop-groups: [];
+    // True once the config file was actually read: an empty list then means
+    // "the user removed every card", not "the form failed to load".
+    in property <bool> desktop-groups-loaded: false;
+    callback group-add();
+    callback group-remove(int);
+    callback group-move(int, int);
+    callback group-title-changed(int, string);
+    callback group-exts-changed(int, string);
+    callback group-kind-changed(int, int);
+    callback group-color-changed(int, int);
+    callback group-include-changed(int, string);
+    callback group-enabled-changed(int, bool);
+    callback clear-drag-overrides();
     in-out property <bool> note-enabled: false;
     in-out property <string> note-text: "";
     in-out property <int> note-align-index: 1;
@@ -468,6 +673,56 @@ export component AuraWindow inherits Window {
     in-out property <int> sysmon-align-index: 3;
     in-out property <int> sysmon-refresh-sec: 2;
     in-out property <int> sysmon-monitor: 0;
+    in-out property <int> sysmon-font-scale: 1000;
+    // Six local-data widget cards (two-way bound to LocalWidgetCard).
+    in-out property <bool> calendar-enabled: false;
+    in-out property <int> calendar-align-index: 1;
+    in-out property <int> calendar-font-scale: 1000;
+    in-out property <int> calendar-monitor: 0;
+    in-out property <int> calendar-refresh-sec: 60;
+    in-out property <string> calendar-value: "month";
+    in-out property <bool> network-enabled: false;
+    in-out property <int> network-align-index: 3;
+    in-out property <int> network-font-scale: 1000;
+    in-out property <int> network-monitor: 0;
+    in-out property <int> network-refresh-sec: 2;
+    in-out property <string> network-value: "";
+    in-out property <bool> disk-enabled: false;
+    in-out property <int> disk-align-index: 1;
+    in-out property <int> disk-font-scale: 1000;
+    in-out property <int> disk-monitor: 0;
+    in-out property <int> disk-refresh-sec: 60;
+    in-out property <string> disk-value: "";
+    in-out property <bool> uptime-enabled: false;
+    in-out property <int> uptime-align-index: 4;
+    in-out property <int> uptime-font-scale: 1000;
+    in-out property <int> uptime-monitor: 0;
+    in-out property <int> uptime-refresh-sec: 60;
+    in-out property <string> uptime-value: "";
+    in-out property <bool> countdown-enabled: false;
+    in-out property <int> countdown-align-index: 2;
+    in-out property <int> countdown-font-scale: 1000;
+    in-out property <int> countdown-monitor: 0;
+    in-out property <int> countdown-refresh-sec: 60;
+    in-out property <string> countdown-value: "";
+    in-out property <bool> battery-enabled: false;
+    in-out property <int> battery-align-index: 3;
+    in-out property <int> battery-font-scale: 1000;
+    in-out property <int> battery-monitor: 0;
+    in-out property <int> battery-refresh-sec: 30;
+    in-out property <string> battery-value: "";
+    in-out property <bool> stocks-enabled: false;
+    in-out property <int> stocks-align-index: 3;
+    in-out property <int> stocks-font-scale: 1000;
+    in-out property <int> stocks-monitor: 0;
+    in-out property <int> stocks-refresh-sec: 60;
+    in-out property <string> stocks-value: "1.000001,0.399001";
+    in-out property <bool> proctop-enabled: false;
+    in-out property <int> proctop-align-index: 3;
+    in-out property <int> proctop-font-scale: 1000;
+    in-out property <int> proctop-monitor: 0;
+    in-out property <int> proctop-refresh-sec: 2;
+    in-out property <string> proctop-value: "5";
     in-out property <int> log-level-index: 2;
     in-out property <string> cache-dir: "";
     in-out property <string> state-file: "";
@@ -642,7 +897,7 @@ export component AuraWindow inherits Window {
             Rectangle { horizontal-stretch: 1; }
 
             Text {
-                text: "Aura " + root.app-version;
+                text: "nvdesk " + root.app-version;
                 color: #8a8a8a;
                 font-size: 12px;
                 vertical-alignment: center;
@@ -1389,7 +1644,7 @@ export component AuraWindow inherits Window {
                         wrap: word-wrap;
                     }
                     Text {
-                        text: "预览图片下载到系统临时目录（%TEMP%\\aura-rss-preview），不进共享缓存、不参与自动轮换。连不上订阅站点时，在“设置”页填 HTTP 代理并保存。";
+                        text: "预览图片下载到系统临时目录（%TEMP%\\nvdesk-rss-preview），不进共享缓存、不参与自动轮换。连不上订阅站点时，在“设置”页填 HTTP 代理并保存。";
                         color: #757575;
                         font-size: 11px;
                         wrap: word-wrap;
@@ -1417,7 +1672,7 @@ export component AuraWindow inherits Window {
                                 VerticalBox {
                                     spacing: 6px;
                                     Text { text: "版本 Version"; color: #e0e0e0; }
-                                    Text { text: "Aura " + root.app-version; color: #c8c8c8; }
+                                    Text { text: "nvdesk " + root.app-version; color: #c8c8c8; }
                                 }
                             }
 
@@ -1708,7 +1963,7 @@ export component AuraWindow inherits Window {
                                         }
                                     }
                                     Text {
-                                        text: "这些字段就是 wallhaven.cc 搜索页用的参数，Aura 只是把它们原样拼进请求；网站无法识别的值会被忽略而不是报错。";
+                                        text: "这些字段就是 wallhaven.cc 搜索页用的参数，nvdesk 只是把它们原样拼进请求；网站无法识别的值会被忽略而不是报错。";
                                         color: #8a8a8a;
                                         font-size: 11px;
                                         wrap: word-wrap;
@@ -1785,6 +2040,20 @@ export component AuraWindow inherits Window {
                                         font-size: 11px;
                                         wrap: word-wrap;
                                     }
+                                    HorizontalBox {
+                                        spacing: 8px;
+                                        Text { text: "桌面分组"; color: #e0e0e0; vertical-alignment: center; }
+                                        Button {
+                                            text: "编辑分组卡片（在“视频”页）";
+                                            clicked => { root.current-tab = 3; }
+                                        }
+                                    }
+                                    Text {
+                                        text: "桌面格子把真实桌面图标按卡片分组：卡片可改名、换类型、调顺序、新增或停用，保存后立即重排。";
+                                        color: #8a8a8a;
+                                        font-size: 11px;
+                                        wrap: word-wrap;
+                                    }
                                 }
                             }
                         }
@@ -1818,6 +2087,19 @@ export component AuraWindow inherits Window {
 
                         VerticalBox {
                             spacing: 10px;
+
+                            Text {
+                                text: "视频与背景";
+                                color: #e8ecf2;
+                                font-size: 15px;
+                                font-weight: 600;
+                            }
+                            Text {
+                                text: "动态壁纸铺在桌面图标下方。启用下面任一桌面组件，都需要先把“设置”里的渲染模式切成“视频”。";
+                                color: #8b94a3;
+                                font-size: 11px;
+                                wrap: word-wrap;
+                            }
 
                             GroupBox {
                                 title: "视频壁纸 Video Wallpaper（需在“设置”里把模式切到“视频 Video”）";
@@ -1858,141 +2140,75 @@ export component AuraWindow inherits Window {
                                 }
                             }
 
-                            GroupBox {
-                                title: "歌词 Lyrics（SMTC → LRCLIB）";
-                                VerticalBox {
-                                    spacing: 8px;
-                                    CheckBox {
-                                        text: "启用桌面歌词";
-                                        checked: root.lyrics-enabled;
-                                        toggled => { root.lyrics-enabled = self.checked; }
-                                    }
-                                    HorizontalBox {
-                                        spacing: 8px;
-                                        Text { text: "偏移 (毫秒)"; color: #e0e0e0; vertical-alignment: center; }
-                                        SpinBox {
-                                            minimum: -10000;
-                                            maximum: 10000;
-                                            value: root.lyrics-offset-ms;
-                                            edited => { root.lyrics-offset-ms = round(self.value); }
-                                        }
-                                        Text { text: "对齐"; color: #e0e0e0; vertical-alignment: center; }
-                                        ComboBox {
-                                            model: ["底部居中", "左上", "顶部居中", "右上", "左下", "右下"];
-                                            current-index: root.lyrics-align-index;
-                                            selected => { root.lyrics-align-index = self.current-index; }
-                                        }
-                                        Text { text: "字号"; color: #e0e0e0; vertical-alignment: center; }
-                                        SpinBox {
-                                            minimum: 500;
-                                            maximum: 4000;
-                                            value: root.lyrics-font-scale;
-                                            edited => { root.lyrics-font-scale = round(self.value); }
-                                        }
-                                        Text { text: "显示器"; color: #e0e0e0; vertical-alignment: center; }
-                                        ComboBox {
-                                            model: ["整个桌面", "显示器 1", "显示器 2", "显示器 3", "显示器 4"];
-                                            current-index: root.lyrics-monitor;
-                                            selected => { root.lyrics-monitor = self.current-index; }
-                                        }
-                                    }
-                                    Text {
-                                        text: "歌词来自系统播放器（网易云/QQ音乐/foobar2000/Edge 等任意 SMTC 源）+ LRCLIB 在线歌词库，逐行淡入显示。托盘菜单可随时开关。";
-                                        color: #8a8a8a;
-                                        font-size: 11px;
-                                        wrap: word-wrap;
-                                    }
-                                }
+                            Text {
+                                text: "桌面文字组件";
+                                color: #e8ecf2;
+                                font-size: 15px;
+                                font-weight: 600;
+                            }
+                            Text {
+                                text: "直接画在桌面上的文字。每个组件独立开关，开关在卡片右上角；显示位置和显示器可以单独选。";
+                                color: #8b94a3;
+                                font-size: 11px;
+                                wrap: word-wrap;
                             }
 
-                            GroupBox {
-                                title: "时钟 Clock";
-                                VerticalBox {
-                                    spacing: 8px;
-                                    CheckBox {
-                                        text: "启用桌面时钟";
-                                        checked: root.clock-enabled;
-                                        toggled => { root.clock-enabled = self.checked; }
-                                    }
-                                    HorizontalBox {
-                                        spacing: 8px;
-                                        Text { text: "对齐"; color: #e0e0e0; vertical-alignment: center; }
-                                        ComboBox {
-                                            model: ["底部居中", "左上", "顶部居中", "右上", "左下", "右下"];
-                                            current-index: root.clock-align-index;
-                                            selected => { root.clock-align-index = self.current-index; }
-                                        }
-                                        Text { text: "字号"; color: #e0e0e0; vertical-alignment: center; }
-                                        SpinBox {
-                                            minimum: 500;
-                                            maximum: 4000;
-                                            value: root.clock-font-scale;
-                                            edited => { root.clock-font-scale = round(self.value); }
-                                        }
-                                        Text { text: "显示器"; color: #e0e0e0; vertical-alignment: center; }
-                                        ComboBox {
-                                            model: ["整个桌面", "显示器 1", "显示器 2", "显示器 3", "显示器 4"];
-                                            current-index: root.clock-monitor;
-                                            selected => { root.clock-monitor = self.current-index; }
-                                        }
-                                    }
-                                }
+                            WidgetCard {
+                                card-title: "歌词 Lyrics";
+                                card-desc: "读取系统播放器当前曲目（网易云 / QQ音乐 / Edge 等任意 SMTC 源），歌词来自 LRCLIB，逐行淡入。";
+                                widget-enabled <=> root.lyrics-enabled;
+                                align-index <=> root.lyrics-align-index;
+                                font-scale <=> root.lyrics-font-scale;
+                                monitor <=> root.lyrics-monitor;
+                                offset-ms <=> root.lyrics-offset-ms;
+                                show-offset: true;
+                                offset-label: "时间偏移";
+                                offset-unit: "毫秒";
+                                show-refresh: false;
+                                monitor-labels: root.monitor-labels;
                             }
 
-                            GroupBox {
-                                title: "天气 Weather（Open-Meteo，免 API key）";
-                                VerticalBox {
-                                    spacing: 8px;
-                                    CheckBox {
-                                        text: "启用桌面天气";
-                                        checked: root.weather-enabled;
-                                        toggled => { root.weather-enabled = self.checked; }
-                                    }
-                                    HorizontalBox {
-                                        spacing: 8px;
-                                        Text { text: "城市"; color: #e0e0e0; vertical-alignment: center; }
-                                        LineEdit {
-                                            text: root.weather-location;
-                                            placeholder-text: "如：北京 / Shanghai";
-                                            edited => { root.weather-location = self.text; }
-                                        }
-                                        Text { text: "对齐"; color: #e0e0e0; vertical-alignment: center; }
-                                        ComboBox {
-                                            model: ["底部居中", "左上", "顶部居中", "右上", "左下", "右下"];
-                                            current-index: root.weather-align-index;
-                                            selected => { root.weather-align-index = self.current-index; }
-                                        }
-                                        Text { text: "显示器"; color: #e0e0e0; vertical-alignment: center; }
-                                        ComboBox {
-                                            model: ["整个桌面", "显示器 1", "显示器 2", "显示器 3", "显示器 4"];
-                                            current-index: root.weather-monitor;
-                                            selected => { root.weather-monitor = self.current-index; }
-                                        }
-                                    }
-                                    HorizontalBox {
-                                        spacing: 8px;
-                                        Text { text: "刷新 (分钟)"; color: #e0e0e0; vertical-alignment: center; }
-                                        SpinBox {
-                                            minimum: 5;
-                                            maximum: 720;
-                                            value: root.weather-refresh-min;
-                                            edited => { root.weather-refresh-min = round(self.value); }
-                                        }
-                                        Text { text: "字号"; color: #e0e0e0; vertical-alignment: center; }
-                                        SpinBox {
-                                            minimum: 500;
-                                            maximum: 4000;
-                                            value: root.weather-font-scale;
-                                            edited => { root.weather-font-scale = round(self.value); }
-                                        }
-                                    }
-                                    Text {
-                                        text: "数据来自 Open-Meteo（免 API key），城市名需能被地理编码。需要网络访问，走 proxy 配置；代理不可用时自动尝试直连。";
-                                        color: #8a8a8a;
-                                        font-size: 11px;
-                                        wrap: word-wrap;
-                                    }
-                                }
+                            WidgetCard {
+                                card-title: "时钟 Clock";
+                                card-desc: "桌面上的数字时钟，纯本地渲染，只在分钟变化时重绘。";
+                                widget-enabled <=> root.clock-enabled;
+                                align-index <=> root.clock-align-index;
+                                font-scale <=> root.clock-font-scale;
+                                monitor <=> root.clock-monitor;
+                                show-refresh: false;
+                                monitor-labels: root.monitor-labels;
+                            }
+
+                            WidgetCard {
+                                card-title: "天气 Weather";
+                                card-desc: "当前气温与天气状况，数据来自 Open-Meteo（免 API key），需要联网。";
+                                widget-enabled <=> root.weather-enabled;
+                                align-index <=> root.weather-align-index;
+                                font-scale <=> root.weather-font-scale;
+                                monitor <=> root.weather-monitor;
+                                value <=> root.weather-location;
+                                show-value: true;
+                                value-label: "城市";
+                                value-placeholder: "如：北京 / Shanghai";
+                                show-refresh: true;
+                                refresh-label: "刷新间隔";
+                                refresh-minimum: 5;
+                                refresh-maximum: 720;
+                                refresh-unit: "分钟";
+                                monitor-labels: root.monitor-labels;
+                            }
+
+                            Text {
+                                text: "桌面整理";
+                                color: #e8ecf2;
+                                font-size: 15px;
+                                font-weight: 600;
+                            }
+                            Text {
+                                text: "把桌面上的真实图标按类型收进格子。图标本身仍是系统的，双击、拖拽、重命名照常可用。";
+                                color: #8b94a3;
+                                font-size: 11px;
+                                wrap: word-wrap;
                             }
 
                             GroupBox {
@@ -2008,95 +2224,293 @@ export component AuraWindow inherits Window {
                                         spacing: 8px;
                                         Text { text: "显示器"; color: #e0e0e0; vertical-alignment: center; }
                                         ComboBox {
-                                            model: ["主显示器", "显示器 1", "显示器 2", "显示器 3", "显示器 4"];
+                                            model: root.organizer-monitor-labels;
                                             current-index: root.organizer-monitor;
                                             selected => { root.organizer-monitor = self.current-index; }
                                         }
                                     }
                                     Text {
-                                        text: "扫描桌面文件夹并按类型分组（文档/图片/视频/音乐/压缩包/安装包/快捷方式/文件夹/其他），格子里的条目双击打开、悬停高亮。仅在“视频”模式下可用：格子渲染期间桌面图标保持隐藏，关闭格子或退出视频模式后图标恢复原样。托盘菜单也可随时开关；桌面文件变化每 30 秒自动重扫。";
+                                        text: "扫描桌面文件夹并按下面这些卡片分组，卡片里的条目就是真实桌面图标（双击打开、拖拽、重命名都照常）。卡片可改名、换类型、调顺序、新增或停用；保存后立即重排。把图标拖进另一张卡片即永久归到那组；双击桌面卡片的标题可直接打开本页。";
                                         color: #8a8a8a;
                                         font-size: 11px;
                                         wrap: word-wrap;
                                     }
-                                }
-                            }
 
-                            GroupBox {
-                                title: "便签 Sticky Note";
-                                VerticalBox {
-                                    spacing: 8px;
-                                    CheckBox {
-                                        text: "启用桌面便签";
-                                        checked: root.note-enabled;
-                                        toggled => { root.note-enabled = self.checked; }
+                                    Rectangle { height: 1px; background: #3a3f47; }
+
+                                    Text {
+                                        text: "桌面分组（勾选框 = 启用；↑↓ 调顺序；类型：文件夹 / 按扩展名 / 其他）";
+                                        color: #e0e0e0;
+                                        font-size: 12px;
+                                        font-weight: 600;
+                                        wrap: word-wrap;
                                     }
+
                                     HorizontalBox {
                                         spacing: 8px;
-                                        Text { text: "内容"; color: #e0e0e0; vertical-alignment: center; }
+                                        Text { text: "格子透明度"; color: #e0e0e0; vertical-alignment: center; }
+                                        SpinBox {
+                                            width: 96px;
+                                            minimum: 0;
+                                            maximum: 80;
+                                            value: root.organizer-opacity;
+                                            edited => { root.organizer-opacity = round(self.value); }
+                                        }
+                                        Text { text: "%"; color: #8a8a8a; vertical-alignment: center; }
+                                        Text { text: "忽略"; color: #e0e0e0; vertical-alignment: center; }
                                         LineEdit {
-                                            text: root.note-text;
-                                            placeholder-text: "便签内容（多行文本可在配置文件 note.text 中用 \\n 换行）";
-                                            edited => { root.note-text = self.text; }
+                                            width: 420px;
+                                            text: root.organizer-ignore;
+                                            placeholder-text: "*.tmp, desktop.ini（不参与分组，保持原位）";
+                                            edited => { root.organizer-ignore = self.text; }
                                         }
                                     }
+
+                                    for group[i] in root.desktop-groups: Rectangle {
+                                        height: 70px;
+                                        border-radius: 6px;
+                                        background: group.enabled ? #ffffff10 : #ffffff06;
+
+                                        VerticalBox {
+                                            padding: 4px;
+                                            spacing: 4px;
+
+                                            HorizontalBox {
+                                                spacing: 6px;
+
+                                                CheckBox {
+                                                    checked: group.enabled;
+                                                    toggled => { root.group-enabled-changed(i, self.checked); }
+                                                }
+                                                LineEdit {
+                                                    width: 108px;
+                                                    text: group.title;
+                                                    placeholder-text: "分组名";
+                                                    edited => { root.group-title-changed(i, self.text); }
+                                                }
+                                                ComboBox {
+                                                    width: 108px;
+                                                    model: ["文件夹", "按扩展名", "其他"];
+                                                    current-index: group.kind;
+                                                    selected => { root.group-kind-changed(i, self.current-index); }
+                                                }
+                                                LineEdit {
+                                                    width: 250px;
+                                                    visible: group.kind == 1;
+                                                    text: group.extensions;
+                                                    placeholder-text: "doc, docx, pdf";
+                                                    edited => { root.group-exts-changed(i, self.text); }
+                                                }
+                                                Button {
+                                                    text: "↑";
+                                                    enabled: i > 0;
+                                                    clicked => { root.group-move(i, -1); }
+                                                }
+                                                Button {
+                                                    text: "↓";
+                                                    enabled: i + 1 < root.desktop-groups.length;
+                                                    clicked => { root.group-move(i, 1); }
+                                                }
+                                                Button {
+                                                    text: "删除";
+                                                    clicked => { root.group-remove(i); }
+                                                }
+                                            }
+
+                                            HorizontalBox {
+                                                spacing: 6px;
+                                                padding-left: 26px;
+
+                                                Text { text: "颜色"; color: #8a8a8a; vertical-alignment: center; }
+                                                ComboBox {
+                                                    width: 92px;
+                                                    model: ["默认", "蓝", "绿", "橙", "紫", "粉", "灰"];
+                                                    current-index: group.color;
+                                                    selected => { root.group-color-changed(i, self.current-index); }
+                                                }
+                                                Text { text: "指定文件"; color: #8a8a8a; vertical-alignment: center; }
+                                                LineEdit {
+                                                    width: 380px;
+                                                    text: group.include;
+                                                    placeholder-text: "例如 我的项目, 报告.docx（优先于本卡片类型规则）";
+                                                    edited => { root.group-include-changed(i, self.text); }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    if root.desktop-groups.length == 0: Text {
+                                        text: "还没有分组。点“+ 新增分组”开始，或保存后恢复默认分组（删除 groups 配置项）。";
+                                        color: #8a8a8a;
+                                        font-size: 11px;
+                                        wrap: word-wrap;
+                                    }
+
                                     HorizontalBox {
                                         spacing: 8px;
-                                        Text { text: "对齐"; color: #e0e0e0; vertical-alignment: center; }
-                                        ComboBox {
-                                            model: ["底部居中", "左上", "顶部居中", "右上", "左下", "右下"];
-                                            current-index: root.note-align-index;
-                                            selected => { root.note-align-index = self.current-index; }
-                                        }
-                                        Text { text: "字号"; color: #e0e0e0; vertical-alignment: center; }
-                                        SpinBox {
-                                            minimum: 500;
-                                            maximum: 4000;
-                                            value: root.note-font-scale;
-                                            edited => { root.note-font-scale = round(self.value); }
-                                        }
-                                        Text { text: "显示器"; color: #e0e0e0; vertical-alignment: center; }
-                                        ComboBox {
-                                            model: ["整个桌面", "显示器 1", "显示器 2", "显示器 3", "显示器 4"];
-                                            current-index: root.note-monitor;
-                                            selected => { root.note-monitor = self.current-index; }
-                                        }
+                                        Button { text: "+ 新增分组"; clicked => { root.group-add(); } }
+                                        Button { text: "保存并应用分组"; primary: true; clicked => { root.save(); } }
+                                        Button { text: "清除拖拽归类"; clicked => { root.clear-drag-overrides(); } }
                                     }
                                 }
                             }
 
-                            GroupBox {
-                                title: "系统监控 System Monitor（CPU / 内存）";
-                                VerticalBox {
-                                    spacing: 8px;
-                                    CheckBox {
-                                        text: "启用系统监控";
-                                        checked: root.sysmon-enabled;
-                                        toggled => { root.sysmon-enabled = self.checked; }
-                                    }
-                                    HorizontalBox {
-                                        spacing: 8px;
-                                        Text { text: "刷新 (秒)"; color: #e0e0e0; vertical-alignment: center; }
-                                        SpinBox {
-                                            minimum: 1;
-                                            maximum: 60;
-                                            value: root.sysmon-refresh-sec;
-                                            edited => { root.sysmon-refresh-sec = round(self.value); }
-                                        }
-                                        Text { text: "对齐"; color: #e0e0e0; vertical-alignment: center; }
-                                        ComboBox {
-                                            model: ["底部居中", "左上", "顶部居中", "右上", "左下", "右下"];
-                                            current-index: root.sysmon-align-index;
-                                            selected => { root.sysmon-align-index = self.current-index; }
-                                        }
-                                        Text { text: "显示器"; color: #e0e0e0; vertical-alignment: center; }
-                                        ComboBox {
-                                            model: ["整个桌面", "显示器 1", "显示器 2", "显示器 3", "显示器 4"];
-                                            current-index: root.sysmon-monitor;
-                                            selected => { root.sysmon-monitor = self.current-index; }
-                                        }
-                                    }
-                                }
+                            WidgetCard {
+                                card-title: "便签 Sticky Note";
+                                card-desc: "桌面上的自定义文字，可写待办、备忘。多行内容在配置文件里用 \\n 换行。";
+                                widget-enabled <=> root.note-enabled;
+                                align-index <=> root.note-align-index;
+                                font-scale <=> root.note-font-scale;
+                                monitor <=> root.note-monitor;
+                                value <=> root.note-text;
+                                show-value: true;
+                                value-label: "内容";
+                                value-placeholder: "写点什么…（多行文本可在配置文件 note.text 中用 \\n 换行）";
+                                show-refresh: false;
+                                monitor-labels: root.monitor-labels;
+                            }
+
+                            WidgetCard {
+                                card-title: "系统监控 System Monitor";
+                                card-desc: "整机 CPU 占用与内存用量，读系统计数器得到，不联网。";
+                                widget-enabled <=> root.sysmon-enabled;
+                                align-index <=> root.sysmon-align-index;
+                                font-scale <=> root.sysmon-font-scale;
+                                monitor <=> root.sysmon-monitor;
+                                show-refresh: true;
+                                refresh-label: "刷新间隔";
+                                refresh-minimum: 1;
+                                refresh-maximum: 60;
+                                refresh-unit: "秒";
+                                monitor-labels: root.monitor-labels;
+                            }
+
+                            Text {
+                                text: "系统数据组件";
+                                color: #e8ecf2;
+                                font-size: 15px;
+                                font-weight: 600;
+                            }
+                            Text {
+                                text: "读本机状态并显示在桌面上：日期、网速、磁盘、运行时长、倒计时、电量、行情与 CPU 占用排行。";
+                                color: #8b94a3;
+                                font-size: 11px;
+                                wrap: word-wrap;
+                            }
+
+                            WidgetCard {
+                                card-title: "日历 Calendar";
+                                card-desc: "桌面显示当天日期或整月网格，本地计算，不联网。";
+                                widget-enabled <=> root.calendar-enabled;
+                                align-index <=> root.calendar-align-index;
+                                font-scale <=> root.calendar-font-scale;
+                                monitor <=> root.calendar-monitor;
+                                refresh-sec <=> root.calendar-refresh-sec;
+                                value <=> root.calendar-value;
+                                show-value: true;
+                                show-refresh: false;
+                                value-label: "样式";
+                                value-placeholder: "month = 整月网格，date = 只显示今天";
+                                monitor-labels: root.monitor-labels;
+                            }
+                            WidgetCard {
+                                card-title: "网速 Network";
+                                card-desc: "实时上下行速率，读网卡累计计数器算差值。";
+                                widget-enabled <=> root.network-enabled;
+                                align-index <=> root.network-align-index;
+                                font-scale <=> root.network-font-scale;
+                                monitor <=> root.network-monitor;
+                                refresh-sec <=> root.network-refresh-sec;
+                                value <=> root.network-value;
+                                show-value: false;
+                                monitor-labels: root.monitor-labels;
+                                show-refresh: true;
+                            }
+                            WidgetCard {
+                                card-title: "磁盘 Disk";
+                                card-desc: "各固定盘的已用容量与占用百分比。";
+                                widget-enabled <=> root.disk-enabled;
+                                align-index <=> root.disk-align-index;
+                                font-scale <=> root.disk-font-scale;
+                                monitor <=> root.disk-monitor;
+                                refresh-sec <=> root.disk-refresh-sec;
+                                value <=> root.disk-value;
+                                show-value: true;
+                                value-label: "盘符";
+                                value-placeholder: "留空 = 全部固定盘；如 C:,D:";
+                                monitor-labels: root.monitor-labels;
+                                show-refresh: true;
+                            }
+                            WidgetCard {
+                                card-title: "运行时长 Uptime";
+                                card-desc: "自开机以来的天数与时分秒。";
+                                widget-enabled <=> root.uptime-enabled;
+                                align-index <=> root.uptime-align-index;
+                                font-scale <=> root.uptime-font-scale;
+                                monitor <=> root.uptime-monitor;
+                                refresh-sec <=> root.uptime-refresh-sec;
+                                value <=> root.uptime-value;
+                                show-value: false;
+                                monitor-labels: root.monitor-labels;
+                                show-refresh: true;
+                            }
+                            WidgetCard {
+                                card-title: "倒计时 Countdown";
+                                card-desc: "距离目标日期还有几天，每天零点自动更新。";
+                                widget-enabled <=> root.countdown-enabled;
+                                align-index <=> root.countdown-align-index;
+                                font-scale <=> root.countdown-font-scale;
+                                monitor <=> root.countdown-monitor;
+                                refresh-sec <=> root.countdown-refresh-sec;
+                                value <=> root.countdown-value;
+                                show-value: true;
+                                show-refresh: false;
+                                value-label: "目标日期";
+                                value-placeholder: "2027-01-01 元旦（日期 + 事件名）";
+                                monitor-labels: root.monitor-labels;
+                            }
+                            WidgetCard {
+                                card-title: "电量 Battery";
+                                card-desc: "电池百分比与充放电状态，台式机没有电池时不显示。";
+                                widget-enabled <=> root.battery-enabled;
+                                align-index <=> root.battery-align-index;
+                                font-scale <=> root.battery-font-scale;
+                                monitor <=> root.battery-monitor;
+                                refresh-sec <=> root.battery-refresh-sec;
+                                value <=> root.battery-value;
+                                show-value: false;
+                                monitor-labels: root.monitor-labels;
+                                show-refresh: true;
+                            }
+                            WidgetCard {
+                                card-title: "股票 Stocks";
+                                card-desc: "沪深港美指数与个股行情，由守护进程联网获取。";
+                                widget-enabled <=> root.stocks-enabled;
+                                align-index <=> root.stocks-align-index;
+                                font-scale <=> root.stocks-font-scale;
+                                monitor <=> root.stocks-monitor;
+                                refresh-sec <=> root.stocks-refresh-sec;
+                                value <=> root.stocks-value;
+                                show-value: true;
+                                value-label: "自选代码";
+                                value-placeholder: "1.000001,600519,usAAPL（逗号分隔）";
+                                monitor-labels: root.monitor-labels;
+                                show-refresh: true;
+                            }
+                            WidgetCard {
+                                card-title: "资源热点 Proctop";
+                                card-desc: "按 CPU 占用排出前几名进程，本地采样进程快照，不联网。";
+                                widget-enabled <=> root.proctop-enabled;
+                                align-index <=> root.proctop-align-index;
+                                font-scale <=> root.proctop-font-scale;
+                                monitor <=> root.proctop-monitor;
+                                refresh-sec <=> root.proctop-refresh-sec;
+                                value <=> root.proctop-value;
+                                show-value: true;
+                                value-label: "显示行数";
+                                value-placeholder: "5（显示前 N 名进程，可填 1~10）";
+                                monitor-labels: root.monitor-labels;
+                                show-refresh: true;
                             }
                         }
                     }

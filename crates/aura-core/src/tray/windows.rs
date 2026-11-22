@@ -1,6 +1,6 @@
 use crate::config::TrayDoubleClickAction;
 use crate::errors::Result;
-use crate::tray::{SessionStats, TrayEvent};
+use crate::tray::{DesktopWidget, SessionStats, TrayEvent};
 use anyhow::{anyhow, bail};
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
@@ -33,10 +33,12 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     DispatchMessageW, FindWindowW, GetClassNameW, GetCursorPos, GetWindowLongPtrW,
     WindowFromPoint, InsertMenuItemW, LoadIconW, LoadImageW, PeekMessageW, PostMessageW,
-    RegisterClassW, SetForegroundWindow, SetWindowLongPtrW, TrackPopupMenu, TranslateMessage,
+    RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetWindowLongPtrW, TrackPopupMenu,
+    TranslateMessage,
     GWLP_USERDATA,
-    HICON, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, MENUITEMINFOW, MFS_DISABLED,
-    MFT_SEPARATOR, MFT_STRING, MIIM_FTYPE, MIIM_ID, MIIM_STATE, MIIM_STRING, MSG, PM_REMOVE,
+    HICON, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, MENUITEMINFOW, MFS_CHECKED,
+    MFS_DISABLED, MFT_SEPARATOR, MFT_STRING, MIIM_FTYPE, MIIM_ID, MIIM_STATE, MIIM_STRING,
+    MIIM_SUBMENU, MSG, PM_REMOVE,
     SW_SHOWNORMAL, TPM_LEFTALIGN, TPM_NOANIMATION, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP,
     WM_CLOSE, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_NCCREATE, WM_NCDESTROY, WM_NULL, WM_RBUTTONUP,
     WNDCLASSW, WS_EX_NOACTIVATE,
@@ -64,10 +66,22 @@ const TRAY_COMMAND_LYRICS: u32 = 1011;
 const TRAY_COMMAND_TIDY_ICONS: u32 = 1013;
 const TRAY_COMMAND_RESTORE_ICONS: u32 = 1014;
 const TRAY_COMMAND_ORGANIZER: u32 = 1015;
+const TRAY_COMMAND_ORGANIZER_REARRANGE: u32 = 1016;
+/// First command id of the desktop-widget switches; the widget's index in
+/// [`crate::tray::DesktopWidget::ALL`] is the offset.
+const TRAY_COMMAND_WIDGET_BASE: u32 = 1020;
+/// Posted by the desktop right-click poller: opens the desktop menu (not the
+/// tray menu) at the click position carried in the lParam.
+const WM_DESKTOP_MENU: u32 = WM_APP + 3;
 /// The id the system-wide keep-awake hotkey is registered under.
 const AMBIENT_HOTKEY_ID: i32 = 1;
 /// The virtual key the hotkey uses: `L`.
 const AMBIENT_HOTKEY_VK: u32 = b'L' as u32;
+
+/// Broadcast that Explorer sends after its taskbar is (re)created. Without
+/// handling it, the tray icon silently disappears whenever Explorer restarts
+/// (which happens on this machine) and the user has no way to open settings.
+static TASKBAR_CREATED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// Opts the process into dark mode so native popup menus render dark.
 /// Uses the undocumented `SetPreferredAppMode` export from uxtheme.dll
@@ -425,6 +439,14 @@ fn run_tray_loop(
         return Ok(());
     }
 
+    // Explorer broadcasts `TaskbarCreated` after its taskbar is (re)created.
+    // Re-adding the icon there is the only way it survives an Explorer crash
+    // or restart; otherwise the user is left without a tray entry point.
+    let taskbar_created = unsafe { RegisterWindowMessageW(wide_null("TaskbarCreated").as_ptr()) };
+    if taskbar_created != 0 {
+        TASKBAR_CREATED.store(taskbar_created, std::sync::atomic::Ordering::Relaxed);
+    }
+
     let user_data = Box::new(WindowData {
         event_tx,
         session_stats: session_stats.clone(),
@@ -477,6 +499,10 @@ fn run_tray_loop(
     // The desktop right-click hook: while the nvdesk wallpaper owns the
     // desktop, right-clicks there open the nvdesk menu (see the hook docs).
     spawn_desktop_menu_poller();
+    // The takeover is armed for the whole tray session, not only while a
+    // wallpaper is running: the desktop widgets and the layout tools belong
+    // to the nvdesk desktop, whichever renderer owns the wallpaper.
+    set_desktop_menu_enabled(true);
 
     // The keep-awake overlay has a system-wide hotkey so it can be summoned
     // without reaching for the tray. A three-key chord keeps it out of the
@@ -517,6 +543,7 @@ fn run_tray_loop(
         Shell_NotifyIconW(NIM_DELETE, &nid);
         DestroyWindow(hwnd);
     }
+    set_desktop_menu_enabled(false);
     tracing::info!("tray icon shutdown complete");
     Ok(())
 }
@@ -576,6 +603,16 @@ unsafe extern "system" fn wnd_proc(
             }
             return 0;
         }
+        WM_DESKTOP_MENU => {
+            // The desktop right-click menu: a richer menu than the tray one,
+            // with the widget switches the user expects on the desktop.
+            if let Some(data) = get_window_data(hwnd) {
+                let x = (lparam as u32 & 0xFFFF) as i32;
+                let y = ((lparam as u32 >> 16) & 0xFFFF) as i32;
+                show_desktop_menu(hwnd, data, POINT { x, y });
+            }
+            return 0;
+        }
         WM_NCDESTROY => {
             let ptr_value = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
             if ptr_value != 0 {
@@ -584,6 +621,19 @@ unsafe extern "system" fn wnd_proc(
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             }
             return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+        _ if msg != 0
+            && msg == TASKBAR_CREATED.load(std::sync::atomic::Ordering::Relaxed) =>
+        {
+            // Explorer recreated its taskbar (restart/crash): the old icon
+            // registration is gone, so add it back or the user loses the only
+            // entry point into the picker/settings window.
+            if let Some(data) = get_window_data(hwnd) {
+                let nid = create_notify_icon_data(hwnd, data.hinstance);
+                let added = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) };
+                tracing::info!(added, "taskbar recreated; tray icon re-added");
+            }
+            return 0;
         }
         _ => {}
     }
@@ -617,7 +667,7 @@ fn create_notify_icon_data(hwnd: HWND, hinstance: HINSTANCE) -> NOTIFYICONDATAW 
             nvdesk_bridge::abi::NVDESK_ABI_VERSION
         )
     } else {
-        format!("Aura v{}", crate::version::get_version().version_number())
+        format!("nvdesk v{}", crate::version::get_version().version_number())
     };
     fill_tip(&mut nid.szTip, &tip);
     nid
@@ -625,7 +675,7 @@ fn create_notify_icon_data(hwnd: HWND, hinstance: HINSTANCE) -> NOTIFYICONDATAW 
 
 /// nvdesk product milestone, shown on the tray tooltip (the crate version
 /// still tracks the upstream Aura release it fused from).
-pub const NVDESK_PRODUCT_VERSION: &str = "0.3";
+pub const NVDESK_PRODUCT_VERSION: &str = "0.7";
 
 /// The tray message window, published once created. The engine forwards
 /// desktop right-clicks here (same WM_TRAYICON protocol as the icon).
@@ -643,6 +693,64 @@ static DESKTOP_MENU_ENABLED: AtomicBool = AtomicBool::new(false);
 
 pub fn set_desktop_menu_enabled(enabled: bool) {
     DESKTOP_MENU_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
+/// Diagnostics: is the desktop right-click takeover armed right now?
+pub fn desktop_menu_enabled() -> bool {
+    DESKTOP_MENU_ENABLED.load(Ordering::Relaxed)
+}
+
+/// True when a screen point hits the desktop itself (the shell's desktop
+/// view) instead of a window or a desktop icon. A click on a desktop ICON
+/// lands on SysListView32 and is left to Explorer.
+fn hit_is_desktop_surface(pt: POINT) -> bool {
+    let hit = unsafe { WindowFromPoint(pt) };
+    if hit.is_null() {
+        return false;
+    }
+    let mut cls = [0u16; 64];
+    unsafe { GetClassNameW(hit, cls.as_mut_ptr(), 64) };
+    let len = cls.iter().position(|&c| c == 0).unwrap_or(0);
+    let class = String::from_utf16_lossy(&cls[..len]);
+    const DESKTOP_CLASSES: [&str; 4] = [
+        "Progman",
+        "SHELLDLL_DefView",
+        "WorkerW",
+        "nvdesk_engine_window",
+    ];
+    DESKTOP_CLASSES.contains(&class.as_str())
+}
+
+/// Close the Explorer's own desktop menu (the popup window class #32768).
+fn close_foreign_desktop_menus() -> bool {
+    let mut closed_any = false;
+    for _ in 0..3 {
+        let menu = unsafe { FindWindowW(wide_null("#32768").as_ptr(), std::ptr::null()) };
+        if !menu.is_null() {
+            unsafe { PostMessageW(menu, WM_CLOSE, 0, 0) };
+            closed_any = true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(40));
+    }
+    closed_any
+}
+
+/// Take over the desktop right-click menu at a screen position: close the
+/// Explorer's own menu and open nvdesk's desktop menu there (the desktop
+/// menu, not the tray menu: it carries the widget switches and the
+/// desktop-layout tools). Returns false when the point is not the desktop.
+pub fn take_over_desktop_menu_at(x: i32, y: i32) -> bool {
+    let pt = POINT { x, y };
+    if !hit_is_desktop_surface(pt) {
+        return false;
+    }
+    close_foreign_desktop_menus();
+    let Some(hwnd) = TRAY_HWND.get() else {
+        return false;
+    };
+    let packed = ((pt.y as u32 & 0xFFFF) << 16) | (pt.x as u32 & 0xFFFF);
+    unsafe { PostMessageW(*hwnd as HWND, WM_DESKTOP_MENU, 0, packed as LPARAM) };
+    true
 }
 
 /// Desktop right-click monitor: a plain worker thread polling the right
@@ -673,12 +781,12 @@ fn spawn_desktop_menu_poller() {
                 if GetCursorPos(&mut pt) == 0 {
                     continue;
                 }
-                let hit = WindowFromPoint(pt);
-                let mut cls = [0u16; 64];
-                GetClassNameW(hit, cls.as_mut_ptr(), 64);
-                let len = cls.iter().position(|&c| c == 0).unwrap_or(0);
-                let class = String::from_utf16_lossy(&cls[..len]);
-                if class != "Progman" && class != "SHELLDLL_DefView" && class != "WorkerW" {
+                // The desktop itself: the shell's desktop view, or the nvdesk
+                // engine window when it owns the desktop (both topologies put
+                // the click on the engine window in the classic case, on the
+                // shell view in the raised case). A click on a desktop ICON
+                // lands on SysListView32 and is left to Explorer.
+                if !hit_is_desktop_surface(pt) {
                     continue;
                 }
                 // wait for the button release, then a beat for Explorer's own
@@ -690,22 +798,9 @@ fn spawn_desktop_menu_poller() {
                     }
                 }
                 std::thread::sleep(std::time::Duration::from_millis(140));
-                // close the Explorer desktop menu if it opened
-                let mut closed_any = false;
-                for _ in 0..3 {
-                    let menu = FindWindowW(wide_null("#32768").as_ptr(), std::ptr::null());
-                    if !menu.is_null() {
-                        PostMessageW(menu, WM_CLOSE, 0, 0);
-                        closed_any = true;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(40));
-                }
-                let _ = closed_any;
-                // open the nvdesk menu at the cursor (same protocol as the
-                // tray icon right-click)
-                if let Some(hwnd) = TRAY_HWND.get() {
-                    PostMessageW(*hwnd as HWND, WM_TRAYICON, 0, WM_RBUTTONUP as LPARAM);
-                }
+                // close the Explorer desktop menu if it opened, then open the
+                // nvdesk desktop menu at the click position
+                take_over_desktop_menu_at(pt.x, pt.y);
                 // debounce so one right-click cannot queue multiple menus
                 while GetAsyncKeyState(VK_RBUTTON) as u16 & 0x8000 != 0 {
                     std::thread::sleep(std::time::Duration::from_millis(30));
@@ -739,16 +834,17 @@ unsafe fn show_context_menu(hwnd: HWND, data: &mut WindowData) {
     } else {
         "桌面图标（显示）"
     });
-    let lyrics_label = wide_null(if nvdesk_lyrics_enabled() {
+    let lyrics_label = wide_null(if nvdesk_lyrics_enabled(&data.config_path) {
         "歌词（关闭）"
     } else {
         "歌词（开启）"
     });
-    let organizer_label = wide_null(if nvdesk_organizer_enabled() {
+    let organizer_label = wide_null(if nvdesk_organizer_enabled(&data.config_path) {
         "桌面格子（关闭）"
     } else {
         "桌面格子（开启）"
     });
+    let organizer_rearrange_label = wide_null("重新整理桌面格子");
     let tidy_icons_label = wide_null("图标整理");
     let restore_icons_label = wide_null("恢复图标位置");
 
@@ -786,6 +882,15 @@ unsafe fn show_context_menu(hwnd: HWND, data: &mut WindowData) {
     position += 1;
     if !insert_command_menu_item(menu, position, TRAY_COMMAND_ORGANIZER, organizer_label.as_ptr()) {
         tracing::warn!("failed to add organizer tray menu item");
+    }
+    position += 1;
+    if !insert_command_menu_item(
+        menu,
+        position,
+        TRAY_COMMAND_ORGANIZER_REARRANGE,
+        organizer_rearrange_label.as_ptr(),
+    ) {
+        tracing::warn!("failed to add organizer re-arrange tray menu item");
     }
     position += 1;
     if !insert_command_menu_item(
@@ -845,8 +950,173 @@ unsafe fn show_context_menu(hwnd: HWND, data: &mut WindowData) {
     DestroyMenu(menu);
 }
 
-unsafe fn handle_tray_command(_hwnd: HWND, data: &mut WindowData, command_id: u32) {
-    match command_id {
+/// The desktop right-click menu. It replaces Explorer's desktop menu while
+/// the nvdesk wallpaper owns the desktop: wallpaper actions, one switch per
+/// desktop widget and the desktop-layout tools.
+unsafe fn show_desktop_menu(hwnd: HWND, data: &mut WindowData, anchor: POINT) {
+    let menu = CreatePopupMenu();
+    if menu.is_null() {
+        tracing::warn!("CreatePopupMenu failed for the desktop menu");
+        return;
+    }
+
+    let next_label = wide_null("下一张壁纸");
+    let settings_label = wide_null("打开设置");
+    let widgets_label = wide_null("桌面组件");
+    let organizer_label = wide_null(if organizer_enabled(&data.config_path) {
+        "桌面格子（关闭）"
+    } else {
+        "桌面格子（开启）"
+    });
+    let organizer_rearrange_label = wide_null("重新整理桌面格子");
+    let tidy_icons_label = wide_null("图标整理");
+    let restore_icons_label = wide_null("恢复图标位置");
+    let exit_label = wide_null("退出 nvdesk");
+
+    let mut position: u32 = 0;
+    if !insert_command_menu_item(menu, position, TRAY_COMMAND_NEXT, next_label.as_ptr()) {
+        tracing::warn!("failed to add Next item to the desktop menu");
+    }
+    position += 1;
+    if !insert_command_menu_item(menu, position, TRAY_COMMAND_SETTINGS, settings_label.as_ptr()) {
+        tracing::warn!("failed to add Settings item to the desktop menu");
+    }
+    position += 1;
+    if !insert_separator_menu_item(menu, position) {
+        tracing::warn!("failed to add separator to the desktop menu");
+    }
+    position += 1;
+
+    // One switch per desktop widget; the checkmark is the configured state.
+    let submenu = CreatePopupMenu();
+    if submenu.is_null() {
+        tracing::warn!("CreatePopupMenu failed for the widget submenu");
+    } else {
+        let states = desktop_widget_states(&data.config_path);
+        for (index, widget) in DesktopWidget::ALL.iter().enumerate() {
+            let enabled = states
+                .iter()
+                .find(|(candidate, _)| candidate == widget)
+                .map(|(_, enabled)| *enabled)
+                .unwrap_or(false);
+            let label = wide_null(widget.label());
+            if !insert_check_menu_item(
+                submenu,
+                index as u32,
+                TRAY_COMMAND_WIDGET_BASE + index as u32,
+                label.as_ptr(),
+                enabled,
+            ) {
+                tracing::warn!(widget = widget.label(), "failed to add widget item");
+            }
+        }
+        if !insert_submenu_item(menu, position, widgets_label.as_ptr(), submenu) {
+            tracing::warn!("failed to add the widget submenu");
+            DestroyMenu(submenu);
+        }
+    }
+    position += 1;
+
+    if !insert_separator_menu_item(menu, position) {
+        tracing::warn!("failed to add separator to the desktop menu");
+    }
+    position += 1;
+    if !insert_command_menu_item(
+        menu,
+        position,
+        TRAY_COMMAND_ORGANIZER,
+        organizer_label.as_ptr(),
+    ) {
+        tracing::warn!("failed to add organizer item to the desktop menu");
+    }
+    position += 1;
+    if !insert_command_menu_item(
+        menu,
+        position,
+        TRAY_COMMAND_ORGANIZER_REARRANGE,
+        organizer_rearrange_label.as_ptr(),
+    ) {
+        tracing::warn!("failed to add organizer re-arrange item to the desktop menu");
+    }
+    position += 1;
+    if !insert_command_menu_item(menu, position, TRAY_COMMAND_TIDY_ICONS, tidy_icons_label.as_ptr())
+    {
+        tracing::warn!("failed to add tidy-icons item to the desktop menu");
+    }
+    position += 1;
+    if !insert_command_menu_item(
+        menu,
+        position,
+        TRAY_COMMAND_RESTORE_ICONS,
+        restore_icons_label.as_ptr(),
+    ) {
+        tracing::warn!("failed to add restore-icons item to the desktop menu");
+    }
+    position += 1;
+    if !insert_separator_menu_item(menu, position) {
+        tracing::warn!("failed to add separator to the desktop menu");
+    }
+    position += 1;
+    if !insert_command_menu_item(menu, position, TRAY_COMMAND_EXIT, exit_label.as_ptr()) {
+        tracing::warn!("failed to add Exit item to the desktop menu");
+    }
+
+    SetForegroundWindow(hwnd);
+    let selected_command = TrackPopupMenu(
+        menu,
+        TPM_LEFTALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NOANIMATION,
+        anchor.x,
+        anchor.y,
+        0,
+        hwnd,
+        ptr::null(),
+    );
+    if selected_command != 0 {
+        handle_tray_command(hwnd, data, selected_command as u32);
+    }
+    PostMessageW(hwnd, WM_NULL, 0, 0);
+
+    DestroyMenu(menu);
+}
+
+/// The configured on/off state of every desktop widget.
+///
+/// The menu draws a checkmark per widget, so it needs the real parse: a
+/// hand-rolled scan for one key drifts from what the daemon applied.
+fn desktop_widget_states(config_path: &Path) -> Vec<(DesktopWidget, bool)> {
+    let Ok(loaded) = crate::config::load_from_path_with_warnings(config_path) else {
+        tracing::warn!(
+            path = %config_path.display(),
+            "desktop menu: config unreadable; every widget is shown as off"
+        );
+        return DesktopWidget::ALL.iter().map(|widget| (*widget, false)).collect();
+    };
+    let config = loaded.config;
+    vec![
+        (DesktopWidget::Clock, config.clock.enabled),
+        (DesktopWidget::Lyrics, config.lyrics.enabled),
+        (DesktopWidget::Weather, config.weather.enabled),
+        (DesktopWidget::Note, config.note.enabled),
+        (DesktopWidget::Sysmon, config.sysmon.enabled),
+        (DesktopWidget::Calendar, config.calendar.enabled),
+        (DesktopWidget::Network, config.network.enabled),
+        (DesktopWidget::Disk, config.disk.enabled),
+        (DesktopWidget::Uptime, config.uptime.enabled),
+        (DesktopWidget::Countdown, config.countdown.enabled),
+        (DesktopWidget::Battery, config.battery.enabled),
+        (DesktopWidget::Stocks, config.stocks.enabled),
+        (DesktopWidget::Proctop, config.proctop.enabled),
+    ]
+}
+
+/// `organizer.enabled` as the config file has it.
+fn organizer_enabled(config_path: &Path) -> bool {
+    crate::config::load_from_path_with_warnings(config_path)
+        .map(|loaded| loaded.config.organizer.enabled)
+        .unwrap_or(false)
+}
+
+unsafe fn handle_tray_command(_hwnd: HWND, data: &mut WindowData, command_id: u32) {    match command_id {
         TRAY_COMMAND_NEXT => {
             let _ = data.event_tx.send(TrayEvent::NextWallpaper);
         }
@@ -862,6 +1132,9 @@ unsafe fn handle_tray_command(_hwnd: HWND, data: &mut WindowData, command_id: u3
         TRAY_COMMAND_ORGANIZER => {
             let _ = data.event_tx.send(TrayEvent::ToggleOrganizer);
         }
+        TRAY_COMMAND_ORGANIZER_REARRANGE => {
+            let _ = data.event_tx.send(TrayEvent::ReorganizeOrganizer);
+        }
         TRAY_COMMAND_TIDY_ICONS => {
             let _ = data.event_tx.send(TrayEvent::TidyIcons);
         }
@@ -874,80 +1147,30 @@ unsafe fn handle_tray_command(_hwnd: HWND, data: &mut WindowData, command_id: u3
         TRAY_COMMAND_EXIT => {
             let _ = data.event_tx.send(TrayEvent::Exit);
         }
+        id if id >= TRAY_COMMAND_WIDGET_BASE
+            && id < TRAY_COMMAND_WIDGET_BASE + DesktopWidget::ALL.len() as u32 =>
+        {
+            let index = (id - TRAY_COMMAND_WIDGET_BASE) as usize;
+            if let Some(widget) = DesktopWidget::ALL.get(index) {
+                let _ = data.event_tx.send(TrayEvent::ToggleWidget(*widget));
+            }
+        }
         _ => {}
     }
 }
 
-/// Reads `lyrics.enabled` from the HCL config without a full parse: the tray
-/// only needs one scalar and re-reading the file keeps the menu label fresh.
-fn nvdesk_lyrics_enabled() -> bool {
-    let Some(path) = read_tray_config_path() else {
-        return false;
-    };
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return false;
-    };
-    let mut in_lyrics = false;
-    for line in text.lines() {
-        let line = line.trim();
-        if line.starts_with("lyrics") && line.contains('{') {
-            in_lyrics = true;
-            // inline form: `lyrics = { enabled = true, ... }`
-            if line.contains("enabled") && line.contains("true") {
-                return true;
-            }
-            continue;
-        }
-        if in_lyrics {
-            if line.contains('}') {
-                in_lyrics = false;
-                continue;
-            }
-            if line.starts_with("enabled") {
-                return line.contains("true");
-            }
-        }
-    }
-    false
+/// Reads `lyrics.enabled` from the config with the real parser: the tray
+/// needs one scalar for the menu label, and a hand-rolled scan drifts from
+/// what the daemon actually applied.
+fn nvdesk_lyrics_enabled(config_path: &Path) -> bool {
+    crate::config::load_from_path_with_warnings(config_path)
+        .map(|loaded| loaded.config.lyrics.enabled)
+        .unwrap_or(false)
 }
 
-/// Reads `organizer.enabled` from the HCL config the same way
-/// [`nvdesk_lyrics_enabled`] does — one scalar for the tray menu label.
-fn nvdesk_organizer_enabled() -> bool {
-    let Some(path) = read_tray_config_path() else {
-        return false;
-    };
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return false;
-    };
-    let mut in_section = false;
-    for line in text.lines() {
-        let line = line.trim();
-        if !line.starts_with('#') && line.starts_with("organizer") && line.contains('{') {
-            in_section = true;
-            // inline form: `organizer = { enabled = true, monitor = 0 }`
-            if line.contains("enabled") {
-                return line.contains("true");
-            }
-            continue;
-        }
-        if in_section {
-            if line.contains('}') {
-                in_section = false;
-                continue;
-            }
-            if line.starts_with("enabled") {
-                return line.contains("true");
-            }
-        }
-    }
-    false
-}
-
-fn read_tray_config_path() -> Option<std::path::PathBuf> {
-    let home = dirs::home_dir()?;
-    let path = home.join(".config").join("aura.hcl");
-    path.is_file().then_some(path)
+/// Reads `organizer.enabled` the same way [`nvdesk_lyrics_enabled`] does.
+fn nvdesk_organizer_enabled(config_path: &Path) -> bool {
+    organizer_enabled(config_path)
 }
 
 pub fn open_settings(path: &Path) -> Result<()> {
@@ -965,7 +1188,7 @@ pub fn open_settings(path: &Path) -> Result<()> {
         )
     };
     if (result as isize) <= 32 {
-        bail!("ShellExecuteW failed to open the Aura settings file");
+        bail!("ShellExecuteW failed to open the nvdesk settings file");
     }
     Ok(())
 }
@@ -1008,6 +1231,39 @@ unsafe fn insert_disabled_menu_item(
     menu_item.fType = MFT_STRING;
     menu_item.fState = MFS_DISABLED;
     menu_item.dwTypeData = label as *mut u16;
+    InsertMenuItemW(menu, position, 1, &menu_item) != 0
+}
+
+/// A switch with a checkmark when the feature is on.
+unsafe fn insert_check_menu_item(
+    menu: windows_sys::Win32::UI::WindowsAndMessaging::HMENU,
+    position: u32,
+    command_id: u32,
+    label: *const u16,
+    checked: bool,
+) -> bool {
+    let mut menu_item: MENUITEMINFOW = std::mem::zeroed();
+    menu_item.cbSize = size_of::<MENUITEMINFOW>() as u32;
+    menu_item.fMask = MIIM_ID | MIIM_STRING | MIIM_FTYPE | MIIM_STATE;
+    menu_item.fType = MFT_STRING;
+    menu_item.fState = if checked { MFS_CHECKED } else { 0 };
+    menu_item.wID = command_id;
+    menu_item.dwTypeData = label as *mut u16;
+    InsertMenuItemW(menu, position, 1, &menu_item) != 0
+}
+
+/// A submenu (the popup owns its items; the parent owns the entry).
+unsafe fn insert_submenu_item(
+    menu: windows_sys::Win32::UI::WindowsAndMessaging::HMENU,
+    position: u32,
+    label: *const u16,
+    submenu: windows_sys::Win32::UI::WindowsAndMessaging::HMENU,
+) -> bool {
+    let mut menu_item: MENUITEMINFOW = std::mem::zeroed();
+    menu_item.cbSize = size_of::<MENUITEMINFOW>() as u32;
+    menu_item.fMask = MIIM_SUBMENU | MIIM_STRING;
+    menu_item.dwTypeData = label as *mut u16;
+    menu_item.hSubMenu = submenu;
     InsertMenuItemW(menu, position, 1, &menu_item) != 0
 }
 

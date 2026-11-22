@@ -323,11 +323,11 @@ void DCompTree::begin_media_surface_paint(PaintFn fn, void* user) {
     ComPtr<ID2D1Bitmap1> bmp;
     HRESULT hr2 = d2d_ctx_->CreateBitmapFromDxgiSurface(surf.Get(), nullptr, bmp.GetAddressOf());
     if (SUCCEEDED(hr2)) {
+        // No BeginDraw/EndDraw wrapper here: the painters own the draw
+        // (D2D rejects a nested BeginDraw with D2DERR_WRONGSTATE and drops
+        // the recorded commands — the media surface stayed empty).
         d2d_ctx_->SetTarget(bmp.Get());
-        d2d_ctx_->BeginDraw();
-        d2d_ctx_->Clear(D2D1_COLOR_F{0, 0, 0, 0});
         fn(d2d_ctx_.Get(), D2D1_SIZE_F{float(width_), float(height_)}, user);
-        d2d_ctx_->EndDraw();
         d2d_ctx_->SetTarget(nullptr);
     } else {
         NV_LOG_ERR_THROTTLED(L"CreateBitmapFromDxgiSurface failed hr=0x%08lx", hr2);
@@ -448,7 +448,7 @@ void DCompTree::clear_lyric_next() {
 
 void DCompTree::draw_text_widget(int slot_idx, const wchar_t* text, int align, double scale,
                                  const RECT* anchor) {
-    if (slot_idx < 0 || slot_idx >= 3) return;
+    if (slot_idx < 0 || slot_idx >= NVDESK_TEXT_SLOT_COUNT) return;
     TextLayer& layer = text_slots_[slot_idx];
     int ax = anchor ? anchor->left : 0;
     int ay = anchor ? anchor->top : 0;
@@ -468,7 +468,7 @@ void DCompTree::draw_text_widget(int slot_idx, const wchar_t* text, int align, d
 }
 
 void DCompTree::clear_text_widget(int slot_idx) {
-    if (slot_idx < 0 || slot_idx >= 3) return;
+    if (slot_idx < 0 || slot_idx >= NVDESK_TEXT_SLOT_COUNT) return;
     TextLayer& layer = text_slots_[slot_idx];
     if (!layer.valid()) return;
     paint_text_layer(layer, [](ID2D1DeviceContext* c, D2D1_SIZE_F, void*) {
