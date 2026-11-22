@@ -80,6 +80,28 @@ struct VideoRenderer {
     input_monitor_shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
+/// Blocks until the engine reports its first presented frame (media or demo
+/// fallback). Returns false on timeout; callers then leave the desktop icons
+/// alone instead of hiding them behind a possibly-black band.
+#[cfg(windows)]
+fn wait_for_first_frame(
+    engine: &std::sync::Arc<std::sync::Mutex<nvdesk_bridge::engine_client::EngineClient>>,
+    timeout: std::time::Duration,
+) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if let Ok(stats) = engine.lock().expect("nvdesk engine lock poisoned").query_stats() {
+            if stats.frames > 0 {
+                return true;
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(150));
+    }
+}
+
 #[cfg(windows)]
 impl VideoRenderer {
     fn push_engine_config(
@@ -164,13 +186,24 @@ impl VideoRenderer {
         let icons_prev_visible = Arc::new(AtomicBool::new(false));
         let icons_hidden_by_us = Arc::new(AtomicBool::new(false));
         let raised_run = Arc::new(AtomicBool::new(false));
-        match engine.lock().expect("nvdesk engine lock poisoned").query_stats() {
+        // Bind the Result first: `match engine.lock()...query_stats()` would
+        // hold the guard through the whole match body, and the arm below
+        // re-locks the same mutex inside wait_for_first_frame (deadlock).
+        let startup_stats = engine.lock().expect("nvdesk engine lock poisoned").query_stats();
+        match startup_stats {
             Ok(stats) if stats.topology == nvdesk_bridge::abi::NV_TOPOLOGY_LAYERED => {
                 raised_run.store(true, std::sync::atomic::Ordering::Relaxed);
                 aura_core::tray::set_desktop_menu_enabled(true);
                 let was_visible = nvdesk_bridge::icons::icons_visible();
                 icons_prev_visible.store(was_visible, std::sync::atomic::Ordering::Relaxed);
-                if was_visible && nvdesk_bridge::icons::set_icons_visible(false).is_ok() {
+                // Only hide the icons once the engine actually presents a
+                // frame. If decoding fails (or the media never opens), the
+                // engine falls back to the demo gradient — hiding icons
+                // before that point was how a "whole desktop is black and
+                // empty" state became possible.
+                if !wait_for_first_frame(&engine, std::time::Duration::from_secs(4)) {
+                    warn!("engine presented no frame within 4s; desktop icons stay visible");
+                } else if was_visible && nvdesk_bridge::icons::set_icons_visible(false).is_ok() {
                     icons_hidden_by_us.store(true, std::sync::atomic::Ordering::Relaxed);
                     info!("desktop icons hidden for the raised-desktop wallpaper");
                 }
@@ -2230,6 +2263,15 @@ fn apply_organizer_async(enabled: bool, monitor: u32) {
                 })
                 .expect("spawn organize-restore thread");
         }
+        return;
+    }
+    // No Explorer desktop shell (Progman/DefView gone) means the desktop is
+    // already black — arranging icons or painting panels is meaningless and
+    // would only add to the broken state. Wait for the shell to come back.
+    if !nvdesk_bridge::icons::shell_available() {
+        info!("organizer skipped: Explorer desktop shell is not running");
+        ORGANIZER_ON.store(false, Ordering::Relaxed);
+        nvdesk_bridge::boxbg::hide();
         return;
     }
     // Icons must be visible: in video mode the engine owns the desktop and
