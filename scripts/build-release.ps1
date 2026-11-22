@@ -1,6 +1,6 @@
 # build-release.ps1 — one-shot release build for both halves of nvdesk.
 #   1. C++ engine (CMake + MSVC /MT /LTCG)  -> build/Release/wallpaper-engine.exe
-#   2. Rust workspace (cargo)               -> target/release/aura.exe (+ aura-ui.exe)
+#   2. Rust workspace (cargo)               -> target/release/nvdesk.exe (+ nvdesk-ui.exe)
 #   3. Import-table compliance gate         -> scripts/check-imports.ps1
 param(
     [switch]$SkipCargo,
@@ -39,4 +39,4 @@ if (-not $SkipCheck) {
 
 Write-Host "`nDONE." -ForegroundColor Green
 Write-Host "  engine: $root\build\Release\wallpaper-engine.exe"
-Write-Host "  shell : $root\target\release\aura.exe"
+Write-Host "  shell : $root\target\release\nvdesk.exe"

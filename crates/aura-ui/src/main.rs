@@ -38,9 +38,27 @@ fn main() {
         return;
     }
     if let Err(error) = run(args) {
+        let diagnostic = std::env::temp_dir().join("aura-ui-error.log");
+        let _ = std::fs::write(&diagnostic, format!("{error:#}"));
         let _ = writeln!(std::io::stderr(), "fatal error: {error:#}");
+        // A window process is typically started by double-clicking or from the
+        // tray, where stderr goes nowhere. Surface the failure once so the
+        // user learns that the daemon is not running instead of seeing nothing.
+        unsafe {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                MessageBoxW, MB_ICONERROR, MB_OK,
+            };
+            let text = wide(&format!("{error:#}"));
+            let caption = wide("nvdesk 窗口无法打开");
+            MessageBoxW(std::ptr::null_mut(), text.as_ptr(), caption.as_ptr(), MB_OK | MB_ICONERROR);
+        }
         std::process::exit(1);
     }
+}
+
+#[cfg(windows)]
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
 #[cfg(not(windows))]
@@ -96,11 +114,21 @@ fn run(args: Vec<String>) -> Result<()> {
         index += 1;
     }
 
-    let Some(port) = ipc_port else {
-        anyhow::bail!("aura-ui requires --ipc-port");
-    };
-    let Some(token) = ipc_token else {
-        anyhow::bail!("aura-ui requires --ipc-token");
+    // Endpoint: explicit flags from the daemon, or the endpoint the daemon
+    // advertises on disk so `nvdesk-ui.exe` can be launched directly (Start
+    // menu / double-click) when the tray icon is not reachable.
+    let (port, token) = match (ipc_port, ipc_token) {
+        (Some(port), Some(token)) => (port, token),
+        (None, None) => {
+            let Some(endpoint) = aura_core::ipc::published_endpoint() else {
+                anyhow::bail!(
+                    "没有找到运行中的 nvdesk 守护进程（{} 不存在）。\n请先启动 nvdesk.exe，或从托盘菜单打开设置。",
+                    aura_core::ipc::endpoint_path().display()
+                );
+            };
+            (endpoint.port, endpoint.token)
+        }
+        _ => anyhow::bail!("--ipc-port 和 --ipc-token 必须同时提供"),
     };
     let config_path =
         config_arg.map_or_else(default_config_path, |arg| std::path::PathBuf::from(arg));

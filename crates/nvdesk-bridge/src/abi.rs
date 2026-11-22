@@ -1,7 +1,7 @@
 //! Byte-exact mirror of engine/src/nvdesk_abi.h — keep the two files in sync
 //! (CI should diff them; the const asserts below catch drift at compile time).
 
-pub const NVDESK_ABI_VERSION: u32 = 5;
+pub const NVDESK_ABI_VERSION: u32 = 8;
 
 pub const NV_SET_MEDIA: u32 = 1;
 pub const NV_PAUSE: u32 = 2;
@@ -23,9 +23,22 @@ pub const NV_BOX_HOVER: u32 = 17;
 
 pub const NV_WIDGET_CLOCK: i32 = 0;
 pub const NV_WIDGET_LYRICS: i32 = 1;
+/// Generic text widget slots (fed via NV_TEXT_FEED); kind order == slot order.
 pub const NV_WIDGET_TEXT: i32 = 2;
 pub const NV_WIDGET_SYSMON: i32 = 3;
 pub const NV_WIDGET_NOTE: i32 = 4;
+pub const NV_WIDGET_CALENDAR: i32 = 5;
+pub const NV_WIDGET_NETWORK: i32 = 6;
+pub const NV_WIDGET_DISK: i32 = 7;
+pub const NV_WIDGET_UPTIME: i32 = 8;
+pub const NV_WIDGET_COUNTDOWN: i32 = 9;
+pub const NV_WIDGET_BATTERY: i32 = 10;
+pub const NV_WIDGET_STOCKS: i32 = 11;
+pub const NV_WIDGET_PROCTOP: i32 = 12;
+/// Number of generic text slots (NV_WIDGET_TEXT .. NV_WIDGET_PROCTOP).
+pub const NVDESK_TEXT_SLOT_COUNT: usize = 11;
+/// Highest generic text-widget kind (see NVDESK_TEXT_SLOT_COUNT).
+pub const NV_WIDGET_LAST_GENERIC: i32 = NV_WIDGET_TEXT + NVDESK_TEXT_SLOT_COUNT as i32 - 1;
 
 pub const NV_ALIGN_BOTTOM_CENTER: i32 = 0;
 pub const NV_ALIGN_TOP_LEFT: i32 = 1;
@@ -55,6 +68,10 @@ pub const NV_MEDIA_DEMO: u32 = 4;
 
 /// NV_SET_MEDIA flags: empty path = demo gradient instead of detach.
 pub const NV_SET_MEDIA_FLAGS_DEMO: u32 = 0x01;
+
+/// NV_SET_MEDIA flags: empty path = overlay (no media, widget layers keep
+/// painting on top of the shell's own wallpaper).
+pub const NV_SET_MEDIA_FLAGS_OVERLAY: u32 = 0x02;
 
 /// Fixed-size pipe command (560 bytes). POD only — see nvdesk_abi.h.
 #[repr(C)]
@@ -210,6 +227,24 @@ mod tests {
     fn abi_sizes_match_engine() {
         assert_eq!(size_of::<NvCmd>(), 560);
         assert_eq!(size_of::<NvStats>(), 176);
+    }
+
+    #[test]
+    fn generic_text_widget_kinds_are_contiguous_slots() {
+        // The engine derives the text-slot index as (kind - NV_WIDGET_TEXT),
+        // so the kinds must stay contiguous or feeds land in the wrong slot.
+        assert_eq!(NV_WIDGET_SYSMON, NV_WIDGET_TEXT + 1);
+        assert_eq!(NV_WIDGET_NOTE, NV_WIDGET_TEXT + 2);
+        assert_eq!(NV_WIDGET_CALENDAR, NV_WIDGET_TEXT + 3);
+        assert_eq!(NV_WIDGET_NETWORK, NV_WIDGET_TEXT + 4);
+        assert_eq!(NV_WIDGET_DISK, NV_WIDGET_TEXT + 5);
+        assert_eq!(NV_WIDGET_UPTIME, NV_WIDGET_TEXT + 6);
+        assert_eq!(NV_WIDGET_COUNTDOWN, NV_WIDGET_TEXT + 7);
+        assert_eq!(NV_WIDGET_BATTERY, NV_WIDGET_TEXT + 8);
+        assert_eq!(NV_WIDGET_STOCKS, NV_WIDGET_TEXT + 9);
+        assert_eq!(NV_WIDGET_PROCTOP, NV_WIDGET_TEXT + 10);
+        assert_eq!(NV_WIDGET_LAST_GENERIC, NV_WIDGET_STOCKS + 1);
+        assert_eq!(NV_WIDGET_LAST_GENERIC - NV_WIDGET_TEXT + 1, NVDESK_TEXT_SLOT_COUNT as i32);
     }
 
     #[test]

@@ -59,14 +59,14 @@ jobs:
         run: choco install nuget.commandline -y
 
       - name: Compress binary with UPX
-        run: upx --best --lzma target\release\aura.exe
+        run: upx --best --lzma target\release\nvdesk.exe
 
       - name: Package standalone artifacts
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Path dist -Force | Out-Null
           $exeName = "aura-${{ needs.validate.outputs.version }}-windows.exe"
-          Copy-Item target\release\aura.exe "dist\$exeName" -Force
+          Copy-Item target\release\nvdesk.exe "dist\$exeName" -Force
           Compress-Archive -Path "dist\$exeName" -DestinationPath "dist\aura-${{ needs.validate.outputs.version }}-windows.zip" -Force
 
       - name: Package Squirrel artifacts

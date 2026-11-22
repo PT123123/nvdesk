@@ -14,7 +14,7 @@
     <language>en-US</language>
   </metadata>
   <files>
-    <file src="aura.exe" target="lib\net45\aura.exe" />
+    <file src="nvdesk.exe" target="lib\net45\nvdesk.exe" />
     <file src="app.ico" target="lib\net45\app.ico" />
     <file src="tray.png" target="tray.png" />
   </files>

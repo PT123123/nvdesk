@@ -9,7 +9,7 @@
 #
 # Usage:
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tools\set_shortcuts.ps1
-#   powershell -NoProfile -ExecutionPolicy Bypass -File tools\set_shortcuts.ps1 -Target C:\path\aura.exe
+#   powershell -NoProfile -ExecutionPolicy Bypass -File tools\set_shortcuts.ps1 -Target C:\path\nvdesk.exe
 #   ... -NoStartup     create Desktop + Start Menu only (skip login autostart)
 #
 # NOTE: keep this file ASCII-only on purpose. On a Chinese-locale system, Windows
@@ -38,7 +38,7 @@ if (-not $Target) {
     if (-not $m.Success) { Write-Error "version not found in [package] section of $cargoToml"; exit 1 }
 
     $version = $m.Groups[1].Value
-    $Target = Join-Path 'C:\workshop' "aura-$version\aura.exe"
+    $Target = Join-Path 'C:\workshop' "aura-$version\nvdesk.exe"
 }
 
 if (-not (Test-Path -LiteralPath $Target)) {

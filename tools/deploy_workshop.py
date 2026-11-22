@@ -47,12 +47,12 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 
 CARGO_TOML = os.path.join(ROOT, "crates", "aura-core", "Cargo.toml")
-BINARY = os.path.join(ROOT, "target", "release", "aura.exe")
-UI_BINARY = os.path.join(ROOT, "target", "release", "aura-ui.exe")
+BINARY = os.path.join(ROOT, "target", "release", "nvdesk.exe")
+UI_BINARY = os.path.join(ROOT, "target", "release", "nvdesk-ui.exe")
 
 WORKSHOP = r"C:\workshop"
 APP_NAME = "aura"
-EXE_NAME = "aura.exe"
+EXE_NAME = "nvdesk.exe"
 
 
 # ---------------- 版本号读写（只动 [package] 段，且逐字节保留其余内容） ----------------
@@ -190,7 +190,7 @@ def main() -> None:
 
     dest_exe = os.path.join(target, EXE_NAME)
     shutil.copy2(BINARY, dest_exe)
-    dest_ui_exe = os.path.join(target, "aura-ui.exe")
+    dest_ui_exe = os.path.join(target, "nvdesk-ui.exe")
     shutil.copy2(UI_BINARY, dest_ui_exe)
 
     print("[done] deploy-workshop 完成:")
@@ -199,7 +199,7 @@ def main() -> None:
 
     # 自检 1：构建产物是否比 Cargo.toml 新（防止「根本没重新构建」）
     if os.path.getmtime(BINARY) < os.path.getmtime(CARGO_TOML):
-        print("[warn] target\\release\\aura.exe 比 Cargo.toml 还旧 —— 这次很可能没有真正重建。")
+        print("[warn] target\\release\\nvdesk.exe 比 Cargo.toml 还旧 —— 这次很可能没有真正重建。")
         print("       先跑 cargo build --release，再执行 deploy-workshop。")
 
     # 自检 2：目录名必须等于 exe 内编译进去的版本号
@@ -209,7 +209,7 @@ def main() -> None:
 
     pids = running_instances()
     if pids:
-        print(f"[note] 检测到 {len(pids)} 个 aura.exe 还在运行（pid {', '.join(map(str, pids))}）——")
+        print(f"[note] 检测到 {len(pids)} 个 nvdesk.exe 还在运行（pid {', '.join(map(str, pids))}）——")
         print("       它跑的是旧目录里的那份。先从托盘退出，再启动新版：")
         print(f"       {dest_exe}")
 

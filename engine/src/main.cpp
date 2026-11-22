@@ -142,8 +142,9 @@ struct EngineCore {
     int lyrics_align = NV_ALIGN_BOTTOM_CENTER;
     int lyrics_scale = 1000;
 
-    // Generic text widget slots (kind 2..4 → index 0..2: weather / sysmon /
-    // note), fed via NV_TEXT_FEED. All writes go through the command queue.
+    // Generic text widget slots (kind NV_WIDGET_TEXT..NV_WIDGET_LAST_GENERIC →
+    // index 0..NVDESK_TEXT_SLOT_COUNT-1), fed via NV_TEXT_FEED. All writes go
+    // through the command queue.
     struct TextSlot {
         bool enabled = false;
         int align = NV_ALIGN_TOP_LEFT;
@@ -152,7 +153,7 @@ struct EngineCore {
         std::wstring content;
         bool dirty = false;
     };
-    static const int TEXT_SLOT_COUNT = 3;
+    static const int TEXT_SLOT_COUNT = NVDESK_TEXT_SLOT_COUNT;
     TextSlot text_slot[TEXT_SLOT_COUNT];
 
     // Organizer boxes (staging filled by NV_BOX_META/ITEM, swapped on COMMIT).
@@ -177,7 +178,7 @@ struct EngineCore {
     bool clock_dirty = false;
 
     static int text_slot_index(uint32_t kind) {
-        if (kind < NV_WIDGET_TEXT || kind > NV_WIDGET_NOTE) kind = NV_WIDGET_TEXT;
+        if (kind < NV_WIDGET_TEXT || kind > NV_WIDGET_LAST_GENERIC) kind = NV_WIDGET_TEXT;
         return int(kind) - int(NV_WIDGET_TEXT);
     }
 };
@@ -370,6 +371,7 @@ public:
             case NV_SET_MEDIA: {
                 std::wstring path = cmd.path;
                 bool demo_requested = (cmd.flags & NV_SET_MEDIA_FLAGS_DEMO) != 0;
+                bool overlay_requested = (cmd.flags & NV_SET_MEDIA_FLAGS_OVERLAY) != 0;
                 config_.path = demo_requested ? L"" : path;
                 if (!path.empty()) {
                     int vol = cmd.a[2] >= 0 && cmd.a[2] <= 1000 ? cmd.a[2] : config_.volume_permille;
@@ -377,7 +379,7 @@ public:
                     config_.muted = cmd.a[1] != 0;
                 }
                 config_.save();
-                if (path.empty() && !demo_requested) {
+                if (path.empty() && !demo_requested && !overlay_requested) {
                     set_hidden(true);
                     NvCmd hide = cmd;
                     hide.type = NV_SET_MEDIA;
@@ -405,10 +407,13 @@ public:
                     config_.lyrics_align = cmd.a[2];
                     config_.lyrics_scale_ppm = cmd.rgba ? cmd.rgba : 1000;
                     config_.lyrics_monitor = (int)cmd.monitor;
-                } else if (cmd.a[0] == NV_WIDGET_TEXT || cmd.a[0] == NV_WIDGET_SYSMON ||
-                           cmd.a[0] == NV_WIDGET_NOTE) {
-                    // per-slot persistence: text_* (weather), sysmon_*, note_*
-                    const wchar_t* keys[3] = {L"text", L"sysmon", L"note"};
+                } else if (cmd.a[0] >= NV_WIDGET_TEXT && cmd.a[0] <= NV_WIDGET_LAST_GENERIC) {
+                    // per-slot persistence: text_*/sysmon_*/note_*/calendar_*/…
+                    // key order mirrors NvWidgetKind order (see nvdesk_abi.h).
+                    const wchar_t* keys[NVDESK_TEXT_SLOT_COUNT] = {
+                        L"text", L"sysmon", L"note", L"calendar", L"network",
+                        L"disk", L"uptime", L"countdown", L"battery", L"stocks",
+                        L"proctop"};
                     const wchar_t* k = keys[EngineCore::text_slot_index(cmd.a[0])];
                     wchar_t key[64];
                     swprintf_s(key, L"%s_enabled", k);
@@ -535,7 +540,7 @@ private:
                     core_.lyrics_scale = cmd.rgba ? (int)cmd.rgba : 1000;
                     core_.lyrics_monitor = (int)cmd.monitor;
                     core_.lyric_fade_bucket = -1;
-                } else if (cmd.a[0] >= NV_WIDGET_TEXT && cmd.a[0] <= NV_WIDGET_NOTE) {
+                } else if (cmd.a[0] >= NV_WIDGET_TEXT && cmd.a[0] <= NV_WIDGET_LAST_GENERIC) {
                     auto& slot = core_.text_slot[EngineCore::text_slot_index(cmd.a[0])];
                     slot.enabled = cmd.a[1] != 0;
                     slot.align = cmd.a[2];
@@ -618,6 +623,7 @@ private:
         bool demo_requested = (cmd.flags & NV_SET_MEDIA_FLAGS_DEMO) != 0;
         MediaMode mode = (demo_ || demo_requested) ? MEDIA_DEMO : mode_for_path(path);
         core_.mode.store(mode);
+        overlay_ready_ = false;
         notify_->can_play.store(false);
         notify_->ended.store(false);
         notify_->error.store(false);
@@ -813,7 +819,12 @@ private:
             if (mode == MEDIA_NONE) pause |= NV_PAUSE_NOMEDIA;
             core_.pause_mask.store(pause);
 
-            if (pause) {
+            // "no media" is a state, not a pause: in overlay mode the engine
+            // owns no wallpaper but still paints its widget layers over the
+            // shell's own wallpaper. Only a hard pause (power / hidden /
+            // manual) stops the loop.
+            uint32_t hard_pause = pause & ~static_cast<uint32_t>(NV_PAUSE_NOMEDIA);
+            if (hard_pause) {
                 if (mode == MEDIA_VIDEO && media_.playing()) media_.pause();
                 if (pause_started_ == 0) pause_started_ = GetTickCount64();
                 // Report R3: free the presentation resources once the pause is
@@ -833,7 +844,18 @@ private:
                 }
             }
 
-            if (mode == MEDIA_VIDEO && media_.ready()) {
+            if (mode == MEDIA_NONE) {
+                // Overlay: the widget layers are the only content, and they
+                // stay transparent so the shell wallpaper and the desktop
+                // icons show through the band.
+                if (!overlay_ready_) {
+                    tree_.show_media_surface(false);
+                    tree_.release_video_swapchain();
+                    overlay_ready_ = true;
+                    NV_LOG_INFO(L"overlay mode active (widget layers only)");
+                }
+                Sleep(50);
+            } else if (mode == MEDIA_VIDEO && media_.ready()) {
                 if (notify_->error.load()) {
                     fall_back_to_demo(L"media engine reported an error");
                     Sleep(15);
@@ -1105,6 +1127,9 @@ private:
     // demo gradient instead of presenting black.
     ULONGLONG video_open_tick_ = 0;
     bool video_got_frame_ = false;
+    // Overlay mode (no media, widget layers only) has already released the
+    // media surface and the video swapchain.
+    bool overlay_ready_ = false;
     ULONGLONG last_present_count_ = 0;
     ULONGLONG last_fps_time_ = 0;
     uint32_t fps_ = 0;

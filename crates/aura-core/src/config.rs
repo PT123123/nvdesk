@@ -249,6 +249,15 @@ struct RawConfig {
     organizer: Option<Lenient<RawOrganizerConfig>>,
     note: Option<Lenient<RawNoteConfig>>,
     sysmon: Option<Lenient<RawSysmonConfig>>,
+    // Additional desktop widgets (all share one config shape).
+    calendar: Option<Lenient<RawDesktopWidgetConfig>>,
+    network: Option<Lenient<RawDesktopWidgetConfig>>,
+    disk: Option<Lenient<RawDesktopWidgetConfig>>,
+    uptime: Option<Lenient<RawDesktopWidgetConfig>>,
+    countdown: Option<Lenient<RawDesktopWidgetConfig>>,
+    battery: Option<Lenient<RawDesktopWidgetConfig>>,
+    stocks: Option<Lenient<RawDesktopWidgetConfig>>,
+    proctop: Option<Lenient<RawDesktopWidgetConfig>>,
     proxy: Option<Lenient<String>>,
     tray_double_click: Option<Lenient<TrayDoubleClickAction>>,
     #[serde(flatten)]
@@ -307,6 +316,28 @@ struct RawWeatherConfig {
 struct RawOrganizerConfig {
     enabled: Option<Lenient<bool>>,
     monitor: Option<Lenient<u32>>,
+    /// Editable desktop cards; absent means "use the built-in set".
+    groups: Option<Lenient<Vec<Lenient<RawDesktopGroup>>>>,
+    /// Card fill opacity in percent.
+    opacity: Option<Lenient<u8>>,
+    /// Comma/space separated names and extensions to leave alone.
+    ignore: Option<Lenient<String>>,
+    #[serde(flatten)]
+    extra: hcl::Map<String, hcl::Value>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct RawDesktopGroup {
+    title: Option<Lenient<String>>,
+    /// "dirs" | "ext" | "other"; omitted when `extensions` makes it obvious.
+    kind: Option<Lenient<String>>,
+    /// Comma/space separated, with or without leading dots.
+    extensions: Option<Lenient<String>>,
+    /// "#RRGGBB" accent colour.
+    color: Option<Lenient<String>>,
+    /// Comma separated names that always join this card.
+    include: Option<Lenient<String>>,
+    enabled: Option<Lenient<bool>>,
     #[serde(flatten)]
     extra: hcl::Map<String, hcl::Value>,
 }
@@ -329,6 +360,22 @@ struct RawSysmonConfig {
     font_scale: Option<Lenient<u32>>,
     monitor: Option<Lenient<u32>>,
     refresh_sec: Option<Lenient<u64>>,
+    #[serde(flatten)]
+    extra: hcl::Map<String, hcl::Value>,
+}
+
+/// Shared raw shape for the additional local-data text widgets. `value` is a
+/// widget-specific string (countdown target date, calendar style, disk filter…)
+/// so all six can reuse one parser. Aliases keep hand-written HCL readable.
+#[derive(Debug, Clone, Deserialize)]
+struct RawDesktopWidgetConfig {
+    enabled: Option<Lenient<bool>>,
+    align: Option<Lenient<WidgetAlign>>,
+    font_scale: Option<Lenient<u32>>,
+    monitor: Option<Lenient<u32>>,
+    refresh_sec: Option<Lenient<u64>>,
+    #[serde(alias = "style", alias = "target", alias = "format", alias = "symbols", alias = "codes")]
+    value: Option<Lenient<String>>,
     #[serde(flatten)]
     extra: hcl::Map<String, hcl::Value>,
 }
@@ -408,6 +455,17 @@ pub struct AuraConfig {
     pub note: NoteConfig,
     /// nvdesk CPU/RAM monitor text widget (slot kind NV_WIDGET_SYSMON).
     pub sysmon: SysmonConfig,
+    /// Additional local-data desktop widgets (engine text slots 3..8).
+    pub calendar: DesktopWidgetConfig,
+    pub network: DesktopWidgetConfig,
+    pub disk: DesktopWidgetConfig,
+    pub uptime: DesktopWidgetConfig,
+    pub countdown: DesktopWidgetConfig,
+    pub battery: DesktopWidgetConfig,
+    /// Stock/index quotes fetched by the daemon (Eastmoney push2).
+    pub stocks: DesktopWidgetConfig,
+    /// Top-N process CPU snapshot (resource hotspot digest), sampled locally.
+    pub proctop: DesktopWidgetConfig,
     /// Optional HTTP(S) proxy used by every remote source (RSS, Wallhaven).
     ///
     /// Remote sources are unreachable on networks where those hosts are
@@ -563,12 +621,87 @@ pub struct OrganizerConfig {
     pub enabled: bool,
     /// Anchor display: 0 = primary monitor, 1..N = monitor index.
     pub monitor: u32,
+    /// Editable cards: title + what belongs in it. Order here is the order the
+    /// cards are laid out on the desktop.
+    pub groups: Vec<DesktopGroupConfig>,
+    /// Card fill opacity in percent (clamped to 0..=80).
+    pub opacity: u8,
+    /// Names/extensions the organizer must leave alone (`*.tmp`, `desktop.ini`).
+    pub ignore: Vec<String>,
 }
 
 impl Default for OrganizerConfig {
     fn default() -> Self {
-        Self { enabled: false, monitor: 0 }
+        Self { enabled: false, monitor: 0, groups: default_desktop_groups(), opacity: 20, ignore: Vec::new() }
     }
+}
+
+/// What a desktop card collects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DesktopGroupKind {
+    /// Folders on the desktop.
+    Dirs,
+    /// Files whose extension is in `extensions`.
+    Ext,
+    /// Everything not claimed by an earlier card.
+    Other,
+}
+
+/// One editable desktop card ("文件夹 · 36 项"). Users can rename it, change
+/// its kind, reorder it, disable it, add new cards or remove them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DesktopGroupConfig {
+    pub title: String,
+    pub kind: DesktopGroupKind,
+    /// Lowercase extensions without the dot; only used by [`DesktopGroupKind::Ext`].
+    pub extensions: Vec<String>,
+    /// Optional accent colour for the card (RGB); `None` keeps the glass look.
+    pub color: Option<[u8; 3]>,
+    /// Labels that always join this card (manual override, like dragging a file
+    /// into a Fences box).
+    pub include: Vec<String>,
+    pub enabled: bool,
+}
+
+/// The cards a fresh config starts with — same categories the hard-coded
+/// organizer used to have, now editable.
+pub fn default_desktop_groups() -> Vec<DesktopGroupConfig> {
+    let ext = |title: &str, extensions: &[&str]| DesktopGroupConfig {
+        title: title.to_string(),
+        kind: DesktopGroupKind::Ext,
+        extensions: extensions.iter().map(|e| e.to_string()).collect(),
+        color: None,
+        include: Vec::new(),
+        enabled: true,
+    };
+    vec![
+        ext(
+            "文档",
+            &["doc", "docx", "xls", "xlsx", "ppt", "pptx", "pdf", "txt", "md", "rtf", "csv", "epub", "wps"],
+        ),
+        ext("图片", &["png", "jpg", "jpeg", "gif", "bmp", "webp", "heic", "tif", "tiff", "svg", "ico"]),
+        ext("视频", &["mp4", "mkv", "avi", "mov", "wmv", "flv", "webm", "m4v", "ts"]),
+        ext("音乐", &["mp3", "wav", "flac", "m4a", "aac", "ogg", "wma"]),
+        ext("压缩包", &["zip", "rar", "7z", "tar", "gz", "bz2", "xz", "iso"]),
+        ext("安装包", &["exe", "msi", "msix", "appx", "bat", "cmd", "ps1"]),
+        ext("快捷方式", &["lnk", "url"]),
+        DesktopGroupConfig {
+            title: "文件夹".to_string(),
+            kind: DesktopGroupKind::Dirs,
+            extensions: Vec::new(),
+            color: None,
+            include: Vec::new(),
+            enabled: true,
+        },
+        DesktopGroupConfig {
+            title: "其他".to_string(),
+            kind: DesktopGroupKind::Other,
+            extensions: Vec::new(),
+            color: None,
+            include: Vec::new(),
+            enabled: true,
+        },
+    ]
 }
 
 /// nvdesk sticky-note widget: static multi-line text fed to slot kind
@@ -617,6 +750,81 @@ impl Default for SysmonConfig {
             monitor: 0,
             refresh_sec: 2,
         }
+    }
+}
+
+/// Common configuration for the additional desktop text widgets. All six
+/// (calendar / network / disk / uptime / countdown / battery) render through
+/// the engine's generic text slots and differ only in their data source and a
+/// widget-specific `value` string.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DesktopWidgetConfig {
+    pub enabled: bool,
+    pub align: WidgetAlign,
+    /// Font scale in ppm (1000 = 1.0x).
+    pub font_scale: u32,
+    /// Display anchor: 0 = whole virtual desktop, 1..N = monitor index.
+    pub monitor: u32,
+    /// Sampling interval in seconds (clamped to 1..=3600).
+    pub refresh_sec: u64,
+    /// Widget-specific value:
+    /// - calendar: `date` (single line) or `month` (full month grid, default)
+    /// - countdown: target date `YYYY-MM-DD` (optionally `YYYY-MM-DD label`)
+    /// - disk: comma-separated drive filter (`C:,D:`; empty = all fixed drives)
+    /// - stocks: comma-separated symbol list (`1.000001,600519,usAAPL`)
+    /// - proctop: max process rows to show (`1..=10`, default 5)
+    /// - network/battery/uptime: unused (kept for a uniform config shape)
+    pub value: String,
+}
+
+impl Default for DesktopWidgetConfig {
+    fn default() -> Self {
+        Self::with_defaults(WidgetAlign::TopLeft, 60, "")
+    }
+}
+
+impl DesktopWidgetConfig {
+    fn with_defaults(align: WidgetAlign, refresh_sec: u64, value: &str) -> Self {
+        Self {
+            enabled: false,
+            align,
+            font_scale: 1000,
+            monitor: 0,
+            refresh_sec,
+            value: value.to_string(),
+        }
+    }
+
+    pub fn default_calendar() -> Self {
+        Self::with_defaults(WidgetAlign::TopLeft, 60, "month")
+    }
+    pub fn default_network() -> Self {
+        Self::with_defaults(WidgetAlign::TopRight, 2, "")
+    }
+    pub fn default_disk() -> Self {
+        Self::with_defaults(WidgetAlign::TopLeft, 60, "")
+    }
+    pub fn default_uptime() -> Self {
+        Self::with_defaults(WidgetAlign::BottomLeft, 60, "")
+    }
+    pub fn default_countdown() -> Self {
+        Self::with_defaults(WidgetAlign::TopCenter, 60, "")
+    }
+    pub fn default_battery() -> Self {
+        Self::with_defaults(WidgetAlign::TopRight, 30, "")
+    }
+    /// Default watchlist: 上证指数 + 深证成指 (both A-share indices, no key).
+    pub fn default_stocks() -> Self {
+        Self::with_defaults(WidgetAlign::TopRight, 60, "1.000001,0.399001")
+    }
+    /// Resource hotspot digest: top 5 CPU processes, refreshed every 2s.
+    /// Anchored to the portrait display by default — a tall side panel fits
+    /// a top-N list far better than the wide primary screen.
+    pub fn default_proctop() -> Self {
+        let monitor = crate::displays::preferred_monitor();
+        let mut config = Self::with_defaults(WidgetAlign::TopRight, 2, "5");
+        config.monitor = monitor;
+        config
     }
 }
 
@@ -786,9 +994,19 @@ shader = {{
 # files into translucent panels rendered by the engine (double-click opens,
 # hover highlights). Requires `renderer = "video"` — desktop icons are hidden
 # while the engine owns the desktop, and the boxes replace them.
+# `groups` is editable in the settings window ("视频" tab): each card has a
+# title, a kind ("dirs" | "ext" | "other") and, for "ext", a comma separated
+# extension list. Remove the key to fall back to the built-in cards.
 #organizer = {{
 #	enabled = false
 #	monitor = 0                      # 0 = primary monitor, 1..N = that monitor
+#	opacity = 20                     # card fill opacity, 0..80 %
+#	ignore = "*.tmp, desktop.ini"    # names/extensions left where they are
+#	groups = [
+#		{{ title = "文件夹", kind = "dirs" }},
+#		{{ title = "文档", kind = "ext", extensions = "doc,docx,xls,xlsx,ppt,pptx,pdf,txt,md", color = "7FB4FF", include = "我的报告.docx" }},
+#		{{ title = "其他", kind = "other" }},
+#	]
 #}}
 
 # Sticky note widget (multi-line text on the desktop; \n breaks lines).
@@ -808,6 +1026,19 @@ shader = {{
 #	font_scale = 1000
 #	monitor = 0
 #}}
+
+# Additional desktop widgets (require renderer = "video"; the first six are
+# collected locally, `stocks` is fetched from Eastmoney by the daemon).
+# All render through engine text slots; `value` holds a widget-specific
+# string (calendar style, countdown target, disk drive filter, symbol list).
+#calendar  = {{ enabled = true, align = "top_left",    monitor = 0, value = "month" }}       # "month" | "date"
+#network   = {{ enabled = true, align = "top_right",   monitor = 0, refresh_sec = 2 }}       # live up/down throughput
+#disk      = {{ enabled = true, align = "top_left",    monitor = 0, refresh_sec = 60, value = "C:,D:" }}  # empty = all fixed drives
+#uptime    = {{ enabled = true, align = "bottom_left", monitor = 0, refresh_sec = 60 }}
+#countdown = {{ enabled = true, align = "top_center",  monitor = 0, value = "2027-01-01 元旦" }}
+#battery   = {{ enabled = true, align = "top_right",   monitor = 0, refresh_sec = 30 }}
+#stocks    = {{ enabled = true, align = "top_right",   monitor = 0, refresh_sec = 60, value = "1.000001,0.399001,600519,usAAPL" }}
+#proctop   = {{ enabled = true, align = "top_right",   monitor = 0, refresh_sec = 2, value = "5" }}  # value = max rows (1..10)
 
 # App update settings
 updater = {{
@@ -981,6 +1212,54 @@ impl AuraConfig {
             ),
             &mut warnings,
         );
+        let calendar = parse_desktop_widget(
+            "calendar",
+            take_lenient("calendar", raw.calendar, &mut warnings, "using defaults"),
+            DesktopWidgetConfig::default_calendar(),
+            &mut warnings,
+        );
+        let network = parse_desktop_widget(
+            "network",
+            take_lenient("network", raw.network, &mut warnings, "using defaults"),
+            DesktopWidgetConfig::default_network(),
+            &mut warnings,
+        );
+        let disk = parse_desktop_widget(
+            "disk",
+            take_lenient("disk", raw.disk, &mut warnings, "using defaults"),
+            DesktopWidgetConfig::default_disk(),
+            &mut warnings,
+        );
+        let uptime = parse_desktop_widget(
+            "uptime",
+            take_lenient("uptime", raw.uptime, &mut warnings, "using defaults"),
+            DesktopWidgetConfig::default_uptime(),
+            &mut warnings,
+        );
+        let countdown = parse_desktop_widget(
+            "countdown",
+            take_lenient("countdown", raw.countdown, &mut warnings, "using defaults"),
+            DesktopWidgetConfig::default_countdown(),
+            &mut warnings,
+        );
+        let battery = parse_desktop_widget(
+            "battery",
+            take_lenient("battery", raw.battery, &mut warnings, "using defaults"),
+            DesktopWidgetConfig::default_battery(),
+            &mut warnings,
+        );
+        let stocks = parse_desktop_widget(
+            "stocks",
+            take_lenient("stocks", raw.stocks, &mut warnings, "using defaults"),
+            DesktopWidgetConfig::default_stocks(),
+            &mut warnings,
+        );
+        let proctop = parse_desktop_widget(
+            "proctop",
+            take_lenient("proctop", raw.proctop, &mut warnings, "using defaults"),
+            DesktopWidgetConfig::default_proctop(),
+            &mut warnings,
+        );
 
         let log_level = take_lenient(
             "log_level",
@@ -1036,6 +1315,14 @@ impl AuraConfig {
                 organizer,
                 note,
                 sysmon,
+                calendar,
+                network,
+                disk,
+                uptime,
+                countdown,
+                battery,
+                stocks,
+                proctop,
                 proxy,
                 tray_double_click,
             },
@@ -1335,7 +1622,128 @@ fn parse_organizer_config(
     if let Some(monitor) = take_lenient("organizer.monitor", raw.monitor, warnings, "default 0 (primary)") {
         config.monitor = monitor.clamp(0, 9);
     }
+    if let Some(groups) =
+        take_lenient("organizer.groups", raw.groups, warnings, "using default desktop groups")
+    {
+        config.groups = parse_desktop_groups(groups, warnings);
+    }
+    if let Some(opacity) =
+        take_lenient("organizer.opacity", raw.opacity, warnings, "default 20")
+    {
+        config.opacity = opacity.min(80);
+    }
+    if let Some(ignore) =
+        take_lenient("organizer.ignore", raw.ignore, warnings, "nothing ignored")
+    {
+        config.ignore = parse_name_list(&ignore);
+    }
     config
+}
+
+/// `organizer.groups` entries → editable cards. A missing key keeps the
+/// built-in set; an explicit empty array means "no cards" (the user removed
+/// them all), which is different from never having configured any.
+fn parse_desktop_groups(
+    raw_groups: Vec<Lenient<RawDesktopGroup>>,
+    warnings: &mut Vec<ConfigWarning>,
+) -> Vec<DesktopGroupConfig> {
+    let mut groups = Vec::new();
+    for (index, raw_group) in raw_groups.into_iter().enumerate() {
+        let field = format!("organizer.groups[{index}]");
+        let Some(raw_group) =
+            take_lenient(&field, Some(raw_group), warnings, "dropping group entry")
+        else {
+            continue;
+        };
+        warn_unknown_keys(&field, &raw_group.extra, warnings);
+
+        let title = match raw_group.title {
+            Some(Lenient::Valid(title)) => title.trim().to_string(),
+            _ => String::new(),
+        };
+        if title.is_empty() {
+            warnings.push(ConfigWarning::invalid_value(
+                field,
+                "group title must not be empty",
+                "dropping group entry",
+                None,
+            ));
+            continue;
+        }
+        let extensions = match raw_group.extensions {
+            Some(Lenient::Valid(raw)) => parse_group_extensions(&raw),
+            _ => Vec::new(),
+        };
+        let kind = match raw_group.kind {
+            Some(Lenient::Valid(kind)) => match kind.trim().to_ascii_lowercase().as_str() {
+                "dirs" | "dir" | "folder" | "folders" => DesktopGroupKind::Dirs,
+                "other" => DesktopGroupKind::Other,
+                "ext" | "extension" | "extensions" => DesktopGroupKind::Ext,
+                other => {
+                    warnings.push(ConfigWarning::invalid_value(
+                        format!("{field}.kind"),
+                        format!("unknown group kind '{other}'"),
+                        "treating it as an extension group",
+                        None,
+                    ));
+                    DesktopGroupKind::Ext
+                }
+            },
+            _ if extensions.is_empty() => DesktopGroupKind::Other,
+            _ => DesktopGroupKind::Ext,
+        };
+        let color = match raw_group.color {
+            Some(Lenient::Valid(raw)) => {
+                let parsed = parse_group_color(&raw);
+                if parsed.is_none() {
+                    warnings.push(ConfigWarning::invalid_value(
+                        format!("{field}.color"),
+                        format!("'{raw}' is not a #RRGGBB colour"),
+                        "using the default card colour",
+                        None,
+                    ));
+                }
+                parsed
+            }
+            _ => None,
+        };
+        let include = match raw_group.include {
+            Some(Lenient::Valid(raw)) => parse_name_list(&raw),
+            _ => Vec::new(),
+        };
+        let enabled = match raw_group.enabled {
+            Some(Lenient::Valid(enabled)) => enabled,
+            _ => true,
+        };
+        groups.push(DesktopGroupConfig { title, kind, extensions, color, include, enabled });
+    }
+    groups
+}
+
+/// "doc, .PDF  xlsx" → ["doc", "pdf", "xlsx"].
+fn parse_group_extensions(raw: &str) -> Vec<String> {
+    raw.split(|c: char| c == ',' || c == ';' || c.is_whitespace())
+        .map(|part| part.trim().trim_start_matches('.').to_ascii_lowercase())
+        .filter(|part| !part.is_empty())
+        .collect()
+}
+
+/// "#7FB4FF" / "7fb4ff" → RGB.
+fn parse_group_color(raw: &str) -> Option<[u8; 3]> {
+    let hex = raw.trim().trim_start_matches('#');
+    if hex.len() != 6 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let channel = |start: usize| u8::from_str_radix(&hex[start..start + 2], 16).ok();
+    Some([channel(0)?, channel(2)?, channel(4)?])
+}
+
+/// Comma/semicolon/newline separated names, kept as typed.
+fn parse_name_list(raw: &str) -> Vec<String> {
+    raw.split(|c: char| c == ',' || c == ';' || c == '\n')
+        .map(|part| part.trim().to_string())
+        .filter(|part| !part.is_empty())
+        .collect()
 }
 
 fn parse_note_config(raw: Option<RawNoteConfig>, warnings: &mut Vec<ConfigWarning>) -> NoteConfig {
@@ -1387,6 +1795,66 @@ fn parse_sysmon_config(
     }
     if let Some(monitor) = take_lenient("sysmon.monitor", raw.monitor, warnings, "default 0") {
         config.monitor = monitor.clamp(0, 9);
+    }
+    config
+}
+
+/// Parse one of the six shared-shape local widgets. `defaults` supplies the
+/// per-widget align/refresh/value so a missing section yields a sensible idle
+/// config without spamming warnings.
+fn parse_desktop_widget(
+    name: &'static str,
+    raw: Option<RawDesktopWidgetConfig>,
+    defaults: DesktopWidgetConfig,
+    warnings: &mut Vec<ConfigWarning>,
+) -> DesktopWidgetConfig {
+    let Some(raw) = raw else {
+        return defaults;
+    };
+    warn_unknown_keys(name, &raw.extra, warnings);
+
+    let mut config = defaults;
+    if let Some(enabled) = take_lenient(
+        &format!("{name}.enabled"),
+        raw.enabled,
+        warnings,
+        "default false",
+    ) {
+        config.enabled = enabled;
+    }
+    if let Some(align) =
+        take_lenient(&format!("{name}.align"), raw.align, warnings, "default align")
+    {
+        config.align = align;
+    }
+    if let Some(scale) = take_lenient(
+        &format!("{name}.font_scale"),
+        raw.font_scale,
+        warnings,
+        "1000",
+    ) {
+        config.font_scale = scale.clamp(500, 4000);
+    }
+    if let Some(monitor) = take_lenient(
+        &format!("{name}.monitor"),
+        raw.monitor,
+        warnings,
+        "default 0",
+    ) {
+        config.monitor = monitor.clamp(0, 9);
+    }
+    if let Some(refresh) = take_lenient(
+        &format!("{name}.refresh_sec"),
+        raw.refresh_sec,
+        warnings,
+        "widget default",
+    ) {
+        config.refresh_sec = refresh.clamp(1, 3600);
+    }
+    if let Some(value) =
+        take_lenient(&format!("{name}.value"), raw.value, warnings, "widget default")
+    {
+        config.value = value;
     }
     config
 }
@@ -1924,6 +2392,59 @@ mod tests {
     }
 
     #[test]
+    fn parses_desktop_widgets_with_defaults_and_values() {
+        let raw = r#"
+            renderer = "video"
+            calendar = { enabled = true, align = "top_right", value = "date", monitor = 2 }
+            network = { enabled = true, refresh_sec = 5 }
+            countdown = { enabled = true, value = "2027-01-01 新年", font_scale = 1500 }
+            disk = { enabled = true, value = "C:,D:" }
+        "#;
+        let cfg = parse_from_str(raw, Path::new("aura.hcl")).unwrap();
+        assert!(cfg.calendar.enabled);
+        assert_eq!(cfg.calendar.value, "date");
+        assert_eq!(cfg.calendar.monitor, 2);
+        assert_eq!(cfg.calendar.align, WidgetAlign::TopRight);
+        assert!(cfg.network.enabled);
+        assert_eq!(cfg.network.refresh_sec, 5);
+        assert!(cfg.countdown.enabled);
+        assert_eq!(cfg.countdown.value, "2027-01-01 新年");
+        assert_eq!(cfg.countdown.font_scale, 1500);
+        assert_eq!(cfg.disk.value, "C:,D:");
+        // omitted sections fall back to their per-widget defaults
+        assert!(!cfg.uptime.enabled);
+        assert_eq!(cfg.uptime.refresh_sec, 60);
+        assert!(!cfg.battery.enabled);
+    }
+
+    #[test]
+    fn proctop_defaults_to_the_portrait_display() {
+        // The resource-hotspot list is tall and narrow: it belongs on the
+        // portrait panel, so the default anchor is the portrait display.
+        let cfg = parse_from_str("renderer = \"video\"", Path::new("aura.hcl")).unwrap();
+        assert_eq!(
+            cfg.proctop.monitor,
+            crate::displays::preferred_monitor(),
+            "proctop must default to the preferred (portrait) display"
+        );
+        // An explicit value still wins.
+        let raw = r#" proctop = { enabled = true, monitor = 2 } "#;
+        let cfg = parse_from_str(raw, Path::new("aura.hcl")).unwrap();
+        assert_eq!(cfg.proctop.monitor, 2);
+    }
+
+    #[test]
+    fn desktop_widgets_clamp_out_of_range_values() {
+        let raw = r#"
+            network = { refresh_sec = 99999, font_scale = 10, monitor = 99 }
+        "#;
+        let cfg = parse_from_str(raw, Path::new("aura.hcl")).unwrap();
+        assert_eq!(cfg.network.refresh_sec, 3600);
+        assert_eq!(cfg.network.font_scale, 500);
+        assert_eq!(cfg.network.monitor, 9);
+    }
+
+    #[test]
     fn parses_valid_config() {
         let tmp = tempdir().unwrap();
         let img = tmp.path().join("a.jpg");
@@ -1951,6 +2472,50 @@ image = {{
         assert_eq!(cfg.image.timer.as_secs(), 15);
         assert_eq!(cfg.image.remote_update_timer.as_secs(), 600);
         assert_eq!(cfg.image.sources.len(), 3);
+    }
+
+    #[test]
+    fn organizer_groups_are_editable_and_default_when_absent() {
+        let tmp = tempdir().unwrap();
+        let path = tmp.path().join("aura.hcl");
+
+        // Absent key → built-in cards, in display order.
+        let cfg = parse_from_str("organizer = { enabled = true }\n", &path).unwrap();
+        assert_eq!(cfg.organizer.groups, default_desktop_groups());
+        assert_eq!(cfg.organizer.groups.last().unwrap().title, "其他");
+
+        // Custom cards keep order, kind, normalized extensions and the flag.
+        let raw = r#"
+organizer = {
+  enabled = true
+  groups = [
+    { title = "项目", kind = "ext", extensions = " .PSD, ai ", enabled = true },
+    { title = "目录", kind = "dirs" },
+    { title = "杂物", kind = "other", enabled = false }
+  ]
+}
+"#;
+        let cfg = parse_from_str(raw, &path).unwrap();
+        let groups = &cfg.organizer.groups;
+        assert_eq!(groups.len(), 3);
+        assert_eq!(groups[0].title, "项目");
+        assert_eq!(groups[0].kind, DesktopGroupKind::Ext);
+        assert_eq!(groups[0].extensions, vec!["psd".to_string(), "ai".to_string()]);
+        assert_eq!(groups[1].kind, DesktopGroupKind::Dirs);
+        assert!(!groups[2].enabled);
+
+        // An explicit empty list means "no cards", not "restore the defaults".
+        let cfg = parse_from_str("organizer = { groups = [] }\n", &path).unwrap();
+        assert!(cfg.organizer.groups.is_empty());
+
+        // A newly added extension card may start empty and be filled in later.
+        let cfg = parse_from_str(
+            r#"organizer = { groups = [ { title = "新分组", kind = "ext" } ] }"#,
+            &path,
+        )
+        .unwrap();
+        assert_eq!(cfg.organizer.groups.len(), 1);
+        assert!(cfg.organizer.groups[0].extensions.is_empty());
     }
 
     #[test]

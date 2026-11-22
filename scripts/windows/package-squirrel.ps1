@@ -1,7 +1,7 @@
 param(
     [Parameter(Mandatory = $true)]
     [string]$Version,
-    [string]$BinaryPath = "target/release/aura.exe",
+    [string]$BinaryPath = "target/release/nvdesk.exe",
     [string]$OutputDir = "dist/squirrel",
     [string]$NuGetExe = "nuget",
     [string]$SquirrelExe = "",
@@ -436,7 +436,7 @@ if ($squirrelVersionInfo) {
     Write-Host ("Squirrel executable version: FileVersion={0}; ProductVersion={1}" -f $squirrelVersionInfo.FileVersion, $squirrelVersionInfo.ProductVersion)
 }
 
-Copy-Item -LiteralPath $binaryFullPath -Destination (Join-Path $inputDir "aura.exe") -Force
+Copy-Item -LiteralPath $binaryFullPath -Destination (Join-Path $inputDir "nvdesk.exe") -Force
 Copy-Item -LiteralPath $packageIconSourcePath -Destination (Join-Path $inputDir "tray.png") -Force
 $setupIconPath = Join-Path $inputDir "tray.ico"
 Convert-PngToIco -SourcePath (Join-Path $inputDir "tray.png") -DestinationPath $setupIconPath -Size 256

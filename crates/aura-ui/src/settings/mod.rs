@@ -8,14 +8,17 @@
 //! any unknown/extra keys.
 
 use aura_core::config::{
-    AuraConfig, OutputFormat, RendererMode, ShaderColorSpace, ShaderDesktopScope, SourceConfig,
-    TrayDoubleClickAction,
+    AuraConfig, DesktopGroupKind, OutputFormat, RendererMode, ShaderColorSpace,
+    ShaderDesktopScope, SourceConfig, TrayDoubleClickAction,
 };
 use aura_core::errors::Result;
 use aura_core::tray::TrayEvent;
 use anyhow::Context;
 use slint::ComponentHandle;
+use slint::Model;
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use tokio::sync::mpsc::UnboundedSender;
@@ -153,18 +156,25 @@ fn run_main_window(context: MainContext) -> Result<()> {
 
     let config_filled = opened.elapsed();
 
+    // Desktop-card editor: rows are edited in this draft and written back by
+    // 保存, which also makes the daemon re-apply the organizer.
+    let group_drafts = Rc::new(RefCell::new(current_desktop_group_rows(&ui)));
+
     let save_path = config_path.clone();
     let save_reload_tx = reload_tx.clone();
+    let clear_reload_tx = reload_tx.clone();
+    let save_groups = group_drafts.clone();
     let weak = ui.as_weak();
     ui.on_save(move || {
         if let Some(ui) = weak.upgrade() {
-            match save_config_from_ui(&ui, &save_path) {
+            match save_config_from_ui(&ui, &save_path, &save_groups.borrow()) {
                 Ok(()) => {
                     let _ = save_reload_tx.send(TrayEvent::ReloadSettings);
                     // The saved form can add or drop the wallhaven source, which
                     // both lists mirror, so re-read them from the new file.
                     let _ = fill_source_rows(&ui, &save_path);
                     let _ = crate::rss_browser::refresh_rss_feeds(&ui, &save_path);
+                    refresh_desktop_group_rows(&ui, &save_groups);
                     ui.set_status_text("已保存并重载配置。".into());
                 }
                 Err(error) => {
@@ -176,14 +186,150 @@ fn run_main_window(context: MainContext) -> Result<()> {
     });
 
     let reload_path = config_path.clone();
+    let reload_groups = group_drafts.clone();
     let weak = ui.as_weak();
     ui.on_reload_settings(move || {
         if let Some(ui) = weak.upgrade() {
             match reload_ui_from_disk(&ui, &reload_path) {
-                Ok(()) => ui.set_status_text("已重新载入配置。".into()),
+                Ok(()) => {
+                    *reload_groups.borrow_mut() = current_desktop_group_rows(&ui);
+                    ui.set_status_text("已重新载入配置。".into());
+                }
                 Err(error) => {
                     warn!(error = %error, "failed to reload settings into window");
                     ui.set_status_text(format!("重载失败: {error:#}").into());
+                }
+            }
+        }
+    });
+
+    // --- desktop-card editor (add / remove / reorder / rename) ---------------
+    let weak = ui.as_weak();
+    let drafts = group_drafts.clone();
+    ui.on_group_add(move || {
+        if let Some(ui) = weak.upgrade() {
+            drafts.borrow_mut().push(DesktopGroupRow {
+                title: "新分组".into(),
+                kind: 1,
+                extensions: "".into(),
+                color: 0,
+                include: "".into(),
+                enabled: true,
+            });
+            refresh_desktop_group_rows(&ui, &drafts);
+        }
+    });
+
+    let weak = ui.as_weak();
+    let drafts = group_drafts.clone();
+    ui.on_group_remove(move |index| {
+        if let Some(ui) = weak.upgrade() {
+            {
+                let mut rows = drafts.borrow_mut();
+                let index = index as usize;
+                if index < rows.len() {
+                    rows.remove(index);
+                }
+            }
+            refresh_desktop_group_rows(&ui, &drafts);
+        }
+    });
+
+    let weak = ui.as_weak();
+    let drafts = group_drafts.clone();
+    ui.on_group_move(move |index, delta| {
+        if let Some(ui) = weak.upgrade() {
+            {
+                let mut rows = drafts.borrow_mut();
+                let from = index as usize;
+                let to = index + delta;
+                if from < rows.len() && to >= 0 && (to as usize) < rows.len() {
+                    rows.swap(from, to as usize);
+                }
+            }
+            refresh_desktop_group_rows(&ui, &drafts);
+        }
+    });
+
+    // Text edits stay in the draft: re-publishing the model on every
+    // keystroke would reset the focused field. 保存 publishes the draft.
+    let drafts = group_drafts.clone();
+    ui.on_group_title_changed(move |index, text| {
+        let mut rows = drafts.borrow_mut();
+        if let Some(row) = rows.get_mut(index as usize) {
+            row.title = text;
+        }
+    });
+
+    let drafts = group_drafts.clone();
+    ui.on_group_exts_changed(move |index, text| {
+        let mut rows = drafts.borrow_mut();
+        if let Some(row) = rows.get_mut(index as usize) {
+            row.extensions = text;
+        }
+    });
+
+    let weak = ui.as_weak();
+    let drafts = group_drafts.clone();
+    ui.on_group_kind_changed(move |index, kind| {
+        if let Some(ui) = weak.upgrade() {
+            {
+                let mut rows = drafts.borrow_mut();
+                if let Some(row) = rows.get_mut(index as usize) {
+                    row.kind = kind;
+                }
+            }
+            refresh_desktop_group_rows(&ui, &drafts);
+        }
+    });
+
+    let weak = ui.as_weak();
+    let drafts = group_drafts.clone();
+    ui.on_group_enabled_changed(move |index, enabled| {
+        if let Some(ui) = weak.upgrade() {
+            {
+                let mut rows = drafts.borrow_mut();
+                if let Some(row) = rows.get_mut(index as usize) {
+                    row.enabled = enabled;
+                }
+            }
+            refresh_desktop_group_rows(&ui, &drafts);
+        }
+    });
+
+    let weak = ui.as_weak();
+    let drafts = group_drafts.clone();
+    ui.on_group_color_changed(move |index, color| {
+        if let Some(ui) = weak.upgrade() {
+            {
+                let mut rows = drafts.borrow_mut();
+                if let Some(row) = rows.get_mut(index as usize) {
+                    row.color = color;
+                }
+            }
+            refresh_desktop_group_rows(&ui, &drafts);
+        }
+    });
+
+    let drafts = group_drafts.clone();
+    ui.on_group_include_changed(move |index, text| {
+        let mut rows = drafts.borrow_mut();
+        if let Some(row) = rows.get_mut(index as usize) {
+            row.include = text;
+        }
+    });
+
+    let weak = ui.as_weak();
+    ui.on_clear_drag_overrides(move || {
+        if let Some(ui) = weak.upgrade() {
+            match clear_drag_overrides() {
+                Ok(()) => {
+                    let _ = clear_reload_tx.send(TrayEvent::ReloadSettings);
+                    ui.set_status_text("已清除拖拽归类，桌面将按当前规则重新分组。".into());
+                }
+                Err(error) => {
+                    warn!(error = %error, "failed to clear drag overrides");
+                    ui.set_status_text(format!("清除拖拽归类失败: {error}").into());
                 }
             }
         }
@@ -335,7 +481,108 @@ fn reload_ui_from_disk(ui: &AuraWindow, config_path: &Path) -> Result<()> {
     crate::rss_browser::refresh_rss_feeds(ui, config_path)
 }
 
+/// Accent presets offered by the card editor; index 0 = glass white.
+const GROUP_COLORS: [Option<&str>; 7] = [
+    None,
+    Some("#7FB4FF"),
+    Some("#8FE3B0"),
+    Some("#FFC27F"),
+    Some("#C9A7FF"),
+    Some("#FF9EC4"),
+    Some("#C9CED6"),
+];
+
+fn parse_hex_rgb(raw: &str) -> Option<[u8; 3]> {
+    let hex = raw.trim().trim_start_matches('#');
+    if hex.len() != 6 {
+        return None;
+    }
+    let channel = |start: usize| u8::from_str_radix(&hex[start..start + 2], 16).ok();
+    Some([channel(0)?, channel(2)?, channel(4)?])
+}
+
+fn group_color_index(rgb: Option<[u8; 3]>) -> i32 {
+    let Some(rgb) = rgb else { return 0 };
+    GROUP_COLORS
+        .iter()
+        .position(|hex| hex.and_then(parse_hex_rgb) == Some(rgb))
+        .unwrap_or(0) as i32
+}
+
+fn group_color_hex(index: i32) -> Option<&'static str> {
+    GROUP_COLORS.get(index.max(0) as usize).copied().flatten()
+}
+
+/// `organizer.groups` → editable rows for the desktop-card list.
+fn desktop_group_rows(groups: &[aura_core::config::DesktopGroupConfig]) -> Vec<DesktopGroupRow> {
+    groups
+        .iter()
+        .map(|group| DesktopGroupRow {
+            title: group.title.clone().into(),
+            kind: match group.kind {
+                DesktopGroupKind::Dirs => 0,
+                DesktopGroupKind::Ext => 1,
+                DesktopGroupKind::Other => 2,
+            },
+            extensions: group.extensions.join(", ").into(),
+            color: group_color_index(group.color),
+            include: group.include.join(", ").into(),
+            enabled: group.enabled,
+        })
+        .collect()
+}
+
+/// Replace the whole row model: Slint rows are value types, so mutating one
+/// means publishing a new list.
+fn set_desktop_group_rows(ui: &AuraWindow, rows: &[DesktopGroupRow]) {
+    ui.set_desktop_groups(slint::ModelRc::from(Rc::new(slint::VecModel::from(
+        rows.to_vec(),
+    ))));
+}
+
+fn current_desktop_group_rows(ui: &AuraWindow) -> Vec<DesktopGroupRow> {
+    ui.get_desktop_groups().iter().collect()
+}
+
+/// Drop the daemon's drag-made card assignments. The file is shared between
+/// the two processes, so the settings window can clear it directly; the
+/// following reload makes the daemon re-arrange by the normal rules.
+fn clear_drag_overrides() -> std::io::Result<()> {
+    let base = std::env::var("LOCALAPPDATA").map(PathBuf::from).unwrap_or_default();
+    match std::fs::remove_file(base.join("nvdesk").join("group-overrides.txt")) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Re-publish the draft so toggles/reorders/additions show up immediately.
+fn refresh_desktop_group_rows(ui: &AuraWindow, drafts: &RefCell<Vec<DesktopGroupRow>>) {
+    set_desktop_group_rows(ui, &drafts.borrow());
+}
+
 fn fill_ui_from_config(ui: &AuraWindow, config: &AuraConfig, config_path: &Path) -> Result<()> {
+    // Real display list first: every monitor picker reads from it, and the
+    // labels carry resolution + orientation so "显示器 3" is unambiguous.
+    let displays = aura_core::displays::displays();
+    ui.set_monitor_labels(slint::ModelRc::from(Rc::new(slint::VecModel::from(
+        aura_core::displays::monitor_labels()
+            .into_iter()
+            .map(slint::SharedString::from)
+            .collect::<Vec<_>>(),
+    ))));
+    // The organizer's index 0 means "primary display", not "whole desktop".
+    let mut organizer_labels = vec![slint::SharedString::from("主显示器")];
+    organizer_labels.extend(
+        displays
+            .iter()
+            .map(|d| slint::SharedString::from(d.label())),
+    );
+    ui.set_organizer_monitor_labels(slint::ModelRc::from(Rc::new(slint::VecModel::from(
+        organizer_labels,
+    ))));
+    ui.set_preferred_monitor(aura_core::displays::preferred_monitor() as i32);
+
     ui.set_renderer_index(match config.renderer {
         RendererMode::Image => 0,
         RendererMode::Shader => 1,
@@ -361,6 +608,10 @@ fn fill_ui_from_config(ui: &AuraWindow, config: &AuraConfig, config_path: &Path)
     ui.set_weather_monitor(config.weather.monitor as i32);
     ui.set_organizer_enabled(config.organizer.enabled);
     ui.set_organizer_monitor(config.organizer.monitor as i32);
+    ui.set_organizer_opacity(config.organizer.opacity as i32);
+    ui.set_organizer_ignore(config.organizer.ignore.join(", ").into());
+    set_desktop_group_rows(ui, &desktop_group_rows(&config.organizer.groups));
+    ui.set_desktop_groups_loaded(true);
     ui.set_note_enabled(config.note.enabled);
     ui.set_note_text(config.note.text.clone().into());
     ui.set_note_align_index(align_index(config.note.align));
@@ -370,6 +621,56 @@ fn fill_ui_from_config(ui: &AuraWindow, config: &AuraConfig, config_path: &Path)
     ui.set_sysmon_refresh_sec(config.sysmon.refresh_sec as i32);
     ui.set_sysmon_align_index(align_index(config.sysmon.align));
     ui.set_sysmon_monitor(config.sysmon.monitor as i32);
+    ui.set_sysmon_font_scale(config.sysmon.font_scale as i32);
+    // Six additional local-data widgets.
+    ui.set_calendar_enabled(config.calendar.enabled);
+    ui.set_calendar_align_index(align_index(config.calendar.align));
+    ui.set_calendar_font_scale(config.calendar.font_scale as i32);
+    ui.set_calendar_monitor(config.calendar.monitor as i32);
+    ui.set_calendar_refresh_sec(config.calendar.refresh_sec as i32);
+    ui.set_calendar_value(config.calendar.value.clone().into());
+    ui.set_network_enabled(config.network.enabled);
+    ui.set_network_align_index(align_index(config.network.align));
+    ui.set_network_font_scale(config.network.font_scale as i32);
+    ui.set_network_monitor(config.network.monitor as i32);
+    ui.set_network_refresh_sec(config.network.refresh_sec as i32);
+    ui.set_network_value(config.network.value.clone().into());
+    ui.set_disk_enabled(config.disk.enabled);
+    ui.set_disk_align_index(align_index(config.disk.align));
+    ui.set_disk_font_scale(config.disk.font_scale as i32);
+    ui.set_disk_monitor(config.disk.monitor as i32);
+    ui.set_disk_refresh_sec(config.disk.refresh_sec as i32);
+    ui.set_disk_value(config.disk.value.clone().into());
+    ui.set_uptime_enabled(config.uptime.enabled);
+    ui.set_uptime_align_index(align_index(config.uptime.align));
+    ui.set_uptime_font_scale(config.uptime.font_scale as i32);
+    ui.set_uptime_monitor(config.uptime.monitor as i32);
+    ui.set_uptime_refresh_sec(config.uptime.refresh_sec as i32);
+    ui.set_uptime_value(config.uptime.value.clone().into());
+    ui.set_countdown_enabled(config.countdown.enabled);
+    ui.set_countdown_align_index(align_index(config.countdown.align));
+    ui.set_countdown_font_scale(config.countdown.font_scale as i32);
+    ui.set_countdown_monitor(config.countdown.monitor as i32);
+    ui.set_countdown_refresh_sec(config.countdown.refresh_sec as i32);
+    ui.set_countdown_value(config.countdown.value.clone().into());
+    ui.set_battery_enabled(config.battery.enabled);
+    ui.set_battery_align_index(align_index(config.battery.align));
+    ui.set_battery_font_scale(config.battery.font_scale as i32);
+    ui.set_battery_monitor(config.battery.monitor as i32);
+    ui.set_battery_refresh_sec(config.battery.refresh_sec as i32);
+    ui.set_battery_value(config.battery.value.clone().into());
+    ui.set_stocks_enabled(config.stocks.enabled);
+    ui.set_stocks_align_index(align_index(config.stocks.align));
+    ui.set_stocks_font_scale(config.stocks.font_scale as i32);
+    ui.set_stocks_monitor(config.stocks.monitor as i32);
+    ui.set_stocks_refresh_sec(config.stocks.refresh_sec as i32);
+    ui.set_stocks_value(config.stocks.value.clone().into());
+    ui.set_proctop_enabled(config.proctop.enabled);
+    ui.set_proctop_align_index(align_index(config.proctop.align));
+    ui.set_proctop_font_scale(config.proctop.font_scale as i32);
+    ui.set_proctop_monitor(config.proctop.monitor as i32);
+    ui.set_proctop_refresh_sec(config.proctop.refresh_sec as i32);
+    ui.set_proctop_value(config.proctop.value.clone().into());
     ui.set_image_timer_secs(secs_to_i32(config.image.timer));
     ui.set_remote_update_secs(secs_to_i32(config.image.remote_update_timer));
     ui.set_format_index(match config.image.format {
@@ -823,7 +1124,59 @@ pub(crate) fn remove_rss_feed(root: &mut hcl::Value, url: &str) -> Result<bool> 
     Ok(before != feeds.len())
 }
 
-fn save_config_from_ui(ui: &AuraWindow, config_path: &Path) -> Result<()> {
+/// Write the edited cards back as `organizer.groups`. Titles are kept verbatim
+/// (trimmed); an empty list is meaningful here — it means "no cards".
+fn save_desktop_groups(organizer: &mut hcl::Map<String, hcl::Value>, groups: &[DesktopGroupRow]) {
+    let mut entries = Vec::new();
+    for group in groups {
+        let title = group.title.trim();
+        if title.is_empty() {
+            continue;
+        }
+        let mut entry = hcl::Map::new();
+        entry.insert("title".to_string(), hcl::Value::from(title));
+        entry.insert(
+            "kind".to_string(),
+            hcl::Value::from(match group.kind {
+                0 => "dirs",
+                2 => "other",
+                _ => "ext",
+            }),
+        );
+        if group.kind == 1 {
+            let extensions = group
+                .extensions
+                .split(|c: char| c == ',' || c == ';' || c.is_whitespace())
+                .map(|part| part.trim().trim_start_matches('.').to_ascii_lowercase())
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join(",");
+            entry.insert("extensions".to_string(), hcl::Value::from(extensions));
+        }
+        if let Some(color) = group_color_hex(group.color) {
+            entry.insert("color".to_string(), hcl::Value::from(color));
+        }
+        let include = group
+            .include
+            .split(|c: char| c == ',' || c == ';' || c == '\n')
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(",");
+        if !include.is_empty() {
+            entry.insert("include".to_string(), hcl::Value::from(include));
+        }
+        entry.insert("enabled".to_string(), hcl::Value::from(group.enabled));
+        entries.push(hcl::Value::from(entry));
+    }
+    organizer.insert("groups".to_string(), hcl::Value::Array(entries));
+}
+
+fn save_config_from_ui(
+    ui: &AuraWindow,
+    config_path: &Path,
+    groups: &[DesktopGroupRow],
+) -> Result<()> {
     let text = std::fs::read_to_string(config_path)
         .with_context(|| format!("failed to read config file {}", config_path.display()))?;
     let mut root: hcl::Value = hcl::from_str(&text)
@@ -896,6 +1249,13 @@ fn save_config_from_ui(ui: &AuraWindow, config_path: &Path) -> Result<()> {
     let organizer = ensure_object(&mut root, "organizer")?;
     set_in_object_bool(organizer, "enabled", ui.get_organizer_enabled())?;
     set_in_object_number(organizer, "monitor", ui.get_organizer_monitor() as i64)?;
+    set_in_object_number(organizer, "opacity", ui.get_organizer_opacity() as i64)?;
+    set_in_object_string(organizer, "ignore", &ui.get_organizer_ignore())?;
+    // Only a successfully loaded form may rewrite the cards: an unreadable
+    // config must not be replaced by an empty list.
+    if ui.get_desktop_groups_loaded() {
+        save_desktop_groups(organizer, groups);
+    }
     let note = ensure_object(&mut root, "note")?;
     set_in_object_bool(note, "enabled", ui.get_note_enabled())?;
     set_in_object_string(note, "text", &ui.get_note_text())?;
@@ -907,6 +1267,41 @@ fn save_config_from_ui(ui: &AuraWindow, config_path: &Path) -> Result<()> {
     set_in_object_string(sysmon, "align", align_str(ui.get_sysmon_align_index()))?;
     set_in_object_number(sysmon, "refresh_sec", ui.get_sysmon_refresh_sec() as i64)?;
     set_in_object_number(sysmon, "monitor", ui.get_sysmon_monitor() as i64)?;
+    set_in_object_number(sysmon, "font_scale", ui.get_sysmon_font_scale() as i64)?;
+
+    // Six additional local-data widgets share one config shape.
+    save_desktop_widget(&mut root, "calendar",
+        ui.get_calendar_enabled(), ui.get_calendar_align_index(),
+        ui.get_calendar_font_scale(), ui.get_calendar_monitor(),
+        Some(ui.get_calendar_refresh_sec()), Some(&ui.get_calendar_value()))?;
+    save_desktop_widget(&mut root, "network",
+        ui.get_network_enabled(), ui.get_network_align_index(),
+        ui.get_network_font_scale(), ui.get_network_monitor(),
+        Some(ui.get_network_refresh_sec()), None)?;
+    save_desktop_widget(&mut root, "disk",
+        ui.get_disk_enabled(), ui.get_disk_align_index(),
+        ui.get_disk_font_scale(), ui.get_disk_monitor(),
+        Some(ui.get_disk_refresh_sec()), Some(&ui.get_disk_value()))?;
+    save_desktop_widget(&mut root, "uptime",
+        ui.get_uptime_enabled(), ui.get_uptime_align_index(),
+        ui.get_uptime_font_scale(), ui.get_uptime_monitor(),
+        Some(ui.get_uptime_refresh_sec()), None)?;
+    save_desktop_widget(&mut root, "countdown",
+        ui.get_countdown_enabled(), ui.get_countdown_align_index(),
+        ui.get_countdown_font_scale(), ui.get_countdown_monitor(),
+        None, Some(&ui.get_countdown_value()))?;
+    save_desktop_widget(&mut root, "battery",
+        ui.get_battery_enabled(), ui.get_battery_align_index(),
+        ui.get_battery_font_scale(), ui.get_battery_monitor(),
+        Some(ui.get_battery_refresh_sec()), None)?;
+    save_desktop_widget(&mut root, "stocks",
+        ui.get_stocks_enabled(), ui.get_stocks_align_index(),
+        ui.get_stocks_font_scale(), ui.get_stocks_monitor(),
+        Some(ui.get_stocks_refresh_sec()), Some(&ui.get_stocks_value()))?;
+    save_desktop_widget(&mut root, "proctop",
+        ui.get_proctop_enabled(), ui.get_proctop_align_index(),
+        ui.get_proctop_font_scale(), ui.get_proctop_monitor(),
+        Some(ui.get_proctop_refresh_sec()), Some(&ui.get_proctop_value()))?;
 
     set_object_string(&mut root, "", "log_level", log_level_str(ui.get_log_level_index()))?;
     set_object_string(
@@ -1036,6 +1431,34 @@ fn set_in_object_number(map: &mut hcl::Map<String, hcl::Value>, key: &str, value
 
 fn set_in_object_bool(map: &mut hcl::Map<String, hcl::Value>, key: &str, value: bool) -> Result<()> {
     map.insert(key.to_string(), hcl::Value::from(value));
+    Ok(())
+}
+
+/// Write one local-data widget block. `refresh` and `value` are optional so
+/// widgets that don't use them (countdown has a fixed daily cadence; network
+/// and battery have no free-form value) don't emit meaningless keys.
+#[allow(clippy::too_many_arguments)]
+fn save_desktop_widget(
+    root: &mut hcl::Value,
+    key: &str,
+    enabled: bool,
+    align_index: i32,
+    font_scale: i32,
+    monitor: i32,
+    refresh: Option<i32>,
+    value: Option<&str>,
+) -> Result<()> {
+    let obj = ensure_object(root, key)?;
+    set_in_object_bool(obj, "enabled", enabled)?;
+    set_in_object_string(obj, "align", align_str(align_index))?;
+    set_in_object_number(obj, "font_scale", font_scale as i64)?;
+    set_in_object_number(obj, "monitor", monitor as i64)?;
+    if let Some(refresh) = refresh {
+        set_in_object_number(obj, "refresh_sec", refresh as i64)?;
+    }
+    if let Some(value) = value {
+        set_in_object_string(obj, "value", value)?;
+    }
     Ok(())
 }
 
@@ -1234,6 +1657,29 @@ mod tests {
             current = current.as_object()?.get(*key)?;
         }
         Some(current)
+    }
+
+    #[test]
+    fn desktop_widget_save_roundtrips_through_the_real_parser() {
+        let mut root: hcl::Value = hcl::from_str("renderer = \"video\"").unwrap();
+        save_desktop_widget(&mut root, "calendar", true, 1, 1200, 2, Some(60), Some("date")).unwrap();
+        save_desktop_widget(&mut root, "network", true, 3, 1000, 0, Some(5), None).unwrap();
+        save_desktop_widget(&mut root, "countdown", false, 2, 1000, 0, None, Some("2027-01-01 元旦")).unwrap();
+
+        let out = hcl::to_string(&root).unwrap();
+        // The daemon must be able to read exactly what the UI writes.
+        let cfg = aura_core::config::parse_from_str(&out, std::path::Path::new("aura.hcl")).unwrap();
+        assert!(cfg.calendar.enabled);
+        assert_eq!(cfg.calendar.value, "date");
+        assert_eq!(cfg.calendar.font_scale, 1200);
+        assert_eq!(cfg.calendar.monitor, 2);
+        assert!(cfg.network.enabled);
+        assert_eq!(cfg.network.refresh_sec, 5);
+        assert!(!cfg.countdown.enabled);
+        assert_eq!(cfg.countdown.value, "2027-01-01 元旦");
+        // refresh_sec must be absent for countdown (the UI did not write it).
+        let reparsed: hcl::Value = hcl::from_str(&out).unwrap();
+        assert!(field(&reparsed, &["countdown", "refresh_sec"]).is_none());
     }
 
     #[test]
@@ -1508,6 +1954,65 @@ image = {{
             1,
             "移出辅助清单 must leave image.sources alone"
         );
+    }
+
+    /// The card editor writes `organizer.groups`; the daemon reads it back
+    /// through the normal config parser, so the two must agree on the shape.
+    #[test]
+    fn desktop_groups_save_roundtrips_through_the_real_parser() {
+        use aura_core::config::DesktopGroupKind;
+
+        let tmp = tempdir().expect("tempdir");
+        let config_path = tmp.path().join("aura.hcl");
+        let mut root: hcl::Value = hcl::from_str(r#"renderer = "image""#).expect("parse");
+        let organizer = ensure_object(&mut root, "organizer").expect("organizer object");
+        let rows = vec![
+            DesktopGroupRow {
+                title: "项目".into(),
+                kind: 1,
+                extensions: " .PSD, ai ".into(),
+                color: 1,
+                include: "我的项目, 报告.docx".into(),
+                enabled: true,
+            },
+            DesktopGroupRow {
+                title: "目录".into(),
+                kind: 0,
+                extensions: "".into(),
+                color: 0,
+                include: "".into(),
+                enabled: true,
+            },
+            DesktopGroupRow {
+                title: "杂物".into(),
+                kind: 2,
+                extensions: "".into(),
+                color: 6,
+                include: "".into(),
+                enabled: false,
+            },
+        ];
+        save_desktop_groups(organizer, &rows);
+        std::fs::write(&config_path, hcl::to_string(&root).expect("serialize"))
+            .expect("write config");
+
+        let parsed = aura_core::config::parse_from_str_with_warnings(
+            &std::fs::read_to_string(&config_path).expect("read config"),
+            &config_path,
+        )
+        .expect("parse config");
+        let groups = &parsed.config.organizer.groups;
+        assert_eq!(groups.len(), 3);
+        assert_eq!(groups[0].title, "项目");
+        assert_eq!(groups[0].kind, DesktopGroupKind::Ext);
+        assert_eq!(groups[0].extensions, vec!["psd".to_string(), "ai".to_string()]);
+        assert_eq!(groups[0].color, Some([0x7F, 0xB4, 0xFF]));
+        assert_eq!(groups[0].include, vec!["我的项目".to_string(), "报告.docx".to_string()]);
+        assert_eq!(groups[1].kind, DesktopGroupKind::Dirs);
+        assert!(groups[1].extensions.is_empty());
+        assert_eq!(groups[2].kind, DesktopGroupKind::Other);
+        assert_eq!(groups[2].color, Some([0xC9, 0xCE, 0xD6]));
+        assert!(!groups[2].enabled);
     }
 
     #[test]

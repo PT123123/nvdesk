@@ -54,7 +54,7 @@ pub(crate) fn clear_preview_cache() {
 /// it is throwaway, is never scanned by the rotation pool or the picker, and is
 /// cheap to blow away.
 fn preview_dir() -> PathBuf {
-    std::env::temp_dir().join("aura-rss-preview")
+    std::env::temp_dir().join("nvdesk-rss-preview")
 }
 
 /// Drop preview files a week old so repeated browsing cannot grow without bound.

@@ -108,11 +108,51 @@ pub struct IpcEndpoint {
     pub token: String,
 }
 
-/// The `aura-ui` executable that sits next to the daemon.
+/// The `nvdesk-ui` executable that sits next to the daemon.
 pub fn ui_executable() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
-    let ui = exe.parent()?.join("aura-ui.exe");
+    let ui = exe.parent()?.join("nvdesk-ui.exe");
     ui.exists().then_some(ui)
+}
+
+/// Per-user file where the daemon advertises its UI endpoint. Lets the user
+/// open the picker/settings window directly (`nvdesk-ui.exe`) when the tray icon
+/// is inaccessible — e.g. hidden in the Windows 11 overflow, or temporarily
+/// gone after an Explorer restart.
+pub fn endpoint_path() -> PathBuf {
+    dirs::data_local_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("nvdesk")
+        .join("ui-endpoint.json")
+}
+
+/// Advertise the endpoint for direct window launches. Only this user can read
+/// the file (it lives under the user's local app data), matching the token's
+/// same-user, localhost-only threat model.
+pub fn publish_endpoint(endpoint: &IpcEndpoint) {
+    let path = endpoint_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let body = serde_json::json!({ "port": endpoint.port, "token": endpoint.token });
+    if let Err(error) = std::fs::write(&path, body.to_string()) {
+        warn!(error = %error, "could not publish the ui endpoint");
+    }
+}
+
+/// Endpoint published by a running daemon, if any.
+pub fn published_endpoint() -> Option<IpcEndpoint> {
+    let raw = std::fs::read_to_string(endpoint_path()).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    Some(IpcEndpoint {
+        port: value.get("port")?.as_u64()? as u16,
+        token: value.get("token")?.as_str()?.to_string(),
+    })
+}
+
+/// Remove the advertised endpoint (daemon shutdown / clean exit).
+pub fn clear_published_endpoint() {
+    let _ = std::fs::remove_file(endpoint_path());
 }
 
 /// Liveness of one spawned window process: `alive` flips false once the
@@ -222,7 +262,7 @@ pub async fn connect(port: u16, token: &str) -> Result<IpcConnection> {
     Ok(IpcConnection { write, read })
 }
 
-/// Spawn the `aura-ui` window process (sibling of this executable). Returns
+/// Spawn the `nvdesk-ui` window process (sibling of this executable). Returns
 /// `None` when the executable is missing or spawning failed.
 pub fn spawn_ui_process(config_path: &Path, endpoint: &IpcEndpoint) -> Option<WorkerHandle> {
     let ui_exe = ui_executable()?;

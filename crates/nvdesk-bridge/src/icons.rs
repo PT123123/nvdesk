@@ -93,15 +93,48 @@ pub fn shell_available() -> bool {
     shell_host().is_some()
 }
 
+/// HWND of the window hosting SHELLDLL_DefView (0 when the shell is gone).
+/// Callers compare it across ticks to detect an Explorer restart, which
+/// re-flows the whole icon layout.
+pub fn shell_host_window() -> isize {
+    shell_host().map(|hwnd| hwnd as isize).unwrap_or(0)
+}
+
+/// HWND of SHELLDLL_DefView, the desktop icon view inside the shell host.
+/// Widget-ish windows are stacked directly below it so they behave like part
+/// of the desktop (Win+D keeps them) while the icons stay legible on top.
+pub fn desktop_view_window() -> isize {
+    let Some(host) = shell_host() else {
+        return 0;
+    };
+    unsafe {
+        let def_class = wide("SHELLDLL_DefView");
+        FindWindowExW(host, std::ptr::null_mut(), def_class.as_ptr(), std::ptr::null()) as isize
+    }
+}
+
 /// Resurrect a missing Explorer shell (desktop + taskbar). Windows normally
 /// restarts explorer after a crash, but 25H2 can be left with only a
 /// folder-host `explorer.exe /factory,...` process while Progman and
 /// Shell_TrayWnd are gone — the whole screen stays black until a new
-/// explorer.exe is launched (verified on this machine).
+/// explorer.exe is launched (verified on this machine). A plain launch only
+/// opens a folder window while those zombie processes exist, so the second
+/// attempt clears them first.
 pub fn ensure_shell_running(timeout: std::time::Duration) -> bool {
     if shell_available() {
         return true;
     }
+    let half = timeout / 2;
+    if launch_shell(half) {
+        return true;
+    }
+    let _ = std::process::Command::new("taskkill")
+        .args(["/F", "/IM", "explorer.exe"])
+        .output();
+    launch_shell(timeout.saturating_sub(half))
+}
+
+fn launch_shell(timeout: std::time::Duration) -> bool {
     let _ = std::process::Command::new("explorer.exe").spawn();
     let deadline = std::time::Instant::now() + timeout;
     while std::time::Instant::now() < deadline {
@@ -534,6 +567,14 @@ pub fn peek_positions(n: usize) -> Result<Vec<(i32, i32)>> {
         out.push(remote.get_position(list, i)?);
     }
     Ok(out)
+}
+
+/// The desktop list view's window style bits (probe/diagnostics only).
+/// `style & 0x100` is LVS_AUTOARRANGE — when set, Explorer owns the grid and
+/// every manual placement is re-flowed (the organizer bails in that case).
+pub fn peek_style() -> Result<i32> {
+    let list = icon_list().context("no desktop icon list view found")?;
+    Ok(unsafe { GetWindowLongPtrW(list, GWL_STYLE) } as i32)
 }
 
 /// Icon spacing (cx, cy) and the list-view client rect — diagnostics.

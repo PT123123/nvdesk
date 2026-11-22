@@ -57,8 +57,8 @@ public:
     void draw_lyric_next(const wchar_t* text, int align, double scale, const RECT* anchor);
     void clear_lyric_next();
     void clear_lyrics();
-    // `slot` 0..2 maps to widget kinds NV_WIDGET_TEXT/SYSMON/NOTE (3 generic
-    // text widgets fed via NV_TEXT_FEED). Text: \n = line break.
+    // `slot` 0..NVDESK_TEXT_SLOT_COUNT-1 maps to the generic widget kinds
+    // (NV_WIDGET_TEXT..NV_WIDGET_LAST_GENERIC) fed via NV_TEXT_FEED. Text: \n = line break.
     void draw_text_widget(int slot, const wchar_t* text, int align, double scale,
                           const RECT* anchor);
     void clear_text_widget(int slot);
@@ -148,7 +148,7 @@ private:
     TextLayer clock_;
     TextLayer lyric_;
     TextLayer lyric_next_;
-    TextLayer text_slots_[3];  // kind 2..4 → slot index
+    TextLayer text_slots_[NVDESK_TEXT_SLOT_COUNT];  // kind 2..N → slot index
 
     // organizer boxes: one TextLayer per panel (generic surface + visual),
     // kept as a vector sized to the live box count
