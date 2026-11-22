@@ -630,6 +630,8 @@ private:
                 media_.set_loop(core_.loop_media);
                 media_.set_volume(core_.muted ? 0.f : float(core_.volume_permille));
                 media_.set_muted(core_.muted);
+                video_open_tick_ = GetTickCount64();
+                video_got_frame_ = false;
                 NV_LOG_INFO(L"video opened: %s", path.c_str());
             } else {
                 NV_LOG_ERR(L"video open failed: %s — falling back to demo", path.c_str());
@@ -658,6 +660,18 @@ private:
             tree_.show_media_surface(false);
             tree_.release_video_swapchain();
         }
+    }
+
+    // Never leave the raised band black: retire the failed video session and
+    // show the demo gradient until the next NV_SET_MEDIA.
+    void fall_back_to_demo(const wchar_t* why) {
+        NV_LOG_WARN(L"%s; falling back to the demo gradient", why);
+        media_.close();
+        notify_->error.store(false);
+        core_.mode.store(MEDIA_DEMO);
+        tree_.release_video_swapchain();
+        tree_.show_media_surface(true);
+        video_got_frame_ = false;
     }
 
     void paint_media_surface() {
@@ -815,35 +829,43 @@ private:
                 if (mode == MEDIA_VIDEO && media_.ready()) {
                     tree_.ensure_video_swapchain();
                     media_.play();  // MF resumes from the paused position
+                    if (!video_got_frame_) video_open_tick_ = GetTickCount64();
                 }
             }
 
             if (mode == MEDIA_VIDEO && media_.ready()) {
                 if (notify_->error.load()) {
-                    NV_LOG_ERR(L"media engine reported an error; stopping playback");
-                    media_.pause();
-                }
-                if (notify_->can_play.load() && !media_.playing()) {
-                    media_.play();
-                    notify_->can_play.store(false);
-                }
-                if (notify_->ended.load()) {
-                    notify_->ended.store(false);
-                    // SetLoop(TRUE) is the primary loop mechanism; this is the backup.
-                    if (media_.ready()) {
+                    fall_back_to_demo(L"media engine reported an error");
+                    Sleep(15);
+                } else if (!video_got_frame_ && GetTickCount64() - video_open_tick_ > 8000) {
+                    // Opened but never decoded a frame (unsupported codec,
+                    // broken container): black band → demo gradient.
+                    fall_back_to_demo(L"video produced no frame within 8s");
+                    Sleep(15);
+                } else {
+                    if (notify_->can_play.load() && !media_.playing()) {
                         media_.play();
+                        notify_->can_play.store(false);
                     }
-                }
-                if (media_.on_stream_tick()) {
-                    RECT rc{0, 0, tree_.width(), tree_.height()};
-                    if (media_.transfer_frame(tree_.back_buffer(), rc)) {
-                        tree_.present_video(1);
-                        core_.present_frames.fetch_add(1);
-                    } else {
-                        core_.dropped.fetch_add(1);
+                    if (notify_->ended.load()) {
+                        notify_->ended.store(false);
+                        // SetLoop(TRUE) is the primary loop mechanism; this is the backup.
+                        if (media_.ready()) {
+                            media_.play();
+                        }
                     }
+                    if (media_.on_stream_tick()) {
+                        RECT rc{0, 0, tree_.width(), tree_.height()};
+                        if (media_.transfer_frame(tree_.back_buffer(), rc)) {
+                            tree_.present_video(1);
+                            core_.present_frames.fetch_add(1);
+                            video_got_frame_ = true;
+                        } else {
+                            core_.dropped.fetch_add(1);
+                        }
+                    }
+                    Sleep(6);
                 }
-                Sleep(6);
             } else if (mode == MEDIA_IMAGE && image_.valid()) {
                 const void* frame = image_.current_frame();
                 if (frame != last_image_frame) {
@@ -1077,6 +1099,12 @@ private:
     bool demo_ = false;
     bool hidden_ = false;
     ULONGLONG pause_started_ = 0;
+    // Video black-screen guard: the raised band covers the whole desktop, so a
+    // decoder that errors or never delivers a first frame would leave pure
+    // black behind ("explorer all black, nothing visible"). Fall back to the
+    // demo gradient instead of presenting black.
+    ULONGLONG video_open_tick_ = 0;
+    bool video_got_frame_ = false;
     ULONGLONG last_present_count_ = 0;
     ULONGLONG last_fps_time_ = 0;
     uint32_t fps_ = 0;

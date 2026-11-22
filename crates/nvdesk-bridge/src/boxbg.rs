@@ -34,12 +34,15 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, PeekMessageW, PM_REMOVE, RegisterClassW,
     SetLayeredWindowAttributes, SetWindowPos, ShowWindow, TranslateMessage, HWND_BOTTOM,
     SWP_NOACTIVATE, SW_HIDE, SW_SHOWNA, WINDOW_EX_STYLE, WM_PAINT, WNDCLASSW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_NOPARENTNOTIFY, WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
+    WS_EX_NOACTIVATE, WS_EX_NOPARENTNOTIFY, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 const CLASS_NAME: &str = "nvdesk_boxbg";
-const ALPHA: u8 = 200;
-const RADIUS: i32 = 22;
+/// iOS-style frosted glass: a light fill at ~65% opacity. The absolute alpha
+/// is uniform (LWA_ALPHA), so the fill must be light — the old near-black
+/// #1E2530 at 78% read as a black slab over the wallpaper.
+const ALPHA: u8 = 165;
+const RADIUS: i32 = 18;
 
 /// What WM_PAINT renders: panel rects RELATIVE to the window + origin, kept
 /// in a static so the window procedure can repaint without a channel round
@@ -140,6 +143,16 @@ fn worker_loop(rx: std::sync::mpsc::Receiver<BgCmd>) {
 }
 
 fn show_on_worker(state: &mut Option<HWND>, panels: &[Panel]) -> Result<()> {
+    // The desktop shell (Progman/DefView) must be alive: painting panels over
+    // a dead shell only adds more black to an already black desktop. When the
+    // shell is missing, keep the window hidden; the 2s watchdog re-asserts it
+    // once Explorer is back.
+    if !crate::icons::shell_available() {
+        if let Some(hwnd) = state {
+            unsafe { ShowWindow(*hwnd, SW_HIDE) };
+        }
+        return Ok(());
+    }
     if panels.is_empty() {
         if let Some(hwnd) = state {
             unsafe { ShowWindow(*hwnd, SW_HIDE) };
@@ -219,7 +232,9 @@ fn show_on_worker(state: &mut Option<HWND>, panels: &[Panel]) -> Result<()> {
             }
         }
         if !region.is_null() {
-            SetWindowRgn(hwnd, region, 0);
+            // bRedraw=1: the region change itself invalidates and repaints;
+            // with 0 the surface could stay unpainted until the next message.
+            SetWindowRgn(hwnd, region, 1);
         }
     }
     Ok(())
@@ -232,9 +247,10 @@ unsafe fn paint_from_state(hwnd: HWND, hdc: HDC) {
     let Some(info) = guard.as_ref() else {
         return;
     };
-    // dark panel fill; uniform translucency comes from LWA_ALPHA
-    let fill = CreateSolidBrush(0x30 | 0x25 << 8 | 0x1E << 16); // #1E2530
-    let border = CreateSolidBrush(120 | 130 << 8 | 150 << 16);
+    // iOS liquid-glass panel: near-white frosted fill + system-blue rim;
+    // the whole window's translucency comes from LWA_ALPHA.
+    let fill = CreateSolidBrush(247 | 250 << 8 | 255 << 16); // #F7FAFF
+    let border = CreateSolidBrush(10 | 132 << 8 | 255 << 16); // iOS system blue
     let face: Vec<u16> = "Segoe UI".encode_utf16().chain(std::iter::once(0)).collect();
     let font = CreateFontW(
         -19,
@@ -254,13 +270,13 @@ unsafe fn paint_from_state(hwnd: HWND, hdc: HDC) {
     );
     let old_font = SelectObject(hdc, font);
     SetBkMode(hdc, 1); // TRANSPARENT
-    SetTextColor(hdc, 235 | 235 << 8 | 240 << 16);
+    SetTextColor(hdc, 28 | 28 << 8 | 30 << 16); // #1C1C1E
 
     for (i, rel) in info.panels.iter().enumerate() {
         let rgn = CreateRoundRectRgn(rel.0, rel.1, rel.2, rel.3, RADIUS, RADIUS);
         if !rgn.is_null() {
             FillRgn(hdc, rgn, fill);
-            FrameRgn(hdc, rgn, border, 1, 1);
+            FrameRgn(hdc, rgn, border, 2, 2);
             DeleteObject(rgn);
         }
         let mut rc = RECT {
@@ -300,11 +316,13 @@ unsafe fn create_window() -> Result<HWND> {
             as WINDOW_EX_STYLE,
         class_name.as_ptr(),
         wide("nvdesk-boxbg").as_ptr(),
-        WS_POPUP | WS_VISIBLE,
+        // Created HIDDEN at 1x1: a visible popup without a region/alpha would
+        // flash a black rectangle at the top-left before the first layout.
+        WS_POPUP,
         0,
         0,
-        400,
-        300,
+        1,
+        1,
         std::ptr::null_mut(),
         std::ptr::null_mut(),
         hinstance,

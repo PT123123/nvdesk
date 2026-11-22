@@ -242,7 +242,9 @@ fn compute_panels(
             let last_c = c0 + (take - 1).min(COLS_PER_PANEL - 1) as i32;
             let last_r = r_cursor + rows - 1;
             let mut panel = Panel {
-                title: (*title).to_string(),
+                // Title carries the count: "文档 · 12 项" (each panel chunk
+                // reports its own share, so split groups stay honest).
+                title: format!("{title} · {} 项", chunk.len()),
                 rect_client: (0, 0, 0, 0),
                 rect_screen: (0, 0, 0, 0),
                 slots_client: slots,

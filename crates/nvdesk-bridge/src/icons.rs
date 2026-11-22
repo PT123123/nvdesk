@@ -86,6 +86,13 @@ fn icon_list() -> Option<HWND> {
     }
 }
 
+/// Whether Explorer's desktop shell (Progman/DefView host) is alive. When the
+/// shell process is gone the desktop renders black and every icon/window
+/// operation fails — callers should skip work instead of spawning panels.
+pub fn shell_available() -> bool {
+    shell_host().is_some()
+}
+
 /// Current desktop-icon visibility; `true` when icons are shown (or unknown).
 pub fn icons_visible() -> bool {
     match icon_list() {
