@@ -1808,6 +1808,7 @@ fn load_scan_index() -> ScanIndex {
 /// entries for files that have disappeared). A plain write is fine: a torn
 /// file only costs one re-probe on the next open.
 fn save_scan_index(index: &ScanIndex) {
+    ensure_thumb_dir();
     if let Ok(payload) = serde_json::to_vec(index) {
         let _ = std::fs::write(scan_index_path(), payload);
     }
@@ -1837,6 +1838,9 @@ fn scan_index_lookup(index: &ScanIndex, path: &Path) -> Option<(u32, u32, u64, u
 /// visible, so the workers only guarantee the file exists.
 pub(crate) fn make_thumbnail(path: &Path) -> Option<String> {
     let output = thumb_path_for(path);
+    // The cache lives in the OS temp dir and can be absent (fresh install,
+    // temp cleanup, or a direct call from a test). Create it before saving.
+    ensure_thumb_dir();
 
     if !output.exists() {
         let source = image::open(path).ok()?;

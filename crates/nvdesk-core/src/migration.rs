@@ -70,15 +70,21 @@ pub fn migrate_config(default_new: &Path) -> PathBuf {
     }
 }
 
-/// Move the whole legacy data directory (cache/state/log) to the new name.
-/// Called once at startup. If the new directory already exists we leave the
-/// old one untouched rather than merging — a half-merged cache is worse than
-/// two separate directories.
+/// Move legacy data (cache/state/log) into the new directory.
+///
+/// The `nvdesk` directory often already exists on an upgraded machine (the
+/// engine writes its INI, icon layouts and lyrics there), while the old
+/// `aura` directory still holds the downloaded wallpaper cache and state.
+/// So this is a *merge*, not an all-or-nothing rename:
+///
+/// - fast path: if the new directory is absent, rename the whole tree;
+/// - otherwise: move each entry across, skipping anything that already
+///   exists at the destination so newer files are never overwritten.
 pub fn migrate_data_dir() {
     let (Some(old), Some(new)) = (legacy_data_dir(), current_data_dir()) else {
         return;
     };
-    if !old.is_dir() || new.exists() || old == new {
+    if !old.is_dir() || old == new {
         return;
     }
     if let Some(parent) = new.parent() {
@@ -87,10 +93,47 @@ pub fn migrate_data_dir() {
             return;
         }
     }
-    match std::fs::rename(&old, &new) {
-        Ok(()) => info!(from = %old.display(), to = %new.display(), "migrated legacy data directory"),
-        Err(error) => warn!(%error, "failed to migrate legacy data directory; keeping old one"),
+    if !new.exists() {
+        match std::fs::rename(&old, &new) {
+            Ok(()) => {
+                info!(from = %old.display(), to = %new.display(), "migrated legacy data directory");
+            }
+            Err(error) => warn!(%error, "failed to migrate legacy data directory; keeping old one"),
+        }
+        return;
     }
+
+    // Merge mode: new dir already exists (common on real upgrades).
+    let moved = merge_dir(&old, &new);
+    if moved > 0 {
+        info!(from = %old.display(), to = %new.display(), moved, "merged legacy data into nvdesk directory");
+    }
+}
+
+/// Move every entry from `old` into `new` that does not already exist there.
+/// Returns the number of entries moved. Newer files at the destination are
+/// never overwritten; their legacy counterparts are left for manual review.
+fn merge_dir(old: &Path, new: &Path) -> usize {
+    let entries = match std::fs::read_dir(old) {
+        Ok(entries) => entries,
+        Err(error) => {
+            warn!(%error, "cannot list legacy data directory; skipping migration");
+            return 0;
+        }
+    };
+    let mut moved = 0usize;
+    for entry in entries.flatten() {
+        let src = entry.path();
+        let dst = new.join(entry.file_name());
+        if dst.exists() {
+            continue;
+        }
+        match std::fs::rename(&src, &dst) {
+            Ok(()) => moved += 1,
+            Err(error) => warn!(%error, path = %src.display(), "failed to migrate legacy data entry"),
+        }
+    }
+    moved
 }
 
 #[cfg(test)]
@@ -108,5 +151,44 @@ mod tests {
         assert_eq!(migrate_config(&new), new);
         let _ = std::fs::remove_file(&new);
         let _ = std::fs::remove_dir(&tmp);
+    }
+
+    #[test]
+    fn merge_dir_moves_missing_entries_and_keeps_newer_ones() {
+        // Simulate a real upgrade: nvdesk/ already exists with engine.ini,
+        // aura/ still holds state.json and a cache/ tree.
+        let tmp = std::env::temp_dir().join(format!("nvdesk-merge-test-{}", std::process::id()));
+        let old = tmp.join("aura");
+        let new = tmp.join("nvdesk");
+        std::fs::create_dir_all(old.join("cache")).unwrap();
+        std::fs::create_dir_all(&new).unwrap();
+        std::fs::write(old.join("cache").join("wallpaper.jpg"), b"cached").unwrap();
+        std::fs::write(old.join("state.json"), b"old-state").unwrap();
+        std::fs::write(new.join("engine.ini"), b"new-ini").unwrap();
+
+        assert_eq!(merge_dir(&old, &new), 2);
+        assert!(new.join("cache").join("wallpaper.jpg").is_file());
+        assert_eq!(std::fs::read(new.join("state.json")).unwrap(), b"old-state");
+        // Newer destination file untouched.
+        assert_eq!(std::fs::read(new.join("engine.ini")).unwrap(), b"new-ini");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn merge_dir_does_not_overwrite_an_existing_file() {
+        let tmp = std::env::temp_dir().join(format!("nvdesk-merge-test2-{}", std::process::id()));
+        let old = tmp.join("aura");
+        let new = tmp.join("nvdesk");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::create_dir_all(&new).unwrap();
+        std::fs::write(old.join("state.json"), b"old").unwrap();
+        std::fs::write(new.join("state.json"), b"newer").unwrap();
+
+        assert_eq!(merge_dir(&old, &new), 0);
+        assert_eq!(std::fs::read(new.join("state.json")).unwrap(), b"newer");
+        assert!(old.join("state.json").is_file()); // legacy copy kept
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
