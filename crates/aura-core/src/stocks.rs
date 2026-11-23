@@ -240,7 +240,10 @@ pub fn parse_quotes(json: &Value) -> Vec<Quote> {
 }
 
 fn parse_raw(item: &Value) -> Option<RawQuote> {
-    let decimals = item.get("f1").and_then(Value::as_u64).unwrap_or(2) as u32;
+    // `f1` is untrusted network data: an absurd value would either wrap the
+    // i32 exponent (blowing up the price scale) or make format! allocate a
+    // huge decimal string. A quote never needs more than 8 decimal places.
+    let decimals = (item.get("f1").and_then(Value::as_u64).unwrap_or(2) as u32).clamp(0, 8);
     let scale = 10f64.powi(decimals as i32);
     let price_raw = item.get("f2").and_then(Value::as_f64)?;
     let code = item.get("f12").and_then(Value::as_str)?.to_string();
@@ -429,13 +432,30 @@ pub fn format_quotes(quotes: &[Quote]) -> String {
 }
 
 fn format_price(price: f64, decimals: u32) -> String {
-    format!("{price:.decimals$}", decimals = decimals as usize)
+    // Defensive clamp: callers already clamp f1 at parse time, but this keeps
+    // the formatter safe if it is ever fed a value from another source.
+    format!("{price:.prec$}", prec = decimals.clamp(0, 8) as usize)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn quote_precision_is_clamped_to_a_sane_range() {
+        // f1 is network data: absurd values must not wrap the exponent or
+        // make format! build a giant decimal string.
+        let quote = parse_raw(&json!({
+            "f1": 1_000_000u64, "f2": 12.5, "f3": 1.0,
+            "f12": "600519", "f14": "测试"
+        }));
+        let quote = quote.expect("valid quote");
+        assert_eq!(quote.decimals, 8);
+        assert_eq!(format_price(12.5, quote.decimals), "12.50000000");
+        // Formatter itself is defensive even if fed directly.
+        assert_eq!(format_price(1.0, u32::MAX), "1.00000000");
+    }
 
     #[test]
     fn resolves_a_share_symbols_by_market() {

@@ -1,6 +1,6 @@
 [package]
 name = "aura"
-version = "1.2.27"
+version = "1.2.28"
 edition = "2021"
 # The crate keeps its historical name, but the shipped process must not be
 # called "aura" (that name belongs to the upstream wallpaper app).

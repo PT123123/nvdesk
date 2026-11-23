@@ -570,7 +570,47 @@ public:
                         L"text", L"sysmon", L"note", L"calendar", L"network",
                         L"disk", L"uptime", L"countdown", L"battery", L"stocks",
                         L"proctop"};
-                    const wchar_t* k = keys[EngineCore::text_slot_index(cmd.a[0])];
+                    static_assert(sizeof(keys) / sizeof(keys[0]) == NVDESK_TEXT_SLOT_COUNT,
+                                  "widget INI keys must cover every text slot");
+                    const int slot = EngineCore::text_slot_index(cmd.a[0]);
+                    const wchar_t* k = keys[slot];
+                    // EngineConfig::save() below rewrites the text/sysmon/note
+                    // keys from its in-memory fields. Mirror the just-written
+                    // values there so save() cannot restore stale startup state
+                    // over them. Slots 3+ have no in-memory fields (written
+                    // straight to the INI), so nothing to mirror for those.
+                    int* mem_enabled = nullptr;
+                    int* mem_align = nullptr;
+                    int* mem_scale = nullptr;
+                    int* mem_monitor = nullptr;
+                    switch (slot) {
+                        case 0:
+                            mem_enabled = &config_.text_enabled;
+                            mem_align = &config_.text_align;
+                            mem_scale = &config_.text_scale_ppm;
+                            mem_monitor = &config_.text_monitor;
+                            break;
+                        case 1:
+                            mem_enabled = &config_.sysmon_enabled;
+                            mem_align = &config_.sysmon_align;
+                            mem_scale = &config_.sysmon_scale_ppm;
+                            mem_monitor = &config_.sysmon_monitor;
+                            break;
+                        case 2:
+                            mem_enabled = &config_.note_enabled;
+                            mem_align = &config_.note_align;
+                            mem_scale = &config_.note_scale_ppm;
+                            mem_monitor = &config_.note_monitor;
+                            break;
+                        default:
+                            break;
+                    }
+                    if (mem_enabled) {
+                        *mem_enabled = enabled ? 1 : 0;
+                        *mem_align = cmd.a[2];
+                        *mem_scale = cmd.rgba ? cmd.rgba : 1000;
+                        *mem_monitor = (int)cmd.monitor;
+                    }
                     wchar_t key[64];
                     swprintf_s(key, L"%s_enabled", k);
                     WritePrivateProfileStringW(L"widgets", key, enabled ? L"1" : L"0",

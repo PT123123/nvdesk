@@ -198,11 +198,12 @@ pub struct ProcTopSampler {
     mem_hist: Vec<f64>,
     gpu_hist: Vec<f64>,
     disk_hist: Vec<f64>,
-    /// PID → full image path. `NtQuerySystemInformation` only exposes the
-    /// file NAME, so the card's detail line and "打开文件位置" need the full
-    /// path — resolved once per process and cached (a PID's path never
-    /// changes).
-    image_paths: HashMap<u32, String>,
+    /// (PID, process name) → full image path. `NtQuerySystemInformation` only
+    /// exposes the file NAME, so the card's detail line and "打开文件位置"
+    /// need the full path — resolved once per process and cached. The name is
+    /// part of the key because Windows recycles PIDs: a reused PID must not
+    /// inherit the previous process's path.
+    image_paths: HashMap<(u32, String), String>,
 }
 
 impl ProcTopSampler {
@@ -234,24 +235,27 @@ impl ProcTopSampler {
         self.disk_hist.clear();
     }
 
-    /// Full image path of a process, cached per PID.
+    /// Full image path of a process, cached per (PID, name).
     ///
     /// `NtQuerySystemInformation` exposes only the file NAME (verified on
     /// Win11: the ImageName is "explorer.exe", not a path), so the card's
-    /// detail line and "打开文件位置" need `QueryFullProcessImageNameW`. A
-    /// PID's path never changes, so the lookup runs once per process.
+    /// detail line and "打开文件位置" need `QueryFullProcessImageNameW`.
+    /// The name joins the key because Windows recycles PIDs — a recycled PID
+    /// running a different image must re-resolve instead of showing a stale
+    /// path.
     #[cfg(windows)]
-    fn image_path_of(&mut self, pid: u32) -> String {
-        if let Some(path) = self.image_paths.get(&pid) {
+    fn image_path_of(&mut self, pid: u32, name: &str) -> String {
+        let key = (pid, name.to_string());
+        if let Some(path) = self.image_paths.get(&key) {
             return path.clone();
         }
         let path = query_image_path(pid).unwrap_or_default();
-        self.image_paths.insert(pid, path.clone());
+        self.image_paths.insert(key, path.clone());
         path
     }
 
     #[cfg(not(windows))]
-    fn image_path_of(&mut self, _pid: u32) -> String {
+    fn image_path_of(&mut self, _pid: u32, _name: &str) -> String {
         String::new()
     }
 
@@ -392,10 +396,11 @@ impl ProcTopSampler {
         rows.truncate(max_rows);
         // Full image paths for the rows that are actually shown: resolving
         // them for all 350 processes would be 350 OpenProcess calls per tick.
-        self.image_paths.retain(|pid, _| curr.contains_key(pid));
+        self.image_paths
+            .retain(|(pid, name), _| curr.get(pid).is_some_and(|(curr_name, ..)| curr_name == name));
         for row in rows.iter_mut() {
             if row.image_path.is_empty() {
-                row.image_path = self.image_path_of(row.pid);
+                row.image_path = self.image_path_of(row.pid, &row.name);
             }
         }
 

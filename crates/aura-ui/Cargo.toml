@@ -1,6 +1,6 @@
 [package]
 name = "aura-ui"
-version = "1.2.27"
+version = "1.2.28"
 edition = "2021"
 # Built as `nvdesk-ui.exe`, next to `nvdesk.exe`.
 autobins = false
