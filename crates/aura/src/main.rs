@@ -1433,6 +1433,32 @@ fn stop_engine_session(video: &mut Option<VideoRenderer>, reason: &str) {
     *video = None;
 }
 
+/// Wait at most 2s for a blocking shutdown thread.
+///
+/// A stuck organizer / shell watchdog / playlist thread used to hold the
+/// tray's Exit action forever. The process is terminating anyway, so leaving
+/// a still-running thread behind is harmless — hanging the tray is not.
+fn join_shutdown_thread(name: &str, handle: std::thread::JoinHandle<()>) {
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = handle.join();
+        let _ = done_tx.send(());
+    });
+    if done_rx.recv_timeout(Duration::from_secs(2)).is_err() {
+        warn!(thread = name, "shutdown thread did not stop within 2s; proceeding without it");
+    }
+}
+
+/// Fatal backstop for graceful shutdown: whatever wait point hangs, the
+/// process must actually die after the user asks the tray to exit.
+fn arm_exit_watchdog() {
+    std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_secs(6));
+        warn!("graceful shutdown exceeded 6s; forcing process exit");
+        std::process::exit(0);
+    });
+}
+
 /// Hand a playlist decision to the engine.
 ///
 /// The engine only ever plays one file, so switching clips is a plain
@@ -1996,7 +2022,8 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
     let playlist_state = video_playlist::new_state(&config);
     let (playlist_tx, playlist_rx) = tokio::sync::mpsc::unbounded_channel();
     let mut playlist_rx: Option<tokio::sync::mpsc::UnboundedReceiver<video_playlist::PlaylistAction>> =
-        Some(playlist_rx);    let playlist_cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        Some(playlist_rx);
+    let playlist_cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let playlist_thread = video_playlist::spawn(
         playlist_state.clone(),
         cache.clone(),
@@ -2056,19 +2083,22 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
                 info!("ctrl-c received, stopping aura");
+                arm_exit_watchdog();
+                // Persist before any wait point: a forced exit must not lose state.
+                if let Err(error) = persist_state(&state_store, &rotation, &favorites, last_image_id.clone()) {
+                    warn!(error = %error, "failed to persist state during shutdown");
+                }
                 stop_renderer(&mut renderer, "ctrl-c shutdown").await;
                 stop_engine_session(&mut video_renderer, "ctrl-c shutdown");
                 stop_engine_session(&mut overlay_session, "ctrl-c shutdown");
                 playlist_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
                 playlist_rx = None;
-                // Join organizer and shell watchdog threads for clean exit
                 if let Some(handle) = ORGANIZER_JOIN_HANDLE.lock().expect("organizer join-handle lock").take() {
-                    let _ = handle.join();
+                    join_shutdown_thread("organizer", handle);
                 }
                 if let Some(handle) = SHELL_WATCHDOG_JOIN_HANDLE.lock().expect("shell watchdog join-handle lock").take() {
-                    let _ = handle.join();
+                    join_shutdown_thread("shell watchdog", handle);
                 }
-                persist_state(&state_store, &rotation, &favorites, last_image_id.clone())?;
                 break;
             }
             playlist_action = async {
@@ -2899,32 +2929,37 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                     }
                     Some(TrayEvent::Exit) => {
                         info!("tray requested exit, stopping aura");
+                        arm_exit_watchdog();
+                        // Persist before any wait point: a forced exit must not lose state.
+                        if let Err(error) = persist_state(&state_store, &rotation, &favorites, last_image_id.clone()) {
+                            warn!(error = %error, "failed to persist state during exit");
+                        }
                         stop_renderer(&mut renderer, "tray exit").await;
                         stop_engine_session(&mut video_renderer, "tray exit");
                         stop_engine_session(&mut overlay_session, "tray exit");
-                        // Join organizer and shell watchdog threads for clean exit
                         if let Some(handle) = ORGANIZER_JOIN_HANDLE.lock().expect("organizer join-handle lock").take() {
-                            let _ = handle.join();
+                            join_shutdown_thread("organizer", handle);
                         }
                         if let Some(handle) = SHELL_WATCHDOG_JOIN_HANDLE.lock().expect("shell watchdog join-handle lock").take() {
-                            let _ = handle.join();
+                            join_shutdown_thread("shell watchdog", handle);
                         }
-                        persist_state(&state_store, &rotation, &favorites, last_image_id.clone())?;
                         break;
                     }
                     None => {
                         info!("tray event channel closed, stopping aura");
+                        arm_exit_watchdog();
+                        if let Err(error) = persist_state(&state_store, &rotation, &favorites, last_image_id.clone()) {
+                            warn!(error = %error, "failed to persist state during shutdown");
+                        }
                         stop_renderer(&mut renderer, "tray event channel closed").await;
                         stop_engine_session(&mut video_renderer, "tray channel closed");
                         stop_engine_session(&mut overlay_session, "tray channel closed");
-                        // Join organizer and shell watchdog threads for clean exit
                         if let Some(handle) = ORGANIZER_JOIN_HANDLE.lock().expect("organizer join-handle lock").take() {
-                            let _ = handle.join();
+                            join_shutdown_thread("organizer", handle);
                         }
                         if let Some(handle) = SHELL_WATCHDOG_JOIN_HANDLE.lock().expect("shell watchdog join-handle lock").take() {
-                            let _ = handle.join();
+                            join_shutdown_thread("shell watchdog", handle);
                         }
-                        persist_state(&state_store, &rotation, &favorites, last_image_id.clone())?;
                         break;
                     }
                     Some(TrayEvent::ToggleDesktopIcons) => {
@@ -3091,10 +3126,10 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
         }
     }
 
-    // The playlist thread is a plain blocking thread; joining it here (after
-    // the async loop has ended) keeps the runtime free of a blocking wait.
+    // The playlist thread is a plain blocking thread. Never let it hold the
+    // process open if it is stuck in a download or a media probe.
     playlist_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-    let _ = playlist_thread.join();
+    join_shutdown_thread("playlist", playlist_thread);
 
     Ok(())
 }

@@ -1,6 +1,6 @@
 [package]
 name = "aura-core"
-version = "1.2.29"
+version = "1.2.54"
 edition = "2021"
 
 [dependencies]
@@ -97,3 +97,5 @@ tempfile = "3.14"
 
 [build-dependencies]
 naga = { version = "30.0", features = ["glsl-in", "spv-out", "wgsl-in"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"

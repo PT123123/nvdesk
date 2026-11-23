@@ -396,6 +396,7 @@ fn compute_panels(
     let mut panels = Vec::new();
     for group in groups {
         let title = group.title;
+        let group_start = panels.len();
         let mut queue: &[SlotItem] = group.items.as_slice();
         while !queue.is_empty() {
             // rows that still fit above the monitor bottom
@@ -459,15 +460,29 @@ fn compute_panels(
                 slot_y(last_r) + sy - 6,
             );
             panels.push(panel);
-            // skip one lattice row for the NEXT panel's title strip
-            r_cursor += used_rows + 1;
-            if slot_y(r_cursor) + TITLE_H > m_bottom - SCREEN_MARGIN {
+            // Leave room for the NEXT panel's title strip: one empty lattice
+            // row only put the pill 66 px inside the previous panel's last
+            // icon row, so the border and title of the next box cut through
+            // the icons above it.
+            let title_rows = 1 + (TITLE_H + PANEL_EDGE + sy - 1) / sy;
+            r_cursor += used_rows + title_rows;
+            if slot_y(r_cursor) + sy > m_bottom - SCREEN_MARGIN {
                 // wrap: next column to the left (+1 gutter column)
                 c0 -= COLS_PER_PANEL as i32 + 1;
                 r_cursor = ceil_div(first_slot_top - ly, sy).max(0);
                 if c0 < 0 {
                     return panels; // monitor full — rest stays unplaced
                 }
+            }
+        }
+        // A group that had to be split into several cards says so: "文件夹 ·
+        // 12 项 (1/3)". Two cards with the same plain count were
+        // indistinguishable on the desktop.
+        let chunks = panels.len() - group_start;
+        if chunks > 1 {
+            for (offset, panel) in panels[group_start..].iter_mut().enumerate() {
+                panel.title =
+                    format!("{title} · {} 项 ({}/{})", panel.labels.len(), offset + 1, chunks);
             }
         }
     }
@@ -537,6 +552,42 @@ fn drop_blocked_slots(panels: &mut Vec<Panel>, blocked: &HashSet<(i32, i32)>) ->
     dropped
 }
 
+/// Drop the slots of a dragged card that landed on another card's cell.
+/// Only the DRAGGED cards are trimmed — the stationary card keeps its icons.
+fn drop_crossing_slots(panels: &mut Vec<Panel>, moved: &HashSet<String>) -> usize {
+    let stationary: HashSet<(i32, i32)> = panels
+        .iter()
+        .filter(|panel| !moved.contains(&panel.group_title))
+        .flat_map(|panel| panel.slots_client.iter().copied())
+        .collect();
+    if stationary.is_empty() {
+        return 0;
+    }
+    let mut dropped = 0usize;
+    for panel in panels.iter_mut() {
+        if !moved.contains(&panel.group_title) {
+            continue;
+        }
+        let mut indices = Vec::with_capacity(panel.indices.len());
+        let mut labels = Vec::with_capacity(panel.labels.len());
+        let mut slots = Vec::with_capacity(panel.slots_client.len());
+        for k in 0..panel.slots_client.len() {
+            if stationary.contains(&panel.slots_client[k]) {
+                dropped += 1;
+            } else {
+                indices.push(panel.indices[k]);
+                labels.push(panel.labels[k].clone());
+                slots.push(panel.slots_client[k]);
+            }
+        }
+        panel.indices = indices;
+        panel.labels = labels;
+        panel.slots_client = slots;
+    }
+    panels.retain(|panel| !panel.indices.is_empty());
+    dropped
+}
+
 /// Free lattice cells for staging a move cycle. Columns that already host an
 /// icon or a target are skipped entirely, so inserting a temp never pushes
 /// anything (Explorer pushes occupants out of an occupied cell).
@@ -572,17 +623,16 @@ fn compute_temp_slots(
     out
 }
 
-/// Panel outer rect from its lattice slots, widened to the icons that stayed
-/// near the slot block (Explorer may shift a cell by a label width). Stray
-/// members far away are ignored so one refused icon cannot stretch a panel
-/// across the desktop. Returns `(rect_client, show_title)`.
-fn panel_bounds(
+/// Rounded-rect (left, top, right, bottom) of a card built from its slot
+/// block: the title strip sits above the first icon row, the padding hugs the
+/// icons. Pure so the layout can be tested without a desktop.
+fn rect_from_slots(
     slots: &[(i32, i32)],
-    actual: &[(i32, i32)],
     spacing: (i32, i32),
     monitor: (i32, i32, i32, i32),
-) -> Option<((i32, i32, i32, i32), bool)> {
+) -> Option<(i32, i32, i32, i32)> {
     let (sx, sy) = (spacing.0.max(8), spacing.1.max(8));
+    let (m_left, m_top, m_right, m_bottom) = monitor;
     let first = *slots.first()?;
     let (mut min_x, mut max_x, mut min_y, mut max_y) = (first.0, first.0, first.1, first.1);
     for &(x, y) in slots {
@@ -591,39 +641,78 @@ fn panel_bounds(
         min_y = min_y.min(y);
         max_y = max_y.max(y);
     }
-    // One cell of tolerance around the slot block: Explorer's flow can push a
-    // cell by ~one label width, anything farther is a refused icon.
-    for &(x, y) in actual {
-        if x >= min_x - sx && x <= max_x + sx && y >= min_y - sy && y <= max_y + sy {
-            min_x = min_x.min(x);
-            max_x = max_x.max(x);
-            min_y = min_y.min(y);
-            max_y = max_y.max(y);
-        }
-    }
-    let (m_left, m_top, m_right, m_bottom) = monitor;
-    let raw_top = min_y - TITLE_H - PANEL_EDGE;
     let mut left = (min_x - PANEL_PAD_X).max(m_left);
-    let mut right = (max_x + sx + PANEL_PAD_X).min(m_right);
-    // Narrow groups (a single icon = one 75-px column) still need room for
-    // the title. Widen into the free gutter, never past the monitor edge.
-    if right - left < MIN_PANEL_W {
-        let mut grow = MIN_PANEL_W - (right - left);
-        let take_right = grow.min((m_right - right).max(0));
-        right += take_right;
-        grow -= take_right;
-        left -= grow.min((left - m_left).max(0));
-    }
-    let rect = (
-        left,
-        raw_top.max(m_top),
-        right,
-        (max_y + sy - 6).min(m_bottom),
-    );
-    if rect.2 <= rect.0 || rect.3 <= rect.1 {
+    let right = (max_x + sx + PANEL_PAD_X).min(m_right);
+    let top = (min_y - TITLE_H - PANEL_EDGE).max(m_top);
+    let bottom = (max_y + sy - 6).min(m_bottom);
+    if right <= left || bottom <= top {
         return None;
     }
-    Some((rect, rect.1 == raw_top))
+    Some((left, top, right, bottom))
+}
+
+/// Horizontal room a card may grow into: the nearest occupied edge of a
+/// neighbour that shares vertical space with it. Cards in the same column
+/// band are stacked (no vertical overlap), so they never constrain each
+/// other — a narrow card can grow into its own band's free columns.
+fn horizontal_limits(panels: &[Panel], index: usize) -> (i32, i32) {
+    let (l, t, r, _b) = panels[index].rect_client;
+    let mut left = i32::MIN;
+    let mut right = i32::MAX;
+    for (j, other) in panels.iter().enumerate() {
+        if j == index {
+            continue;
+        }
+        let (ol, ot, or, ob) = other.rect_client;
+        if panels[index].rect_client.3 <= ot || ob <= t {
+            continue; // no vertical overlap → different rows, no conflict
+        }
+        if or <= l {
+            left = left.max(or);
+        }
+        if ol >= r {
+            right = right.min(ol);
+        }
+    }
+    (left, right)
+}
+
+/// Give every card a readable width without letting two cards cross.
+///
+/// The layout plans disjoint slot blocks, but the card chrome adds padding
+/// and a minimum width — and a card that grows into its neighbour is exactly
+/// what made the desktop look broken (two glass boxes crossing each other).
+/// So the growth is limited to the free space around the card.
+fn widen_panels(panels: &mut [Panel], monitor: (i32, i32, i32, i32)) {
+    let (m_left, _m_top, m_right, _m_bottom) = monitor;
+    for index in 0..panels.len() {
+        let (l, t, r, b) = panels[index].rect_client;
+        if r - l >= MIN_PANEL_W {
+            continue;
+        }
+        let mut grow = MIN_PANEL_W - (r - l);
+        let (limit_left, limit_right) = horizontal_limits(panels, index);
+        let free_right = limit_right.saturating_sub(r).max(0);
+        let free_left = l.saturating_sub(limit_left).max(0);
+        let mut take_right = 0;
+        let mut take_left = 0;
+        if free_right >= free_left {
+            take_right = grow.min(free_right);
+            grow -= take_right;
+            take_left = grow.min(free_left);
+        } else {
+            take_left = grow.min(free_left);
+            grow -= take_left;
+            take_right = grow.min(free_right);
+        }
+        let mut new_left = (l - take_left).max(m_left);
+        let mut new_right = (r + take_right).min(m_right);
+        // Keep the requested width when the monitor edge eats into it.
+        if new_right - new_left < MIN_PANEL_W && new_right == m_right && new_left > m_left {
+            new_left = (m_right - MIN_PANEL_W).max(m_left);
+        }
+        panels[index].rect_client = (new_left, t, new_right, b);
+    }
 }
 
 /// Accepted-position memory: `index → (target, accepted)`. Only REFUSED
@@ -746,8 +835,16 @@ fn offsets_path() -> PathBuf {
     base.join("nvdesk").join("card-offsets.txt")
 }
 
+/// Offsets beyond these cell counts are not a drag — they are leftovers of the
+/// unsigned-mouse-coordinate bug (a drag towards the top-left produced ~65000
+/// px, i.e. hundreds of cells) and would throw the card off the monitor.
+const MAX_OFFSET_CELLS_X: i32 = 12;
+const MAX_OFFSET_CELLS_Y: i32 = 40;
+
 /// Parse the `title<TAB>dx<TAB>dy` offset file body. Pure so it can be tested
-/// without touching `%LOCALAPPDATA%`.
+/// without touching `%LOCALAPPDATA%`. Out-of-range offsets are dropped: a
+/// card may only be nudged a sane distance, and a bogus value would park it
+/// outside the monitor.
 fn parse_offsets(body: &str) -> HashMap<String, (i32, i32)> {
     body.lines()
         .filter_map(|line| {
@@ -755,6 +852,9 @@ fn parse_offsets(body: &str) -> HashMap<String, (i32, i32)> {
             let title = parts.next()?.trim().to_string();
             let dx = parts.next()?.trim().parse::<i32>().ok()?;
             let dy = parts.next()?.trim().parse::<i32>().ok()?;
+            if dx.abs() > MAX_OFFSET_CELLS_X || dy.abs() > MAX_OFFSET_CELLS_Y {
+                return None;
+            }
             (!title.is_empty()).then(|| (title, (dx, dy)))
         })
         .collect()
@@ -770,8 +870,8 @@ pub fn load_offsets() -> HashMap<String, (i32, i32)> {
 pub fn save_offset(title: &str, dx: i32, dy: i32) -> Result<()> {
     let mut offsets = load_offsets();
     let entry = offsets.entry(title.to_string()).or_insert((0, 0));
-    entry.0 += dx;
-    entry.1 += dy;
+    entry.0 = (entry.0 + dx).clamp(-MAX_OFFSET_CELLS_X, MAX_OFFSET_CELLS_X);
+    entry.1 = (entry.1 + dy).clamp(-MAX_OFFSET_CELLS_Y, MAX_OFFSET_CELLS_Y);
     if entry.0 == 0 && entry.1 == 0 {
         offsets.remove(title);
     }
@@ -925,6 +1025,7 @@ pub fn arrange(
     // the real icons follow the glass card. Panel rects are re-derived from
     // the moved slots below, so only the slots need adjusting here.
     let saved_offsets = load_offsets();
+    let mut moved_groups: HashSet<String> = HashSet::new();
     if !saved_offsets.is_empty() {
         let (sx, sy) = (first_snap.spacing.0.max(8), first_snap.spacing.1.max(8));
         let (m_left, m_top, m_right, m_bottom) = monitor_client;
@@ -932,6 +1033,10 @@ pub fn arrange(
             let Some(&(dc, dr)) = saved_offsets.get(&panel.group_title) else {
                 continue;
             };
+            if dc == 0 && dr == 0 {
+                continue;
+            }
+            moved_groups.insert(panel.group_title.clone());
             let (dx, dy) = (dc * sx, dr * sy);
             for slot in &mut panel.slots_client {
                 // Keep a dragged card on its monitor — never strand icons
@@ -939,6 +1044,18 @@ pub fn arrange(
                 slot.0 = (slot.0 + dx).clamp(m_left, m_right - sx);
                 slot.1 = (slot.1 + dy).clamp(m_top, m_bottom - sy - TITLE_H);
             }
+        }
+    }
+
+    // A dragged card must not land on another card's cells: the two glass
+    // boxes would overlap and the icons would fight for the same cell
+    // (Explorer refuses the second move, so the icons and the glass drift
+    // apart). The colliding slots are dropped instead — the card shrinks
+    // rather than crossing its neighbour.
+    if !moved_groups.is_empty() {
+        let dropped = drop_crossing_slots(&mut panels, &moved_groups);
+        if dropped > 0 {
+            info!(dropped, "dropped slots of a dragged card that crossed another card");
         }
     }
 
@@ -1101,24 +1218,29 @@ pub fn arrange(
         "organizer placed icons (dependency order)"
     );
 
+    // The glass card follows its PLANNED slot block. The old version measured
+    // where the icons actually landed and grew the card to cover them, which
+    // let a neighbouring card's drifted icon stretch a card across the
+    // desktop — two glass boxes then crossed each other. The planned blocks
+    // are disjoint by construction, so the cards cannot overlap.
     for panel in &mut panels {
-        let pts: Vec<(i32, i32)> = panel
-            .indices
-            .iter()
-            .filter_map(|index| actual.get(index).copied())
-            .collect();
-        let Some((rect, show_title)) =
-            panel_bounds(&panel.slots_client, &pts, (fsx, fsy), monitor_client)
-        else {
+        let Some(rect) = rect_from_slots(&panel.slots_client, (fsx, fsy), monitor_client) else {
             continue;
         };
         panel.rect_client = rect;
-        panel.show_title = show_title;
+        // The title strip needs room above the first icon row; when the card
+        // sits against the monitor's top edge there is none.
+        panel.show_title = rect.1 > monitor_client.1;
+    }
+    // A one-column card is too narrow for its title — widen it into the free
+    // space around it, never into a neighbour.
+    widen_panels(&mut panels, monitor_client);
+    for panel in &mut panels {
         panel.rect_screen = (
-            rect.0 + cox,
-            rect.1 + coy,
-            rect.2 + cox,
-            rect.3 + coy,
+            panel.rect_client.0 + cox,
+            panel.rect_client.1 + coy,
+            panel.rect_client.2 + cox,
+            panel.rect_client.3 + coy,
         );
     }
 
@@ -1463,8 +1585,7 @@ mod tests {
     }
 
     #[test]
-    fn blocked_slots_are_dropped_and_columns_stay_aligned() {
-        let s = snap((22, 171), (150, 244), (2560, 1440));
+    fn blocked_slots_are_dropped_and_columns_stay_aligned() {        let s = snap((22, 171), (150, 244), (2560, 1440));
         let mut g = groups(&[("文件夹", 12)]);
         g[0].items[0].label = "占用槽".into();
         let mut panels = compute_panels(&g, &s, (0, 0, 2560, 1440), &opts());
@@ -1499,22 +1620,54 @@ mod tests {
     }
 
     #[test]
-    fn panel_bounds_ignore_strays_and_clip_to_monitor() {
+    fn card_rect_follows_the_planned_slots_and_clips_to_the_monitor() {
         let slots = [(1800, 900), (1894, 900), (1800, 1029)];
-        // last point: an icon Explorer refused and left at the top-left corner
-        let actual = [(1800, 900), (1894, 900), (1800, 1029), (30, 2)];
-        let (rect, show_title) =
-            panel_bounds(&slots, &actual, (94, 129), (0, 0, 2560, 1440)).unwrap();
+        let rect = rect_from_slots(&slots, (94, 129), (0, 0, 2560, 1440)).unwrap();
         assert_eq!(rect.0, 1800 - PANEL_PAD_X);
         assert_eq!(rect.1, 900 - TITLE_H - PANEL_EDGE);
         assert!(rect.2 < 2560 && rect.3 <= 1440);
-        assert!(show_title, "title strip has room above the icons");
 
-        // Monitor top below the title strip → clamp and drop the title.
-        let (rect2, show2) =
-            panel_bounds(&slots, &actual, (94, 129), (0, 872, 2560, 1440)).unwrap();
+        // Monitor top below the title strip → the card is clipped to the
+        // monitor (the title is dropped by the caller).
+        let rect2 = rect_from_slots(&slots, (94, 129), (0, 872, 2560, 1440)).unwrap();
         assert_eq!(rect2.1, 872);
-        assert!(!show2);
+    }
+
+    #[test]
+    fn neighbouring_cards_never_cross() {
+        // Two bands side by side plus a stacked card: the glass rects must
+        // not intersect, or the desktop shows two boxes crossing each other.
+        let s = snap((61, 68), (75, 103), (6960, 2169));
+        let g = groups(&[("文件夹", 40), ("文档", 9), ("其他", 6)]);
+        let mut panels = compute_panels(&g, &s, (4400, 0, 6960, 2169), &opts());
+        assert!(panels.len() > 2, "expected several cards");
+        for panel in &mut panels {
+            if let Some(rect) =
+                rect_from_slots(&panel.slots_client, (75, 103), (4400, 0, 6960, 2169))
+            {
+                panel.rect_client = rect;
+            }
+        }
+        widen_panels(&mut panels, (4400, 0, 6960, 2169));
+        for (i, a) in panels.iter().enumerate() {
+            for (j, b) in panels.iter().enumerate() {
+                if i == j {
+                    continue;
+                }
+                let overlap = a.rect_client.0 < b.rect_client.2
+                    && b.rect_client.0 < a.rect_client.2
+                    && a.rect_client.1 < b.rect_client.3
+                    && b.rect_client.1 < a.rect_client.3;
+                assert!(
+                    !overlap,
+                    "cards {} and {} overlap: {:?} vs {:?}",
+                    i,
+                    j,
+                    a.rect_client,
+                    b.rect_client
+                );
+            }
+        }
     }
 
     #[test]
@@ -1575,20 +1728,44 @@ mod tests {
     }
 
     #[test]
+    fn stacked_panels_never_overlap_and_keep_their_title_strip() {
+        // One big group splits into several panels stacked down the column;
+        // each panel's rect includes the title strip above its first icon row.
+        let s = snap((61, 68), (75, 103), (6960, 2169));
+        let g = groups(&[("文件夹", 128)]);
+        let panels = compute_panels(&g, &s, (4400, 0, 6960, 2169), &opts());
+        assert!(panels.len() > 1, "expected the group to split");
+        for (i, a) in panels.iter().enumerate() {
+            for b in panels.iter().skip(i + 1) {
+                let overlap = a.rect_client.0 < b.rect_client.2
+                    && b.rect_client.0 < a.rect_client.2
+                    && a.rect_client.1 < b.rect_client.3
+                    && b.rect_client.1 < a.rect_client.3;
+                assert!(
+                    !overlap,
+                    "panels overlap: {:?} vs {:?}",
+                    a.rect_client, b.rect_client
+                );
+            }
+        }
+    }
+
+    #[test]
     fn small_groups_stack_in_one_column_and_get_a_readable_width() {
         let s = snap((61, 68), (75, 103), (6960, 2169));
         let g = groups(&[("文档", 3)]);
-        let panels = compute_panels(&g, &s, (4400, 0, 6960, 2169), &opts());
+        let mut panels = compute_panels(&g, &s, (4400, 0, 6960, 2169), &opts());
         assert_eq!(panels.len(), 1);
         let xs: HashSet<i32> = panels[0].slots_client.iter().map(|&(x, _)| x).collect();
         assert_eq!(xs.len(), 1, "a 3-icon group must stack in one column");
         let slots = panels[0].slots_client.clone();
-        let actual = slots.clone();
-        let (rect, _) = panel_bounds(&slots, &actual, (75, 103), (4400, 0, 6960, 2169)).unwrap();
+        panels[0].rect_client =
+            rect_from_slots(&slots, (75, 103), (4400, 0, 6960, 2169)).unwrap();
+        widen_panels(&mut panels, (4400, 0, 6960, 2169));
         assert!(
-            rect.2 - rect.0 >= MIN_PANEL_W,
+            panels[0].rect_client.2 - panels[0].rect_client.0 >= MIN_PANEL_W,
             "one-column panel too narrow for its title: {:?}",
-            rect
+            panels[0].rect_client
         );
     }
 
@@ -1608,11 +1785,40 @@ mod tests {
     }
 
     #[test]
+    fn split_groups_number_their_cards() {
+        // 128 items on a small monitor → several cards; each one says which
+        // part it is, otherwise the desktop shows two identical titles.
+        let s = snap((61, 68), (75, 103), (6960, 2169));
+        let g = groups(&[("文件夹", 128)]);
+        let panels = compute_panels(&g, &s, (4400, 0, 6960, 2169), &opts());
+        assert!(panels.len() > 1, "expected the group to split");
+        for (i, panel) in panels.iter().enumerate() {
+            assert!(
+                panel
+                    .title
+                    .ends_with(&format!("({}/{})", i + 1, panels.len())),
+                "title {:?} must number the card",
+                panel.title
+            );
+        }
+    }
+
+    #[test]
     fn card_offset_file_parses_and_skips_malformed_lines() {
         let body = "文档\t2\t-1\n图片\t0\t3\nbroken\n坏行\tx\ty\n\t1\t2\n";
         let parsed = super::parse_offsets(body);
         assert_eq!(parsed.get("文档"), Some(&(2, -1)));
         assert_eq!(parsed.get("图片"), Some(&(0, 3)));
         assert_eq!(parsed.len(), 2, "malformed and empty-title lines are ignored");
+    }
+
+    #[test]
+    fn card_offsets_outside_the_monitor_are_dropped() {
+        // The unsigned-mouse-coordinate bug once saved a 267-row offset; such a
+        // value would park the card far outside the screen.
+        let body = "文件夹\t1\t267\n文档\t2\t-1\n";
+        let parsed = super::parse_offsets(body);
+        assert!(!parsed.contains_key("文件夹"), "absurd offset must be dropped");
+        assert_eq!(parsed.get("文档"), Some(&(2, -1)));
     }
 }

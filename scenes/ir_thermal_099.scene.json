@@ -1,0 +1,29 @@
+{
+  "preset": "ir_thermal_099",
+  "title": "IR Thermal 099",
+  "base": "moon_ocean",
+  "layers": [
+    {
+      "effect": "gradient",
+      "opacity": 0.22,
+      "params": {
+        "top": [1.00, 0.55, 0.25],
+        "bottom": [0.12, 0.01, 0.06]
+      }
+    },
+    {
+      "effect": "grain",
+      "opacity": 0.40,
+      "params": {
+        "amount": 0.022
+      }
+    },
+    {
+      "effect": "vignette",
+      "opacity": 0.80,
+      "params": {
+        "strength": 0.67
+      }
+    }
+  ]
+}

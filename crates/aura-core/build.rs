@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -7,6 +8,8 @@ use naga::back::spv;
 use naga::front::glsl;
 use naga::valid::{Capabilities, ValidationFlags, Validator};
 use naga::ShaderStage;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 const SHADER_VERTEX_SOURCE: &str = r#"#version 450
 layout(location = 0) out vec2 aura_uv;
@@ -120,9 +123,11 @@ fn compile_precompiled_shaders(manifest_dir: &Path, out_dir: &Path, target: &str
     }
 
     let mut compiled = Vec::with_capacity(shader_cores.len());
+    let mut core_sources = Vec::with_capacity(shader_cores.len());
     for (shader_name, core_path) in shader_cores {
         let core = fs::read_to_string(&core_path)
             .unwrap_or_else(|error| panic!("failed to read {}: {}", core_path.display(), error));
+        core_sources.push((shader_name.clone(), core.clone()));
         let fragment_source = format!(
             "{VULKAN_FRAGMENT_PREFIX}\n{SHADER_UNIFORMS_SOURCE}\n{core}\n{VULKAN_FRAGMENT_SUFFIX}"
         );
@@ -153,6 +158,13 @@ fn compile_precompiled_shaders(manifest_dir: &Path, out_dir: &Path, target: &str
     }
 
     write_shader_registry(out_dir, &compiled, linux_target);
+    compile_scene_presets(
+        manifest_dir,
+        out_dir,
+        linux_target,
+        qsb.as_deref(),
+        &core_sources,
+    );
 }
 
 #[derive(Debug)]
@@ -223,6 +235,22 @@ fn compile_glsl_to_spirv(
 }
 
 fn write_shader_registry(out_dir: &Path, compiled: &[CompiledShader], linux_target: bool) {
+    write_registry(
+        out_dir,
+        "precompiled_shaders.rs",
+        "PRECOMPILED_SHADERS",
+        compiled,
+        linux_target,
+    );
+}
+
+fn write_registry(
+    out_dir: &Path,
+    file_name: &str,
+    static_name: &str,
+    compiled: &[CompiledShader],
+    linux_target: bool,
+) {
     let mut source = String::from("&[\n");
     for shader in compiled {
         let name = shader.name.replace('"', "\\\"");
@@ -247,14 +275,458 @@ fn write_shader_registry(out_dir: &Path, compiled: &[CompiledShader], linux_targ
     }
     source.push_str("]\n");
 
-    let registry_path = out_dir.join("precompiled_shaders.rs");
+    let registry_path = out_dir.join(file_name);
     fs::write(&registry_path, source).unwrap_or_else(|error| {
         panic!(
-            "failed to write shader registry {}: {}",
+            "failed to write {static_name} registry {}: {}",
             registry_path.display(),
             error
         )
     });
+}
+
+// --- scene presets ----------------------------------------------------------
+
+const SCENE_IR_VERSION: &str = "0.1.0";
+const SUPPORTED_EFFECTS: [&str; 3] = ["gradient", "grain", "vignette"];
+
+/// One `scenes/*.scene.json` source. This is the authoring layer; the compiler
+/// flattens it into an IR and a single composed fragment shader.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SceneSource {
+    preset: String,
+    #[serde(default)]
+    title: Option<String>,
+    base: String,
+    #[serde(default)]
+    credit: Option<String>,
+    layers: Vec<SceneLayer>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SceneLayer {
+    effect: String,
+    #[serde(default = "default_opacity")]
+    opacity: f32,
+    #[serde(default)]
+    params: serde_json::Map<String, Value>,
+}
+
+fn default_opacity() -> f32 {
+    1.0
+}
+
+/// The resolved intermediate representation written to `OUT/scene_ir/`. It is
+/// not shipped or parsed at runtime: the runtime only sees the compiled SPIR-V.
+#[derive(Serialize)]
+struct SceneIr<'a> {
+    ir_version: &'a str,
+    compiler: String,
+    preset: &'a str,
+    title: &'a str,
+    base: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    credit: Option<String>,
+    passes: Vec<SceneIrPass<'a>>,
+}
+
+#[derive(Serialize)]
+struct SceneIrPass<'a> {
+    effect: &'a str,
+    opacity: f32,
+    params: &'a serde_json::Map<String, Value>,
+}
+
+fn compile_scene_presets(
+    manifest_dir: &Path,
+    out_dir: &Path,
+    linux_target: bool,
+    qsb: Option<&Path>,
+    core_sources: &[(String, String)],
+) {
+    let scenes_dir = manifest_dir.join("..").join("..").join("scenes");
+    let effects_dir = manifest_dir
+        .join("..")
+        .join("..")
+        .join("shaders")
+        .join("effects");
+    let scene_cores_dir = manifest_dir
+        .join("..")
+        .join("..")
+        .join("shaders")
+        .join("scene-cores");
+    println!("cargo:rerun-if-changed={}", scenes_dir.display());
+    println!("cargo:rerun-if-changed={}", effects_dir.display());
+    println!("cargo:rerun-if-changed={}", scene_cores_dir.display());
+
+    let scene_files = discover_scene_files(&scenes_dir);
+    if scene_files.is_empty() {
+        panic!("no *.scene.json presets found in {}", scenes_dir.display());
+    }
+
+    let compiled_dir = out_dir.join("precompiled_shaders");
+    fs::create_dir_all(&compiled_dir)
+        .unwrap_or_else(|error| panic!("failed to create {}: {}", compiled_dir.display(), error));
+    let vertex_spv = compiled_dir.join("aura_vertex.spv");
+    let ir_dir = out_dir.join("scene_ir");
+    fs::create_dir_all(&ir_dir)
+        .unwrap_or_else(|error| panic!("failed to create {}: {}", ir_dir.display(), error));
+
+    let mut compiled = Vec::with_capacity(scene_files.len());
+    let mut scene_titles = Vec::with_capacity(scene_files.len());
+    let mut seen_presets = BTreeSet::new();
+
+    for (file_preset, path) in scene_files {
+        let raw = fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("failed to read {}: {}", path.display(), error));
+        let scene: SceneSource = serde_json::from_str(&raw)
+            .unwrap_or_else(|error| panic!("failed to parse {}: {}", path.display(), error));
+
+        if scene.preset != file_preset {
+            panic!(
+                "{} declares preset {:?}; the file name implies {:?}",
+                path.display(),
+                scene.preset,
+                file_preset
+            );
+        }
+        if !scene
+            .preset
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+        {
+            panic!(
+                "{}: preset names must use lowercase ASCII letters, digits or underscores",
+                path.display()
+            );
+        }
+        if !seen_presets.insert(scene.preset.clone()) {
+            panic!("duplicate scene preset {:?}", scene.preset);
+        }
+        if core_sources
+            .iter()
+            .any(|(shader_name, _)| shader_name == &scene.preset)
+        {
+            panic!(
+                "scene preset {:?} collides with a shader core name",
+                scene.preset
+            );
+        }
+
+        let base_source = core_sources
+            .iter()
+            .find(|(shader_name, _)| shader_name == &scene.base)
+            .map(|(_, source)| source.clone())
+            .or_else(|| {
+                let path = scene_cores_dir.join(format!("{}.glsl", scene.base));
+                fs::read_to_string(&path).ok()
+            })
+            .unwrap_or_else(|| {
+                let mut available = core_sources
+                    .iter()
+                    .map(|(shader_name, _)| shader_name.as_str().to_string())
+                    .chain(
+                        fs::read_dir(&scene_cores_dir)
+                            .ok()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|entry| entry.ok())
+                            .filter_map(|entry| {
+                                let path = entry.path();
+                                path.file_stem()?.to_str().map(str::to_string)
+                            }),
+                    )
+                    .collect::<Vec<_>>();
+                available.sort();
+                panic!(
+                    "{}: unknown base shader {:?}; available shader cores and scene cores: {}",
+                    scene.preset,
+                    scene.base,
+                    available.join(", ")
+                )
+            });
+        if base_source.matches("aura_main(").count() != 1 {
+            panic!(
+                "base shader {:?} must define aura_main exactly once",
+                scene.base
+            );
+        }
+        let base_function = base_source.replace("aura_main(", "aura_scene_base(");
+
+        let mut used_effects = BTreeSet::new();
+        let mut calls = Vec::with_capacity(scene.layers.len());
+        let mut ir_passes = Vec::with_capacity(scene.layers.len());
+
+        for (index, layer) in scene.layers.iter().enumerate() {
+            let context = format!("{} layer {} ({})", scene.preset, index, layer.effect);
+            if !layer.opacity.is_finite() || !(0.0..=1.0).contains(&layer.opacity) {
+                panic!("{context}: opacity must be within 0..=1");
+            }
+            let call = match layer.effect.as_str() {
+                "gradient" => {
+                    ensure_params(&layer.params, &["top", "bottom"], &context);
+                    let top = read_color(&layer.params, "top", &context);
+                    let bottom = read_color(&layer.params, "bottom", &context);
+                    format!(
+                        "aura_effect_gradient(color, uv, {}, {}, {})",
+                        glsl_float(layer.opacity),
+                        vec4_literal(top),
+                        vec4_literal(bottom)
+                    )
+                }
+                "vignette" => {
+                    ensure_params(&layer.params, &["strength"], &context);
+                    let strength = read_number(&layer.params, "strength", &context, 0.0, 1.0);
+                    format!(
+                        "aura_effect_vignette(color, uv, {}, {})",
+                        glsl_float(layer.opacity),
+                        glsl_float(strength)
+                    )
+                }
+                "grain" => {
+                    ensure_params(&layer.params, &["amount"], &context);
+                    let amount = read_number(&layer.params, "amount", &context, 0.0, 0.2);
+                    format!(
+                        "aura_effect_grain(color, uv, resolution, {}, {}, uniforms.frame_index)",
+                        glsl_float(layer.opacity),
+                        glsl_float(amount)
+                    )
+                }
+                other => panic!(
+                    "{context}: unknown effect {:?}; supported effects: {}",
+                    other,
+                    SUPPORTED_EFFECTS.join(", ")
+                ),
+            };
+            used_effects.insert(layer.effect.as_str());
+            calls.push(call);
+            ir_passes.push(SceneIrPass {
+                effect: &layer.effect,
+                opacity: layer.opacity,
+                params: &layer.params,
+            });
+        }
+
+        let mut body = String::new();
+        body.push_str(&base_function);
+        if !body.ends_with('\n') {
+            body.push('\n');
+        }
+        for effect in &used_effects {
+            let effect_path = effects_dir.join(format!("{effect}.glsl"));
+            let effect_source = fs::read_to_string(&effect_path).unwrap_or_else(|error| {
+                panic!(
+                    "{}: failed to read effect {}: {}",
+                    scene.preset,
+                    effect_path.display(),
+                    error
+                )
+            });
+            body.push('\n');
+            body.push_str(&effect_source);
+            if !body.ends_with('\n') {
+                body.push('\n');
+            }
+        }
+
+        body.push_str(
+            "\nvec4 aura_main(vec2 fragCoord, AuraUniforms uniforms) {\n    vec2 resolution = max(uniforms.resolution.xy, vec2(1.0));\n    vec2 uv = clamp(fragCoord / resolution, vec2(0.0), vec2(1.0));\n    vec4 color = aura_scene_base(fragCoord, uniforms);\n",
+        );
+        for call in &calls {
+            body.push_str("    color = ");
+            body.push_str(call);
+            body.push_str(";\n");
+        }
+        body.push_str("    return color;\n}\n");
+
+        let title = scene
+            .title
+            .clone()
+            .unwrap_or_else(|| title_from_preset(&scene.preset));
+        let ir = SceneIr {
+            ir_version: SCENE_IR_VERSION,
+            compiler: format!("aura-core {}", env!("CARGO_PKG_VERSION")),
+            preset: &scene.preset,
+            title: &title,
+            base: &scene.base,
+            credit: scene.credit.clone(),
+            passes: ir_passes,
+        };
+        let ir_path = ir_dir.join(format!("{}.json", scene.preset));
+        fs::write(
+            &ir_path,
+            serde_json::to_string_pretty(&ir).unwrap_or_else(|error| {
+                panic!("failed to serialize {}: {}", ir_path.display(), error)
+            }),
+        )
+        .unwrap_or_else(|error| panic!("failed to write {}: {}", ir_path.display(), error));
+
+        let fragment_source = format!(
+            "{VULKAN_FRAGMENT_PREFIX}\n{SHADER_UNIFORMS_SOURCE}\n{body}\n{VULKAN_FRAGMENT_SUFFIX}"
+        );
+        let glsl_path = ir_dir.join(format!("{}.frag.glsl", scene.preset));
+        fs::write(&glsl_path, &fragment_source)
+            .unwrap_or_else(|error| panic!("failed to write {}: {}", glsl_path.display(), error));
+        let fragment_spv = compiled_dir.join(format!("{}.fragment.spv", scene.preset));
+        compile_glsl_to_spirv(
+            &scene.preset,
+            &fragment_source,
+            ShaderStage::Fragment,
+            "main",
+            &fragment_spv,
+        );
+
+        let mut linux_assets = None;
+        if let Some(qsb) = qsb {
+            linux_assets = Some(generate_linux_shader_assets(
+                &compiled_dir,
+                &scene.preset,
+                &body,
+                qsb,
+            ));
+        }
+
+        scene_titles.push((scene.preset.clone(), title));
+        compiled.push(CompiledShader {
+            name: scene.preset,
+            vertex_spv: vertex_spv.clone(),
+            fragment_spv,
+            linux: linux_assets,
+        });
+    }
+
+    write_registry(
+        out_dir,
+        "precompiled_scenes.rs",
+        "PRECOMPILED_SCENES",
+        &compiled,
+        linux_target,
+    );
+    write_scene_titles(out_dir, &scene_titles);
+}
+
+fn write_scene_titles(out_dir: &Path, titles: &[(String, String)]) {
+    let mut source = String::from("&[\n");
+    for (preset, title) in titles {
+        source.push_str(&format!(
+            "    (\"{}\", \"{}\"),\n",
+            preset.replace('"', "\\\""),
+            title.replace('"', "\\\"")
+        ));
+    }
+    source.push_str("]\n");
+
+    let path = out_dir.join("scene_titles.rs");
+    fs::write(&path, source)
+        .unwrap_or_else(|error| panic!("failed to write {}: {}", path.display(), error));
+}
+
+fn title_from_preset(preset: &str) -> String {
+    preset
+        .split('_')
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let mut chars = part.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn discover_scene_files(dir: &Path) -> Vec<(String, PathBuf)> {
+    let entries = fs::read_dir(dir)
+        .unwrap_or_else(|error| panic!("failed to read {}: {}", dir.display(), error));
+    let mut scenes = entries
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter_map(|path| {
+            let name = path
+                .file_name()?
+                .to_str()?
+                .strip_suffix(".scene.json")?
+                .to_string();
+            Some((name, path))
+        })
+        .collect::<Vec<_>>();
+    scenes.sort_by(|left, right| left.0.cmp(&right.0));
+    scenes
+}
+
+fn ensure_params(
+    params: &serde_json::Map<String, Value>,
+    allowed: &[&str],
+    context: &str,
+) {
+    for key in params.keys() {
+        if !allowed.contains(&key.as_str()) {
+            panic!(
+                "{context}: unknown params.{key}; allowed: {}",
+                allowed.join(", ")
+            );
+        }
+    }
+}
+
+fn read_color(params: &serde_json::Map<String, Value>, key: &str, context: &str) -> [f32; 4] {
+    let value = params
+        .get(key)
+        .unwrap_or_else(|| panic!("{context}: missing params.{key}"));
+    let components = value
+        .as_array()
+        .unwrap_or_else(|| panic!("{context}: params.{key} must be an array"));
+    if components.len() != 3 && components.len() != 4 {
+        panic!("{context}: params.{key} must have 3 or 4 components");
+    }
+    let mut color = [1.0_f32; 4];
+    for (index, component) in components.iter().enumerate() {
+        let number = component
+            .as_f64()
+            .unwrap_or_else(|| panic!("{context}: params.{key}[{index}] must be a number"))
+            as f32;
+        if !number.is_finite() || !(0.0..=1.0).contains(&number) {
+            panic!("{context}: params.{key}[{index}] must be within 0..=1");
+        }
+        color[index] = number;
+    }
+    color
+}
+
+fn read_number(
+    params: &serde_json::Map<String, Value>,
+    key: &str,
+    context: &str,
+    min: f32,
+    max: f32,
+) -> f32 {
+    let number = params
+        .get(key)
+        .unwrap_or_else(|| panic!("{context}: missing params.{key}"))
+        .as_f64()
+        .unwrap_or_else(|| panic!("{context}: params.{key} must be a number"))
+        as f32;
+    if !number.is_finite() || number < min || number > max {
+        panic!("{context}: params.{key} must be within {min}..={max}");
+    }
+    number
+}
+
+fn glsl_float(value: f32) -> String {
+    format!("{value:.6}")
+}
+
+fn vec4_literal(color: [f32; 4]) -> String {
+    format!(
+        "vec4({}, {}, {}, {})",
+        glsl_float(color[0]),
+        glsl_float(color[1]),
+        glsl_float(color[2]),
+        glsl_float(color[3])
+    )
 }
 
 fn rust_path_literal(path: &Path) -> String {

@@ -1,0 +1,29 @@
+{
+  "preset": "ir_thermal_003",
+  "title": "IR Thermal 003",
+  "base": "fireflies",
+  "layers": [
+    {
+      "effect": "gradient",
+      "opacity": 0.28,
+      "params": {
+        "top": [1.00, 0.85, 0.55],
+        "bottom": [0.25, 0.03, 0.05]
+      }
+    },
+    {
+      "effect": "grain",
+      "opacity": 0.40,
+      "params": {
+        "amount": 0.018
+      }
+    },
+    {
+      "effect": "vignette",
+      "opacity": 0.80,
+      "params": {
+        "strength": 0.43
+      }
+    }
+  ]
+}

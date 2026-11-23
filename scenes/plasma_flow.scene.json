@@ -1,0 +1,22 @@
+{
+  "preset": "plasma_flow",
+  "title": "Plasma Flow",
+  "base": "plasma_touch",
+  "credit": "NeoWall examples/shaders/plasma_touch.glsl, (c) NeoWall contributors, MIT",
+  "layers": [
+    {
+      "effect": "grain",
+      "opacity": 0.35,
+      "params": {
+        "amount": 0.015
+      }
+    },
+    {
+      "effect": "vignette",
+      "opacity": 0.5,
+      "params": {
+        "strength": 0.35
+      }
+    }
+  ]
+}

@@ -22,6 +22,8 @@ mod engine;
 mod golden_tests;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub(crate) mod precompiled;
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+pub use precompiled::render_presets;
 #[cfg(any(windows, target_os = "macos"))]
 mod wgpu_runtime;
 

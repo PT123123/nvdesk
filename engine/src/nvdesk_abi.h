@@ -11,7 +11,7 @@
 
 #include <cstdint>
 
-#define NVDESK_ABI_VERSION 8
+#define NVDESK_ABI_VERSION 10
 
 typedef enum NvCmdType {
     NV_SET_MEDIA = 1,     // path = media file (utf-16). Empty path = hide/detach content,
@@ -39,6 +39,26 @@ typedef enum NvCmdType {
     NV_BOX_COMMIT = 16,   // end of batch: atomically swap the staged boxes into the live set
     NV_BOX_HOVER = 17,    // pointer feedback: a[0] = box index, a[1] = item index,
                           // a[1] < 0 clears the highlight
+    NV_GRAPH_FEED = 18,   // proctop history series: a[0] = series (0 = CPU, 1 = memory,
+                          // 2 = GPU, 3 = disk I/O), a[1] = point count, a[2] = severity
+                          // (0 normal / 1 warn / 2 critical); path[] = values 0..1000
+                          // (per mille of the chart height), oldest first
+    NV_PROCTOP_ROW = 19,  // one taskinformer-style ranking row. a[0] = row index |
+                          // (row count << 8), a[1] = category | (flags << 8, bit0 = hot
+                          // row), a[2] = CPU permille, a[3] = working-set MB,
+                          // rgba = disk KB/s, reserved = score ×10, monitor = thread
+                          // count, flags = handle count, path = "name\tpid\timage_path"
+                          // (tab separated; image_path may be empty). A row count of 0
+                          // clears the table. Up to 64 rows.
+    NV_PROCTOP_STAT = 20, // header strip numbers, packed as u32 words in path
+                          // (low half first): 0 procs, 1 threads, 2 handles,
+                          // 3 CPU‰, 4 mem used MB, 5 mem total MB, 6 GPU‰
+                          // (0xFFFF = unavailable), 7 disk KB/s, 8 net in KB/s,
+                          // 9 net out KB/s, 10 levels (CPU | MEM<<4 | GPU<<8),
+                          // 11 storage total MB, 12 storage free MB,
+                          // 13 commit used MB, 14 commit limit MB, 15 uptime s
+    NV_PROCTOP_CORES = 21, // per-core CPU load: a[0] = first core index,
+                           // a[1] = core count, path words = percent (0..100)
 } NvCmdType;
 
 typedef enum NvWidgetKind {
@@ -105,11 +125,11 @@ typedef struct NvCmd {
     uint32_t type;        // NvCmdType
     uint32_t monitor;     // reserved (0 = all)
     uint32_t flags;
-    wchar_t  path[260];
+    wchar_t  path[2048];  // large enough for multi-line widget panels
     int32_t  a[4];
     uint32_t rgba;
     uint32_t reserved;
-} NvCmd;                  // 560 bytes
+} NvCmd;                  // 4136 bytes
 
 typedef enum NvMediaKind {
     NV_MEDIA_NONE = 0,

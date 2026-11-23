@@ -65,13 +65,17 @@ impl Drop for ShaderRenderer {
 }
 
 fn resolve_shader_assets(config: &ShaderConfig) -> Result<&'static ShaderAssets> {
-    precompiled::shader_assets(&config.name).ok_or_else(|| {
-        anyhow!(
-            "unknown shader {:?}; available shaders: {}",
-            config.name,
-            precompiled::shader_names().join(", ")
-        )
-    })
+    precompiled::shader_assets(&config.name)
+        .or_else(|| precompiled::scene_assets(&config.name))
+        .ok_or_else(|| {
+            let mut available = precompiled::shader_names();
+            available.extend(precompiled::scene_names());
+            anyhow!(
+                "unknown shader or scene {:?}; available shaders and scenes: {}",
+                config.name,
+                available.join(", ")
+            )
+        })
 }
 
 pub(crate) struct MacRendererApp {

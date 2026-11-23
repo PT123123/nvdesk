@@ -170,6 +170,10 @@ fn emit(ev: BoxEvent) {
 struct UiState {
     hover: Option<usize>,
     drag: Option<Drag>,
+    /// Released drag held at its snapped cell until the daemon publishes the
+    /// re-arranged layout; prevents the "snap back, then jump" flicker.
+    pending: Option<Drag>,
+    pending_at: Option<std::time::Instant>,
 }
 
 #[derive(Clone)]
@@ -237,6 +241,11 @@ fn worker_loop(rx: std::sync::mpsc::Receiver<BgCmd>) {
         while let Ok(cmd) = rx.try_recv() {
             match cmd {
                 BgCmd::Show(panels) => {
+                    {
+                        let mut guard = ui().lock().unwrap_or_else(|e| e.into_inner());
+                        guard.pending = None;
+                        guard.pending_at = None;
+                    }
                     state.panels = panels;
                     let panels = state.panels.clone();
                     if let Err(error) = show_on_worker(&mut state, &panels, false) {
@@ -262,10 +271,21 @@ fn worker_loop(rx: std::sync::mpsc::Receiver<BgCmd>) {
         // single 30 ms poll handles hover-highlight (including entering from
         // / leaving to an icon hole) and live drag feedback in one place.
         if !state.panels.is_empty() {
-            let (drag, hover_before) = {
+            let (drag, pending, pending_at, hover_before) = {
                 let guard = ui().lock().unwrap_or_else(|e| e.into_inner());
-                (guard.drag.clone(), guard.hover)
+                (guard.drag.clone(), guard.pending.clone(), guard.pending_at, guard.hover)
             };
+            let expired = pending.is_some()
+                && pending_at
+                    .map(|at| at.elapsed() >= std::time::Duration::from_secs(3))
+                    .unwrap_or(true);
+            if expired {
+                let mut guard = ui().lock().unwrap_or_else(|e| e.into_inner());
+                guard.pending = None;
+                guard.pending_at = None;
+            }
+            let hold = if expired { None } else { pending };
+            let active = drag.or(hold);
             let mut point = POINT { x: 0, y: 0 };
             let cursor = unsafe { GetCursorPos(&mut point) } != 0;
             let hover = if cursor {
@@ -281,9 +301,10 @@ fn worker_loop(rx: std::sync::mpsc::Receiver<BgCmd>) {
             } else {
                 None
             };
-            if drag.is_some() {
-                // Follow the pointer: re-layout with the dragged card shifted.
-                let display = panels_with_drag(&state.panels, &drag);
+            if let Some(active) = &active {
+                // Follow the pointer (or hold the snapped position after
+                // release) until the daemon publishes the new layout.
+                let display = panels_with_drag(&state.panels, &Some(active.clone()));
                 if let Err(error) = show_on_worker(&mut state, &display, true) {
                     tracing::warn!(error = %error, "boxbg drag repaint failed");
                 }
@@ -846,9 +867,13 @@ unsafe fn show_card_menu(hwnd: HWND, data: &PaintData, idx: usize, x: i32, y: i3
 unsafe extern "system" fn boxbg_wnd_proc(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> isize {
     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const PaintData;
     let kind = (!ptr.is_null()).then(|| (*ptr).kind);
-    let mx = (lp as i32) & 0xFFFF;
-    let my = ((lp as u32) >> 16) & 0xFFFF;
-    let my = my as i32;
+    // LPARAM carries the client point as two SIGNED 16-bit values. Reading
+    // them unsigned turned every point above/left of the window origin into a
+    // huge positive number — a drag towards the top-left produced a delta of
+    // ~65000 px, which was saved as a card offset of hundreds of cells and
+    // threw the card across the desktop.
+    let mx = (lp as u32 as u16 as i16) as i32;
+    let my = ((lp as u32 >> 16) as u16 as i16) as i32;
     match msg {
         // Fill (with icon holes punched out) and title pills both claim the
         // mouse; the rim is a 1px outline and stays transparent.
@@ -866,6 +891,7 @@ unsafe extern "system" fn boxbg_wnd_proc(hwnd: HWND, msg: u32, wp: usize, lp: is
                     *ui().lock().unwrap_or_else(|e| e.into_inner()) = UiState {
                         hover: Some(idx),
                         drag: Some(Drag { card: idx, start_x: mx, start_y: my, dx: 0, dy: 0 }),
+                        ..Default::default()
                     };
                     SetCursor(LoadCursorW(std::ptr::null_mut(), IDC_SIZEALL as _));
                 }
@@ -901,6 +927,18 @@ unsafe extern "system" fn boxbg_wnd_proc(hwnd: HWND, msg: u32, wp: usize, lp: is
                                 dx_cells,
                                 dy_cells,
                             });
+                            // Hold the glass at the snapped cell. The daemon
+                            // re-arranges the real icons asynchronously; without
+                            // this the card snaps back first and jumps later.
+                            let mut state = ui().lock().unwrap_or_else(|e| e.into_inner());
+                            state.pending = Some(Drag {
+                                card: d.card,
+                                start_x: d.start_x,
+                                start_y: d.start_y,
+                                dx: dx_cells * cw,
+                                dy: dy_cells * ch,
+                            });
+                            state.pending_at = Some(std::time::Instant::now());
                         }
                     }
                 } else {

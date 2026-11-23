@@ -1,0 +1,30 @@
+{
+  "preset": "star_nest",
+  "title": "Star Nest",
+  "base": "star_next",
+  "credit": "Star Nest by Pablo Roman Andrioli, MIT; via NeoWall",
+  "layers": [
+    {
+      "effect": "gradient",
+      "opacity": 0.1,
+      "params": {
+        "top": [0.05, 0.03, 0.12],
+        "bottom": [0.0, 0.0, 0.01]
+      }
+    },
+    {
+      "effect": "grain",
+      "opacity": 0.35,
+      "params": {
+        "amount": 0.015
+      }
+    },
+    {
+      "effect": "vignette",
+      "opacity": 0.55,
+      "params": {
+        "strength": 0.45
+      }
+    }
+  ]
+}

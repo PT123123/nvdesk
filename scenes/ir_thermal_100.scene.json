@@ -1,0 +1,29 @@
+{
+  "preset": "ir_thermal_100",
+  "title": "IR Thermal 100",
+  "base": "living_aurora",
+  "layers": [
+    {
+      "effect": "gradient",
+      "opacity": 0.25,
+      "params": {
+        "top": [0.45, 0.25, 0.85],
+        "bottom": [0.01, 0.01, 0.05]
+      }
+    },
+    {
+      "effect": "grain",
+      "opacity": 0.40,
+      "params": {
+        "amount": 0.026
+      }
+    },
+    {
+      "effect": "vignette",
+      "opacity": 0.80,
+      "params": {
+        "strength": 0.35
+      }
+    }
+  ]
+}

@@ -3,6 +3,7 @@ pub mod directory;
 pub mod pixabay;
 pub mod rss;
 pub mod single;
+pub mod video;
 pub mod wallhaven;
 
 use crate::cache::CacheManager;

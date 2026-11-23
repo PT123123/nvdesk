@@ -1,0 +1,22 @@
+{
+  "preset": "sky_cycle",
+  "title": "Sky Cycle",
+  "base": "circadian_sky",
+  "credit": "NeoWall examples/shaders/circadian_sky.glsl, (c) NeoWall contributors, MIT",
+  "layers": [
+    {
+      "effect": "grain",
+      "opacity": 0.3,
+      "params": {
+        "amount": 0.012
+      }
+    },
+    {
+      "effect": "vignette",
+      "opacity": 0.3,
+      "params": {
+        "strength": 0.25
+      }
+    }
+  ]
+}
