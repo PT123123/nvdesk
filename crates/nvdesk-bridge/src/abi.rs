@@ -167,11 +167,19 @@ impl NvCmd {
         cmd
     }
 
-    /// Sets `path` from a UTF-16-encodable string, truncating to 2047 chars.
+    /// Sets `path` from a UTF-16-encodable string, truncating to 2047 units.
+    ///
+    /// The limit is in UTF-16 code units, so a cut can land between the two
+    /// halves of a surrogate pair. Drop a trailing high surrogate instead of
+    /// shipping it alone — `String::from_utf16_lossy` on the engine side would
+    /// otherwise turn it into a replacement character.
     pub fn with_path<S: AsRef<str>>(mut self, path: S) -> Self {
         let text = path.as_ref();
-        let max = 2047;
-        let mut chars = text.encode_utf16().take(max).collect::<Vec<_>>();
+        const MAX: usize = 2047;
+        let mut chars = text.encode_utf16().take(MAX).collect::<Vec<_>>();
+        if chars.last().is_some_and(|unit| (0xD800..=0xDBFF).contains(unit)) {
+            chars.pop();
+        }
         chars.push(0);
         self.path[..chars.len()].copy_from_slice(&chars);
         self
@@ -302,6 +310,18 @@ mod tests {
         let cmd = NvCmd::new(NV_SET_MEDIA).with_path(long);
         assert_eq!(cmd.path_str().chars().count(), 2047);
         assert_eq!(cmd.path[2047], 0);
+    }
+
+    #[test]
+    fn path_truncation_never_leaves_a_lone_surrogate() {
+        // 2046 ASCII units + an emoji (a surrogate pair = 2 units) lands the
+        // cut exactly between the emoji's high and low surrogate.
+        let text = format!("{}😀", "x".repeat(2046));
+        let cmd = NvCmd::new(NV_SET_MEDIA).with_path(&text);
+        let decoded = cmd.path_str();
+        assert_eq!(decoded.chars().count(), 2046);
+        assert!(!decoded.contains('\u{FFFD}'), "lone surrogate decoded: {decoded:?}");
+        assert!(decoded.chars().all(|c| c == 'x'));
     }
 
     #[test]

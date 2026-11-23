@@ -1263,11 +1263,8 @@ fn save_config_from_ui(
     set_in_object_string(video, "path", &ui.get_video_path())?;
     set_in_object_bool(video, "muted", ui.get_video_muted())?;
     set_in_object_number(video, "volume", ui.get_video_volume() as i64)?;
-    set_in_object_bool(video, "pause_fullscreen", true)?;
-    set_in_object_bool(video, "pause_lock", true)?;
-    set_in_object_bool(video, "pause_monitor_off", true)?;
-    set_in_object_bool(video, "pause_battery", false)?;
-    set_in_object_bool(video, "pause_remote", true)?;
+    // The five pause_* flags have no UI control; leave them untouched so a
+    // hand-edited value in aura.hcl is not silently reset on every save.
     save_video_sources(video, ui)?;
     set_in_object_number(video, "rotateMin", ui.get_video_rotate_min().max(0) as i64)?;
     let lyrics = ensure_object(&mut root, "lyrics")?;

@@ -435,6 +435,7 @@ fn run_weather_service(
 
     let mut last_payload: Option<String> = None;
     let mut upsert_left: u32 = 0; // re-upsert periodically (engine restarts lose widget state)
+    let mut last_upsert: Option<(bool, i32, u32, u32)> = None;
     let mut place: Option<aura_core::weather::GeoPlace> = None;
     let mut geocoded_location = String::new();
     let mut last_geocode_try = Instant::now() - Duration::from_secs(3600);
@@ -448,6 +449,7 @@ fn run_weather_service(
         std::thread::sleep(Duration::from_secs(2));
         let cfg = state.lock().expect("weather state lock").clone();
         if !cfg.enabled {
+            last_upsert = Some((false, cfg.align, cfg.font_scale, cfg.monitor));
             if last_payload.take().is_some() {
                 // widget was switched off: wipe what is on screen
                 if let Ok(mut e) = engine.lock() {
@@ -457,9 +459,12 @@ fn run_weather_service(
             continue;
         }
 
-        // Re-upsert every ~60s (2s cadence × 30) and whenever the service starts.
-        if upsert_left == 0 {
+        // Re-upsert on config change (align/font/monitor/enabled) and every
+        // ~60s (2s cadence × 30) so an engine restart cannot leave it hidden.
+        let style = (cfg.enabled, cfg.align, cfg.font_scale, cfg.monitor);
+        if upsert_left == 0 || last_upsert.as_ref() != Some(&style) {
             upsert_left = 30;
+            last_upsert = Some(style);
             if let Ok(mut e) = engine.lock() {
                 let _ = e.send(
                     &widget_upsert(
@@ -473,7 +478,7 @@ fn run_weather_service(
                 );
             }
         }
-        upsert_left -= 1;
+        upsert_left = upsert_left.saturating_sub(1);
 
         // Resolve the city (re-resolves on location change, retries ≤ 1/min).
         let need_geocode = geocoded_location != cfg.location
@@ -603,6 +608,7 @@ fn run_stocks_service(
 
     let mut last_payload: Option<String> = None;
     let mut upsert_left: u32 = 0;
+    let mut last_upsert: Option<(bool, i32, u32, u32)> = None;
     let mut next_fetch_at = Instant::now();
     // The floor keeps a 1-second refresh setting from hammering the endpoint.
     const MIN_FETCH_GAP_SEC: u64 = 10;
@@ -615,6 +621,7 @@ fn run_stocks_service(
         std::thread::sleep(Duration::from_secs(2));
         let cfg = state.lock().expect("stocks state lock").clone();
         if !cfg.enabled {
+            last_upsert = Some((false, cfg.align, cfg.font_scale, cfg.monitor));
             if last_payload.take().is_some() {
                 if let Ok(mut e) = engine.lock() {
                     let feed = NvCmd::new(NV_TEXT_FEED).with_a([NV_WIDGET_STOCKS, 0, 0, 0]);
@@ -624,10 +631,12 @@ fn run_stocks_service(
             continue;
         }
 
-        // Re-upsert every ~60s and whenever the service starts: the engine
-        // forgets widget state when it restarts.
-        if upsert_left == 0 {
+        // Re-upsert on config change and every ~60s: the engine forgets widget
+        // state when it restarts, and style edits must land immediately.
+        let style = (cfg.enabled, cfg.align, cfg.font_scale, cfg.monitor);
+        if upsert_left == 0 || last_upsert.as_ref() != Some(&style) {
             upsert_left = 30;
+            last_upsert = Some(style);
             if let Ok(mut e) = engine.lock() {
                 let _ = e.send(
                     &widget_upsert(
@@ -641,7 +650,7 @@ fn run_stocks_service(
                 );
             }
         }
-        upsert_left -= 1;
+        upsert_left = upsert_left.saturating_sub(1);
 
         if Instant::now() < next_fetch_at {
             continue;
@@ -1085,6 +1094,16 @@ fn run_widget_services(
                     }
                     rt.last_payload = Some(text);
                 }
+            } else if rt.last_payload.take().is_some() {
+                // Sampler produced no data (disk filter matches no volume,
+                // no battery on a desktop, proctop query failed, network not
+                // baselined yet). Wipe the stale text so the widget stops
+                // showing the previous sample forever — same as the disabled
+                // branch above.
+                if let Ok(mut e) = engine.lock() {
+                    let feed = NvCmd::new(NV_TEXT_FEED).with_a([*kind, 0, 0, 0]);
+                    let _ = e.send(&feed, false);
+                }
             }
         }
     }
@@ -1149,10 +1168,11 @@ impl SysmonSampler {
         if unsafe { GlobalMemoryStatusEx(&mut ms) } == 0 {
             return None;
         }
-        let used_gb = (ms.ullTotalPhys - ms.ullAvailPhys) as f64 / (1024.0 * 1024.0 * 1024.0);
+        let used_bytes = ms.ullTotalPhys.saturating_sub(ms.ullAvailPhys);
+        let used_gb = used_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
         let total_gb = ms.ullTotalPhys as f64 / (1024.0 * 1024.0 * 1024.0);
         let pct = if ms.ullTotalPhys > 0 {
-            ((ms.ullTotalPhys - ms.ullAvailPhys) as f64 / ms.ullTotalPhys as f64 * 100.0).round() as u32
+            ((used_bytes as f64 / ms.ullTotalPhys as f64 * 100.0).round() as u32).clamp(0, 100)
         } else {
             0
         };
@@ -1193,12 +1213,25 @@ fn calendar_date_line(st: &windows_sys::Win32::Foundation::SYSTEMTIME) -> String
     )
 }
 
+/// Monday-first column (0=Mon .. 6=Sun) of the 1st day of a month.
+///
+/// `today_weekday` uses Win32's convention (0=Sunday .. 6=Saturday) and
+/// `today_day` is 1-based. Deriving the 1st's weekday from *today's* weekday
+/// is essential: using `wDayOfWeek` directly puts every date in the wrong
+/// column except on months that happen to start on the same weekday as today.
+fn first_weekday_of_month(today_weekday: u16, today_day: u16) -> usize {
+    let days_since_first = today_day.saturating_sub(1) % 7;
+    // Walk backwards from today to the 1st in the Sunday-based week.
+    let first_sunday_based = (today_weekday + 7 - days_since_first) % 7;
+    // Sunday-based 0=Sun .. 6=Sat -> Monday-first 0=Mon .. 6=Sun.
+    ((first_sunday_based + 6) % 7) as usize
+}
+
 /// Build a month grid for the current month: header + 7-column calendar with
 /// `today` highlighted via 〔〕. Monday-first like the Windows calendar.
 #[cfg(windows)]
 fn calendar_month_grid(st: &windows_sys::Win32::Foundation::SYSTEMTIME) -> String {
-    // wDayOfWeek: 0=Sunday. Convert to Monday-first index 0..6.
-    let first_wd = ((st.wDayOfWeek + 6) % 7) as usize;
+    let first_wd = first_weekday_of_month(st.wDayOfWeek, st.wDay);
     let days_in_month = days_in_month(st.wYear, st.wMonth);
 
     let mut lines = Vec::new();
@@ -1382,12 +1415,16 @@ fn disk_lines(filter: &str) -> Option<String> {
         if ok == 0 || total == 0 {
             continue;
         }
-        let used_pct = ((total - free_total) as f64 / total as f64 * 100.0).round() as u32;
+        // A volume can change between calls or a driver can report a bogus
+        // free_total > total; a bare subtraction would panic in debug and
+        // wrap to a huge number in release.
+        let used = total.saturating_sub(free_total);
+        let used_pct = ((used as f64 / total as f64 * 100.0).round() as u32).clamp(0, 100);
         let gb = 1024.0 * 1024.0 * 1024.0;
         lines.push(format!(
             "{}: {used_pct}%  {:.0}/{:.0} GB",
             letter as char,
-            (total - free_total) as f64 / gb,
+            used as f64 / gb,
             total as f64 / gb
         ));
     }
@@ -4630,6 +4667,20 @@ mod tests {
         assert!(countdown_line("", &today).contains("countdown.value"));
         assert!(countdown_line("garbage", &today).contains("格式"));
         assert!(countdown_line("not-a-date", &today).contains("无效"));
+    }
+
+    #[test]
+    fn calendar_first_weekday_backtracks_from_today() {
+        // 2026-11-01 was a Sunday, 2026-11-22 a Sunday, 2026-11-23 a Monday.
+        // All three must resolve the 1st to Monday-first column 6 (Sunday).
+        assert_eq!(first_weekday_of_month(0, 22), 6); // today Sun, 22nd
+        assert_eq!(first_weekday_of_month(1, 23), 6); // today Mon, 23rd
+        assert_eq!(first_weekday_of_month(0, 1), 6);  // today IS the 1st
+        // 2026-12-01 was a Tuesday -> Monday-first column 1.
+        // e.g. today 2026-12-24 is a Thursday (Sunday-based 4).
+        assert_eq!(first_weekday_of_month(4, 24), 1);
+        // Defensive: day 0 must not underflow.
+        assert_eq!(first_weekday_of_month(0, 0), 6);
     }
 
     #[cfg(windows)]
