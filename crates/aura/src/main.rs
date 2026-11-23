@@ -34,7 +34,13 @@ use aura_core::wallpaper;
 use dirs as aura_core_dirs;
 
 #[cfg(windows)]
+mod gpu_snapshot;
+
+#[cfg(windows)]
 mod proc_snapshot;
+
+#[cfg(windows)]
+mod video_playlist;
 
 /// Mouse actions sent up from the desktop card chrome (boxbg worker thread).
 #[derive(Debug, Clone)]
@@ -77,6 +83,12 @@ struct VideoRenderer {
     /// Overlay session: the engine paints only the widget layers, the
     /// shell renderer keeps the wallpaper.
     overlay: bool,
+    /// Mute state and volume (permille) currently applied to the engine.
+    /// The playlist needs them when it swaps the media file, because
+    /// `NV_SET_MEDIA` carries both. Atomics so a settings reload can
+    /// update them through `&self`.
+    muted: std::sync::atomic::AtomicBool,
+    volume: std::sync::atomic::AtomicU32,
     lyrics_options: std::sync::Arc<std::sync::Mutex<nvdesk_bridge::lyrics::LyricsOptions>>,
     lyrics_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     weather_state: std::sync::Arc<std::sync::Mutex<WeatherState>>,
@@ -140,7 +152,7 @@ impl VideoRenderer {
             // Overlay session: no media at all. The engine stays mounted and
             // paints ONLY its widget layers, on top of the wallpaper the
             // shell renderer owns (image/shader mode).
-            cmd.path = [0u16; 260];
+            cmd.path = [0u16; 2048];
             cmd.flags = NV_SET_MEDIA_FLAGS_OVERLAY;
         } else if config.video.path.as_os_str().is_empty() {
             // Empty path + DEMO flag = the configured "demo gradient" mode
@@ -213,15 +225,17 @@ impl VideoRenderer {
         let stocks_cancel = Arc::new(AtomicBool::new(false));
         spawn_stocks_service(engine.clone(), stocks_state.clone(), stocks_cancel.clone());
 
-        // Live input-latency metric: the injected-move probe samples the same
-        // pipeline real mouse input uses; degradation shows up here long
-        // before the user complains. Logs every 5s while the wallpaper runs.
+        // Opt-in diagnostic only: the probe moves the system cursor, which
+        // makes the pointer pop up over fullscreen games. Never run it unless
+        // NVDESK_INPUT_PROBE is explicitly set.
         let input_monitor_shutdown = Arc::new(AtomicBool::new(false));
-        nvdesk_bridge::input_probe::spawn_input_monitor(
-            std::time::Duration::from_secs(5),
-            30.0,
-            input_monitor_shutdown.clone(),
-        );
+        if std::env::var_os("NVDESK_INPUT_PROBE").is_some() {
+            nvdesk_bridge::input_probe::spawn_input_monitor(
+                std::time::Duration::from_secs(5),
+                30.0,
+                input_monitor_shutdown.clone(),
+            );
+        }
 
         // Raised-desktop wallpaper covers the desktop icons: hide them while
         // it runs and restore the previous visibility on stop. The nvdesk
@@ -283,6 +297,8 @@ impl VideoRenderer {
         Ok(Self {
             engine,
             overlay,
+            muted: std::sync::atomic::AtomicBool::new(config.video.muted),
+            volume: std::sync::atomic::AtomicU32::new(config.video.volume),
             lyrics_options,
             lyrics_cancel,
             weather_state,
@@ -300,6 +316,10 @@ impl VideoRenderer {
 
     fn apply_config(&self, config: &aura_core::config::AuraConfig) -> Result<()> {
         Self::push_engine_config(&self.engine, config, self.overlay)?;
+        self.muted
+            .store(config.video.muted, std::sync::atomic::Ordering::Relaxed);
+        self.volume
+            .store(config.video.volume, std::sync::atomic::Ordering::Relaxed);
         {
             let mut options = self.lyrics_options.lock().expect("lyrics options lock");
             options.enabled = config.lyrics.enabled;
@@ -881,7 +901,9 @@ fn run_widget_services(
 
         for (kind, wcfg) in &cfg.extra {
             let rt = extra_runtime.entry(*kind).or_insert_with(ExtraWidgetRuntime::new);
-            rt.tick += 1;
+            // `new()` starts at u64::MAX so the first tick samples immediately;
+            // saturate instead of wrapping (debug builds panic on overflow).
+            rt.tick = rt.tick.saturating_add(1);
 
             let upsert = (wcfg.enabled, wcfg.align.to_nv(), wcfg.font_scale, wcfg.monitor);
             // Re-assert periodically so an engine restart doesn't leave a
@@ -931,8 +953,124 @@ fn run_widget_services(
                 nvdesk_bridge::abi::NV_WIDGET_COUNTDOWN => Some(countdown_line(&wcfg.value, &now_st)),
                 nvdesk_bridge::abi::NV_WIDGET_BATTERY => battery_line(),
                 nvdesk_bridge::abi::NV_WIDGET_PROCTOP => {
-                    let max_rows = wcfg.value.trim().parse::<usize>().unwrap_or(5).clamp(1, 10);
-                    proctop_sampler.sample(max_rows)
+                    // "auto" (or empty) asks for more rows than any portrait
+                    // panel can show: the engine clips to the height that fits.
+                    let raw = wcfg.value.trim();
+                    let max_rows = if raw.is_empty() || raw.eq_ignore_ascii_case("auto") {
+                        48
+                    } else {
+                        raw.parse::<usize>().unwrap_or(10).clamp(1, 64)
+                    };
+                    match proctop_sampler.sample(max_rows, interval) {
+                        Some((text, graphs)) => {
+                            // Feed the chart history first so the card repaint
+                            // triggered by the text below already has the data.
+                            if let Ok(mut e) = engine.lock() {
+                                let series = [
+                                    (&graphs.cpu, graphs.levels[0]),
+                                    (&graphs.mem, graphs.levels[1]),
+                                    (&graphs.gpu, graphs.levels[2]),
+                                    (&graphs.disk, graphs.levels[3]),
+                                ];
+                                for (idx, (values, level)) in series.iter().enumerate() {
+                                    // An empty series tells the engine to drop
+                                    // that row (GPU unsupported), so it never
+                                    // shows a stale chart.
+                                    let cmd = NvCmd::new(nvdesk_bridge::abi::NV_GRAPH_FEED)
+                                        .with_a([idx as i32, values.len() as i32, *level, 0])
+                                        .with_values(values);
+                                    let _ = e.send(&cmd, false);
+                                }
+                                // Ranking rows for the engine-painted table.
+                                let count = graphs.rows.len().min(64);
+                                for (i, r) in graphs.rows.iter().take(count).enumerate() {
+                                    // path = "name\tpid\timage_path": the card's
+                                    // detail line and context menu need the PID
+                                    // and the full image path.
+                                    let row_path = format!("{}\t{}\t{}", r.name, r.pid, r.image_path);
+                                    let mut cmd = NvCmd::new(nvdesk_bridge::abi::NV_PROCTOP_ROW)
+                                        .with_a([
+                                            i as i32 | ((count as i32) << 8),
+                                            r.category | (i32::from(r.hot) << 8),
+                                            (r.cpu * 10.0).round().clamp(0.0, 1000.0) as i32,
+                                            r.mem_mb.round().clamp(0.0, 4_000_000.0) as i32,
+                                        ])
+                                        .with_path(&row_path)
+                                        .with_rgba(r.disk_kbps.round().clamp(0.0, 4e9) as u32)
+                                        .with_reserved((r.score * 10.0).round().clamp(0.0, 4e8) as u32);
+                                    // Unused by this command otherwise: ship the
+                                    // per-image thread / handle counts here.
+                                    cmd.monitor = r.threads;
+                                    cmd.flags = r.handles;
+                                    let _ = e.send(&cmd, false);
+                                }
+                                if count == 0 {
+                                    // No rows this tick: clear the table.
+                                    let cmd = NvCmd::new(nvdesk_bridge::abi::NV_PROCTOP_ROW)
+                                        .with_a([0, 0, 0, 0]);
+                                    let _ = e.send(&cmd, false);
+                                }
+                                // Header strip: icons + gauges, no text lines.
+                                let st = &graphs.stat;
+                                let gpu = match st.gpu_pct {
+                                    Some(v) => (v * 10.0).round().clamp(0.0, 1000.0) as u32,
+                                    None => 0xffff,
+                                };
+                                let words = [
+                                    st.procs,
+                                    st.threads,
+                                    st.handles,
+                                    (st.cpu * 10.0).round().clamp(0.0, 1000.0) as u32,
+                                    st.mem_used_mb.round() as u32,
+                                    st.mem_total_mb.round() as u32,
+                                    gpu,
+                                    st.disk_kbps.round().min(4e9) as u32,
+                                    st.net_in_kbps.round().min(4e9) as u32,
+                                    st.net_out_kbps.round().min(4e9) as u32,
+                                    (st.levels[0] as u32)
+                                        | ((st.levels[1] as u32) << 4)
+                                        | ((st.levels[2] as u32) << 8),
+                                    // Extra system metrics (added after ABI 9;
+                                    // older engines simply ignore the tail).
+                                    st.disk_total_mb.min(4e9 as u64) as u32,
+                                    st.disk_free_mb.min(4e9 as u64) as u32,
+                                    st.commit_used_mb.min(4e9 as u64) as u32,
+                                    st.commit_total_mb.min(4e9 as u64) as u32,
+                                    st.uptime_sec.min(4e9 as u64) as u32,
+                                ];
+                                let cmd = NvCmd::new(nvdesk_bridge::abi::NV_PROCTOP_STAT)
+                                    .with_words(&words);
+                                let _ = e.send(&cmd, false);
+                                // Per-core CPU load, chunked so even 128+ core
+                                // machines fit one fixed-size NvCmd.
+                                if graphs.core_load.is_empty() {
+                                    let cmd = NvCmd::new(nvdesk_bridge::abi::NV_PROCTOP_CORES)
+                                        .with_a([0, 0, 0, 0]);
+                                    let _ = e.send(&cmd, false);
+                                } else {
+                                    for (chunk_index, chunk) in
+                                        graphs.core_load.chunks(200).enumerate()
+                                    {
+                                        let words: Vec<u32> =
+                                            chunk.iter().map(|v| u32::from(*v)).collect();
+                                        let cmd = NvCmd::new(
+                                            nvdesk_bridge::abi::NV_PROCTOP_CORES,
+                                        )
+                                        .with_a([
+                                            (chunk_index * 200) as i32,
+                                            chunk.len() as i32,
+                                            0,
+                                            0,
+                                        ])
+                                        .with_words(&words);
+                                        let _ = e.send(&cmd, false);
+                                    }
+                                }
+                            }
+                            Some(text)
+                        }
+                        None => None,
+                    }
                 }
                 _ => None,
             };
@@ -1293,6 +1431,56 @@ fn stop_engine_session(video: &mut Option<VideoRenderer>, reason: &str) {
         renderer.stop(reason);
     }
     *video = None;
+}
+
+/// Hand a playlist decision to the engine.
+///
+/// The engine only ever plays one file, so switching clips is a plain
+/// `NV_SET_MEDIA` with a new path — the engine re-opens the media in place
+/// (`media_.open`), which is why the playlist needs no engine changes at
+/// all.
+///
+/// The overlay session is deliberately skipped: it owns no wallpaper, and
+/// pushing media into it would put a video behind the shell's own wallpaper.
+#[cfg(windows)]
+fn apply_playlist_action(
+    action: video_playlist::PlaylistAction,
+    video_renderer: &mut Option<VideoRenderer>,
+    active_mode: ActiveMode,
+) {
+    use nvdesk_bridge::abi::{NvCmd, NV_SET_MEDIA};
+
+    if active_mode != ActiveMode::Video {
+        return;
+    }
+    let Some(renderer) = video_renderer.as_ref() else {
+        return;
+    };
+
+    match action {
+        video_playlist::PlaylistAction::Idle => {
+            info!("video playlist has nothing to play; detaching the wallpaper");
+            let mut cmd = NvCmd::new(NV_SET_MEDIA);
+            cmd.path = [0u16; 2048];
+            if let Ok(mut engine) = renderer.engine.lock() {
+                if let Err(error) = engine.send(&cmd, false) {
+                    warn!(error = %error, "failed to detach the video wallpaper");
+                }
+            }
+        }
+        video_playlist::PlaylistAction::Play(path) => {
+            let mut cmd = NvCmd::new(NV_SET_MEDIA).with_path(path.to_string_lossy());
+            cmd.a[1] = renderer.muted.load(std::sync::atomic::Ordering::Relaxed) as i32;
+            cmd.a[2] = renderer.volume.load(std::sync::atomic::Ordering::Relaxed) as i32;
+            if let Ok(mut engine) = renderer.engine.lock() {
+                if let Err(error) = engine.send(&cmd, false) {
+                    warn!(error = %error, "failed to switch the video wallpaper");
+                } else {
+                    info!(path = %path.display(), "video wallpaper switched");
+                }
+            }
+        }
+    }
 }
 
 /// Does the config ask for any desktop widget? The widgets live in the
@@ -1802,6 +1990,20 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
         }
     }
 
+    // Video playlist: sources that feed the video wallpaper. The thread owns
+    // the candidate pool and tells the main loop which file belongs on
+    // screen; the main loop pushes that path to the engine.
+    let playlist_state = video_playlist::new_state(&config);
+    let (playlist_tx, playlist_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut playlist_rx: Option<tokio::sync::mpsc::UnboundedReceiver<video_playlist::PlaylistAction>> =
+        Some(playlist_rx);    let playlist_cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let playlist_thread = video_playlist::spawn(
+        playlist_state.clone(),
+        cache.clone(),
+        playlist_cancel.clone(),
+        playlist_tx,
+    );
+
     // The desktop widgets (clock, stocks, weather, ...) live in the engine's
     // text layers, so they need the engine even when the shell renderer owns
     // the wallpaper. The overlay session mounts it without any media.
@@ -1857,8 +2059,28 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                 stop_renderer(&mut renderer, "ctrl-c shutdown").await;
                 stop_engine_session(&mut video_renderer, "ctrl-c shutdown");
                 stop_engine_session(&mut overlay_session, "ctrl-c shutdown");
+                playlist_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                playlist_rx = None;
+                // Join organizer and shell watchdog threads for clean exit
+                if let Some(handle) = ORGANIZER_JOIN_HANDLE.lock().expect("organizer join-handle lock").take() {
+                    let _ = handle.join();
+                }
+                if let Some(handle) = SHELL_WATCHDOG_JOIN_HANDLE.lock().expect("shell watchdog join-handle lock").take() {
+                    let _ = handle.join();
+                }
                 persist_state(&state_store, &rotation, &favorites, last_image_id.clone())?;
                 break;
+            }
+            playlist_action = async {
+                if let Some(receiver) = playlist_rx.as_mut() {
+                    receiver.recv().await
+                } else {
+                    std::future::pending::<Option<video_playlist::PlaylistAction>>().await
+                }
+            } => {
+                if let Some(action) = playlist_action {
+                    apply_playlist_action(action, &mut video_renderer, active_mode);
+                }
             }
             _ = monitor_poll.tick() => {
                 shell_watchdog_tick();
@@ -2173,6 +2395,11 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                         apply_organizer_async(&config.organizer);
                         cache = new_cache;
                         sources = new_sources;
+                        // The playlist reads its source list from shared
+                        // state, so a settings reload reaches it without
+                        // restarting the thread.
+                        *playlist_state.lock().expect("playlist state lock") =
+                            video_playlist::PlaylistState::from_config(&config);
                         spawn_remote_prefetch(
                             &rotation,
                             &cache,
@@ -2675,6 +2902,13 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                         stop_renderer(&mut renderer, "tray exit").await;
                         stop_engine_session(&mut video_renderer, "tray exit");
                         stop_engine_session(&mut overlay_session, "tray exit");
+                        // Join organizer and shell watchdog threads for clean exit
+                        if let Some(handle) = ORGANIZER_JOIN_HANDLE.lock().expect("organizer join-handle lock").take() {
+                            let _ = handle.join();
+                        }
+                        if let Some(handle) = SHELL_WATCHDOG_JOIN_HANDLE.lock().expect("shell watchdog join-handle lock").take() {
+                            let _ = handle.join();
+                        }
                         persist_state(&state_store, &rotation, &favorites, last_image_id.clone())?;
                         break;
                     }
@@ -2683,6 +2917,13 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                         stop_renderer(&mut renderer, "tray event channel closed").await;
                         stop_engine_session(&mut video_renderer, "tray channel closed");
                         stop_engine_session(&mut overlay_session, "tray channel closed");
+                        // Join organizer and shell watchdog threads for clean exit
+                        if let Some(handle) = ORGANIZER_JOIN_HANDLE.lock().expect("organizer join-handle lock").take() {
+                            let _ = handle.join();
+                        }
+                        if let Some(handle) = SHELL_WATCHDOG_JOIN_HANDLE.lock().expect("shell watchdog join-handle lock").take() {
+                            let _ = handle.join();
+                        }
                         persist_state(&state_store, &rotation, &favorites, last_image_id.clone())?;
                         break;
                     }
@@ -2849,6 +3090,11 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
             }
         }
     }
+
+    // The playlist thread is a plain blocking thread; joining it here (after
+    // the async loop has ended) keeps the runtime free of a blocking wait.
+    playlist_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = playlist_thread.join();
 
     Ok(())
 }
@@ -3151,6 +3397,11 @@ fn desktop_widget_enabled(config: &aura_core::config::AuraConfig, section: &str)
 #[cfg(windows)]
 static ORGANIZER_CONFIG: std::sync::Mutex<Option<aura_core::config::OrganizerConfig>> =
     std::sync::Mutex::new(None);
+/// JoinHandle for the nvdesk-organize thread (spawned when organizer is enabled).
+/// Joined on shutdown to allow the thread to finish its icon-arranging work.
+#[cfg(windows)]
+static ORGANIZER_JOIN_HANDLE: std::sync::Mutex<Option<std::thread::JoinHandle<()>>> =
+    std::sync::Mutex::new(None);
 /// Last SHELLDLL_DefView host HWND: a new one means Explorer restarted and
 /// re-flowed every desktop icon, so the panels must be laid out again.
 #[cfg(windows)]
@@ -3159,6 +3410,11 @@ static ORGANIZER_SHELL: std::sync::atomic::AtomicIsize = std::sync::atomic::Atom
 #[cfg(windows)]
 static ORGANIZER_PANELS: std::sync::Mutex<Vec<nvdesk_bridge::organizer::Panel>> =
     std::sync::Mutex::new(Vec::new());
+/// JoinHandle for the nvdesk-shell-revive thread (spawned by watchdog).
+/// Joined on shutdown to allow the thread to finish its Explorer-relaunch work.
+#[cfg(windows)]
+static SHELL_WATCHDOG_JOIN_HANDLE: std::sync::Mutex<Option<std::thread::JoinHandle<()>>> =
+    std::sync::Mutex::new(None);
 
 /// Map the editable config cards onto the bridge's planner structs.
 #[cfg(windows)]
@@ -3206,16 +3462,17 @@ fn apply_organizer_async(config: &aura_core::config::OrganizerConfig) {
         ORGANIZER_CONFIG.lock().expect("organizer config lock").take();
         nvdesk_bridge::boxbg::hide();
         if nvdesk_bridge::organizer::has_journal() {
-            std::thread::Builder::new()
-                .name("nvdesk-organize-restore".into())
-                .spawn(|| match nvdesk_bridge::icons::restore_icons() {
-                    Ok(restored) => {
-                        ORGANIZER_PANELS.lock().expect("panels lock").clear();
-                        info!(restored, "organizer disabled; desktop icons restored");
-                    }
-                    Err(error) => warn!(error = %error, "organizer icon restore failed"),
-                })
-                .expect("spawn organize-restore thread");
+let restore_handle = std::thread::Builder::new()
+        .name("nvdesk-organize-restore".into())
+        .spawn(|| match nvdesk_bridge::icons::restore_icons() {
+            Ok(restored) => {
+                ORGANIZER_PANELS.lock().expect("panels lock").clear();
+                info!(restored, "organizer disabled; desktop icons restored");
+            }
+            Err(error) => warn!(error = %error, "organizer icon restore failed"),
+        })
+        .expect("spawn organize-restore thread");
+    *ORGANIZER_JOIN_HANDLE.lock().expect("organizer join-handle lock") = Some(restore_handle);
         }
         return;
     }
@@ -3237,7 +3494,7 @@ fn apply_organizer_async(config: &aura_core::config::OrganizerConfig) {
     }
     *ORGANIZER_CONFIG.lock().expect("organizer config lock") = Some(config.clone());
     ORGANIZER_SHELL.store(nvdesk_bridge::icons::shell_host_window(), Ordering::Relaxed);
-    std::thread::Builder::new()
+    let organize_handle = std::thread::Builder::new()
         .name("nvdesk-organize".into())
         .spawn(move || match nvdesk_bridge::organizer::arrange(monitor, &groups, &options) {
             Ok(output) => {
@@ -3260,6 +3517,7 @@ fn apply_organizer_async(config: &aura_core::config::OrganizerConfig) {
             }
         })
         .expect("spawn organize thread");
+    *ORGANIZER_JOIN_HANDLE.lock().expect("organizer join-handle lock") = Some(organize_handle);
 }
 
 /// 2s monitor-poll watchdog: re-bottom + repaint the panel window after
@@ -3317,7 +3575,7 @@ fn shell_watchdog_tick() {
         return;
     }
     LAST_ATTEMPT_MS.store(now, Ordering::Relaxed);
-    std::thread::Builder::new()
+    let shell_handle = std::thread::Builder::new()
         .name("nvdesk-shell-revive".into())
         .spawn(|| {
             if nvdesk_bridge::icons::ensure_shell_running(std::time::Duration::from_secs(8)) {
@@ -3327,6 +3585,7 @@ fn shell_watchdog_tick() {
             }
         })
         .ok();
+    *SHELL_WATCHDOG_JOIN_HANDLE.lock().expect("shell watchdog join-handle lock") = shell_handle;
 }
 
 fn log_config_warnings(warnings: &[ConfigWarning]) {
