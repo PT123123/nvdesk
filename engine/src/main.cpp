@@ -15,6 +15,7 @@
 #include <dxgi1_2.h>
 #include <d2d1_1.h>
 #include <dcomp.h>
+#include <dwmapi.h>
 #include <mfapi.h>
 #include <mfidl.h>
 #include <mfmediaengine.h>
@@ -43,10 +44,60 @@ namespace wrl = Microsoft::WRL;
 #include "power_policy.h"
 #include "pipe_server.h"
 
+// --- proctop input overlay menu ids --------------------------------------------
+enum {
+    kMenuKill = 3101,
+    kMenuReveal = 3102,
+    kMenuCopyName = 3103,
+    kMenuCopyPid = 3104,
+};
+
+// --- proctop live view options ------------------------------------------------
+// engine.ini [proctop] is polled every second while the engine runs, so the
+// panel can be retuned (fill / sections / columns / row height) by editing the
+// file and saving — no restart and no daemon round-trip needed.
+static DCompTree::ProcTopView load_proctop_view() {
+    DCompTree::ProcTopView v;
+    EngineConfig cfg;
+    const std::wstring ini = cfg.ini_path();
+    auto flag = [&](const wchar_t* key, int def) {
+        return GetPrivateProfileIntW(L"proctop", key, def, ini.c_str()) != 0;
+    };
+    v.fill = flag(L"fill", 1);
+    v.stats = flag(L"stats", 1);
+    v.counts = flag(L"counts", 1);
+    v.rings = flag(L"rings", 1);
+    v.io_chips = flag(L"io_chips", 1);
+    v.table = flag(L"table", 1);
+    v.graphs = flag(L"graphs", 1);
+    v.verdict = flag(L"verdict", 1);
+    v.category = flag(L"category", 1);
+    v.score = flag(L"score", 1);
+    v.cpu = flag(L"cpu", 1);
+    v.mem = flag(L"mem", 1);
+    v.disk = flag(L"disk", 1);
+    v.threads = flag(L"threads", 1);
+    v.handles = flag(L"handles", 1);
+    v.hotspots = flag(L"hotspots", 1);
+    v.cores = flag(L"cores", 1);
+    int row_h = GetPrivateProfileIntW(L"proctop", L"row_h", 30, ini.c_str());
+    v.row_h = std::max(22, std::min(row_h, 48));
+    int table_rows = GetPrivateProfileIntW(L"proctop", L"table_rows", 18, ini.c_str());
+    v.table_rows = std::max(0, std::min(table_rows, 80));
+    int sort_col = GetPrivateProfileIntW(L"proctop", L"sort", 1, ini.c_str());
+    v.sort_col = sort_col >= 1 && sort_col <= 6 ? sort_col : 1;
+    v.sort_dir = GetPrivateProfileIntW(L"proctop", L"sort_dir", 0, ini.c_str()) ? 1 : 0;
+    return v;
+}
+
 static const wchar_t* kEngineMutex = L"Local\\nvdesk-engine";
 static const wchar_t* kExitEvent = L"Local\\nvdesk-engine-exit";
 static const wchar_t* kWindowClass = L"nvdesk_engine_window";
+// Invisible input overlay positioned over the proctop card: the wallpaper band
+// itself is WS_EX_TRANSPARENT, so it can never receive a click.
+static const wchar_t* kInputClass = L"nvdesk_proctop_input";
 static const UINT kMsgCmd = WM_APP + 3;  // pipe cmd marshalled to the main thread
+static const UINT kMsgLayerDirty = WM_APP + 4;  // shell foreground/minimize changed
 static UINT g_msgTaskbarCreated = 0;
 
 enum MediaMode { MEDIA_NONE = 0, MEDIA_VIDEO, MEDIA_IMAGE, MEDIA_DEMO };
@@ -228,7 +279,73 @@ static void demo_painter(ID2D1DeviceContext* ctx, D2D1_SIZE_F size, void* user) 
 }
 
 // ---------------------------------------------------------------------------
+// Show-desktop (Win+D) layer band.
+//
+// On the raised desktop (24H2+) the shell composes its desktop layer *above*
+// normal-band HWNDs, so a bottom-placed wallpaper window vanishes the moment
+// the desktop is shown — while the taskbar, which lives in the topmost band,
+// stays visible. Keep the engine window in the topmost band (directly below the
+// taskbars) whenever no normal application window is up, and drop it back to
+// the bottom band as soon as one returns. Then Win+D shows wallpaper + widgets,
+// and there is no cost while applications are open.
+struct LayerScan {
+    DWORD self_pid = 0;
+    int apps = 0;                 // visible, non-iconic app windows
+    HWND lowest_taskbar = nullptr;  // EnumWindows runs top→bottom: keep the last
+};
+
+BOOL CALLBACK layer_scan_cb(HWND hwnd, LPARAM lp) {
+    auto* scan = reinterpret_cast<LayerScan*>(lp);
+    wchar_t cls[64] = {};
+    GetClassNameW(hwnd, cls, 64);
+    if (!wcscmp(cls, L"Shell_TrayWnd") || !wcscmp(cls, L"Shell_SecondaryTrayWnd")) {
+        scan->lowest_taskbar = hwnd;
+        return TRUE;
+    }
+    if (!IsWindowVisible(hwnd) || IsIconic(hwnd)) return TRUE;
+    LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    // Tool windows are desktop furniture: our cards, tray flyouts, IMEs.
+    if (ex & WS_EX_TOOLWINDOW) return TRUE;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid == scan->self_pid) return TRUE;
+    int cloaked = 0;
+    if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) &&
+        cloaked) {
+        return TRUE;
+    }
+    RECT r{};
+    if (!GetWindowRect(hwnd, &r)) return TRUE;
+    if (r.right - r.left < 160 || r.bottom - r.top < 120) return TRUE;
+    ++scan->apps;
+    return TRUE;
+}
+
+// ---------------------------------------------------------------------------
 // the engine application
+
+/// True when the foreground window is a real app covering a whole monitor
+/// (borderless/fullscreen game). A wallpaper layer above such a window makes
+/// Windows draw the system cursor over the game again.
+static bool foreground_app_is_fullscreen() {
+    HWND fg = GetForegroundWindow();
+    if (!fg || fg == GetDesktopWindow()) return false;
+    wchar_t cls[64] = {};
+    GetClassNameW(fg, cls, 64);
+    static const wchar_t* kSkip[] = {L"Progman", L"WorkerW", L"SHELLDLL_DefView",
+                                     L"nvdesk_engine_window"};
+    for (const wchar_t* skip : kSkip) {
+        if (!wcscmp(cls, skip)) return false;
+    }
+    RECT r{};
+    if (!GetWindowRect(fg, &r)) return false;
+    HMONITOR mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(mon, &mi)) return false;
+    return r.left <= mi.rcMonitor.left + 2 && r.top <= mi.rcMonitor.top + 2 &&
+           r.right >= mi.rcMonitor.right - 2 && r.bottom >= mi.rcMonitor.bottom - 2;
+}
 
 class Engine {
 public:
@@ -248,6 +365,12 @@ public:
         config_ = EngineConfig::load();
         demo_ = demo;
         hidden_ = hidden;
+        {
+            wchar_t flag[8] = {};
+            force_layer_top_ = GetEnvironmentVariableW(L"NVDESK_FORCE_DESKTOP_LAYER", flag, 8) > 0 &&
+                               wcscmp(flag, L"0") != 0;
+            if (force_layer_top_) NV_LOG_WARN(L"NVDESK_FORCE_DESKTOP_LAYER set — band pinned (debug)");
+        }
         if (demo) config_.path.clear();
 
         mutex_ = CreateMutexW(nullptr, TRUE, kEngineMutex);
@@ -261,14 +384,39 @@ public:
         wc.lpfnWndProc = wnd_proc;
         wc.hInstance = hinstance_;
         wc.lpszClassName = kWindowClass;
+        // Without a class cursor Windows shows the "app starting" (arrow +
+        // spinner) cursor whenever the pointer is over the desktop band.
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
         RegisterClassExW(&wc);
 
-        window_ = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, kWindowClass,
-                                  L"nvdesk-engine", WS_POPUP, 0, 0, 100, 100, nullptr,
-                                  nullptr, hinstance_, nullptr);
+        // WS_EX_TRANSPARENT makes the window invisible to hit-testing across
+        // processes, so clicks/right-clicks fall through to the real desktop
+        // (icon view + shell context menu) and the cursor shape comes from the
+        // window underneath instead of being pinned by this band.
+        window_ = CreateWindowExW(
+            WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_LAYERED,
+            kWindowClass, L"nvdesk-engine", WS_POPUP, 0, 0, 100, 100, nullptr, nullptr,
+            hinstance_, nullptr);
         if (!window_) {
             NV_LOG_ERR(L"CreateWindowEx failed win32=%lu", GetLastError());
             return false;
+        }
+        // Input overlay for the dashboard card: alpha 1/255 so it is invisible
+        // but still hit-testable. It is moved onto the card rect every tick.
+        WNDCLASSEXW ic{sizeof(ic)};
+        ic.lpfnWndProc = proctop_input_proc;
+        ic.hInstance = hinstance_;
+        ic.lpszClassName = kInputClass;
+        ic.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        ic.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
+        RegisterClassExW(&ic);
+        input_ = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
+                                 kInputClass, L"", WS_POPUP, 0, 0, 10, 10, nullptr,
+                                 nullptr, hinstance_, nullptr);
+        if (input_) {
+            SetLayeredWindowAttributes(input_, 0, 1, LWA_ALPHA);
+            SetWindowLongPtrW(input_, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
+            ShowWindow(input_, SW_HIDE);
         }
         InitializeCriticalSection(&core_.q_lock);
 
@@ -331,6 +479,8 @@ public:
             pipe_.publish_stats(seed);
         }
         SetTimer(window_, 1, 1000, nullptr);
+        SetTimer(window_, 2, 250, nullptr);  // show-desktop layer band
+        hook_thread_ = CreateThread(nullptr, 0, winevent_entry, nullptr, 0, &hook_thread_id_);
         NV_LOG_INFO(L"engine booted (demo=%d hidden=%d)", demo_ ? 1 : 0, hidden_ ? 1 : 0);
         return true;
     }
@@ -338,6 +488,12 @@ public:
     void shutdown() {
         core_.running.store(false);
         if (window_) KillTimer(window_, 1);
+        if (hook_thread_id_) PostThreadMessageW(hook_thread_id_, WM_QUIT, 0, 0);
+        if (hook_thread_) {
+            WaitForSingleObject(hook_thread_, 1000);
+            CloseHandle(hook_thread_);
+            hook_thread_ = nullptr;
+        }
         pipe_.stop();
         power_.shutdown();
         host_.unmount(window_);
@@ -366,7 +522,7 @@ public:
                 PostMessageW(window_, WM_CLOSE, 0, 0);
                 return;
             case NV_REHOOK:
-                host_.mount(window_);
+                mount_now();
                 return;
             case NV_SET_MEDIA: {
                 std::wstring path = cmd.path;
@@ -449,6 +605,10 @@ public:
             case NV_BOX_ITEM:
             case NV_BOX_COMMIT:
             case NV_BOX_HOVER:
+            case NV_GRAPH_FEED:
+            case NV_PROCTOP_ROW:
+            case NV_PROCTOP_STAT:
+            case NV_PROCTOP_CORES:
                 push(cmd);
                 return;
             default:
@@ -461,20 +621,338 @@ public:
         if (hidden_ == hidden) return;
         hidden_ = hidden;
         if (hidden) {
+            layer_topmost_ = false;
             host_.unmount(window_);
             NV_LOG_INFO(L"desktop unhooked (another mode owns it)");
         } else {
-            host_.mount(window_);
+            mount_now();
         }
+    }
+
+    void mount_now() {
+        host_.mount(window_);
+        // mount() parks the window at HWND_BOTTOM; the band tick re-raises it
+        // if the desktop is currently shown.
+        layer_topmost_ = false;
     }
 
     void on_timer_tick() {
         // 2s-equivalent watchdog (folded into the 1s tick)
         if (!hidden_ && core_.mode.load() != MEDIA_NONE && !host_.is_attached(window_)) {
             NV_LOG_WARN(L"desktop attach lost; remounting");
-            host_.mount(window_);
+            mount_now();
         }
         publish_stats();
+    }
+
+    // --- proctop input overlay ---------------------------------------------
+    // The card itself is painted by the engine (DComp); an invisible layered
+    // window sits exactly on top of it and turns the card into a control:
+    // hover a row, click to select, right-click for the process menu, wheel
+    // to scroll, click a header to sort.
+    static LRESULT CALLBACK proctop_input_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+        switch (msg) {
+            case WM_LBUTTONDOWN: {
+                POINT pt{int(short(LOWORD(lp))), int(short(HIWORD(lp)))};
+                auto* e = reinterpret_cast<Engine*>(GetWindowLongPtrW(h, GWLP_USERDATA));
+                if (e) e->on_proctop_click(pt);
+                return 0;
+            }
+            case WM_MOUSEMOVE: {
+                POINT pt{int(short(LOWORD(lp))), int(short(HIWORD(lp)))};
+                auto* e = reinterpret_cast<Engine*>(GetWindowLongPtrW(h, GWLP_USERDATA));
+                if (e) e->on_proctop_hover(pt);
+                return 0;
+            }
+            case WM_MOUSELEAVE: {
+                auto* e = reinterpret_cast<Engine*>(GetWindowLongPtrW(h, GWLP_USERDATA));
+                if (e) e->on_proctop_hover_leave();
+                return 0;
+            }
+            case WM_RBUTTONUP: {
+                POINT pt{int(short(LOWORD(lp))), int(short(HIWORD(lp)))};
+                auto* e = reinterpret_cast<Engine*>(GetWindowLongPtrW(h, GWLP_USERDATA));
+                if (e) e->on_proctop_menu(pt);
+                return 0;
+            }
+            case WM_MOUSEWHEEL: {
+                POINT pt{GET_X_LPARAM(wp), GET_Y_LPARAM(wp)};
+                ScreenToClient(h, &pt);
+                auto* e = reinterpret_cast<Engine*>(GetWindowLongPtrW(h, GWLP_USERDATA));
+                if (e) e->on_proctop_wheel(pt, GET_WHEEL_DELTA_WPARAM(wp));
+                return 0;
+            }
+            case WM_SETCURSOR: {
+                POINT pt;
+                GetCursorPos(&pt);
+                ScreenToClient(h, &pt);
+                auto* e = reinterpret_cast<Engine*>(GetWindowLongPtrW(h, GWLP_USERDATA));
+                const bool clickable = e && (e->proctop_hit_col(pt) != 0 || e->proctop_hit_row(pt) >= 0);
+                SetCursor(LoadCursorW(nullptr, clickable ? IDC_HAND : IDC_ARROW));
+                return TRUE;
+            }
+            case WM_MOUSEACTIVATE:
+                return MA_NOACTIVATE;
+            case WM_NCHITTEST:
+                return HTCLIENT;
+        }
+        return DefWindowProcW(h, msg, wp, lp);
+    }
+
+    /// Sort column under a client point of the input overlay, 0 = no header.
+    ///
+    /// The overlay window is parked exactly on the card, so its client origin
+    /// IS the card origin — and the hit rects the card publishes are card
+    /// local. They must be compared 1:1. (Adding the card rect again — as an
+    /// earlier version did — shifted every hit test by the card's offset, so
+    /// no click ever landed on a header cell.)
+    int proctop_hit_col(POINT client) {
+        for (const auto& hit : tree_.proctop_header_hits()) {
+            if (hit.kind != 0) continue;
+            if (client.x >= hit.rect.left && client.x < hit.rect.right &&
+                client.y >= hit.rect.top && client.y < hit.rect.bottom) {
+                return hit.col;
+            }
+        }
+        return 0;
+    }
+
+    /// Display row under a client point of the input overlay, -1 = none.
+    int proctop_hit_row(POINT client) {
+        for (const auto& hit : tree_.proctop_header_hits()) {
+            if (hit.kind != 1) continue;
+            if (client.x >= hit.rect.left && client.x < hit.rect.right &&
+                client.y >= hit.rect.top && client.y < hit.rect.bottom) {
+                return hit.row;
+            }
+        }
+        return -1;
+    }
+
+    /// Force a repaint of the proctop card (the pointer state lives in the
+    /// tree; the widget layer only redraws when it is marked dirty).
+    void proctop_invalidate() {
+        core_.text_slot[EngineCore::text_slot_index(NV_WIDGET_PROCTOP)].dirty = true;
+    }
+
+    /// Pointer moved over the card: highlight the row under the cursor.
+    void on_proctop_hover(POINT client) {
+        const int row = proctop_hit_row(client);
+        const int pid = row >= 0 ? tree_.proctop_pid_at(row) : 0;
+        if (pid == tree_.proctop_hover_pid() && row == tree_.proctop_hover_row()) return;
+        tree_.set_proctop_hover(row);
+        proctop_invalidate();
+        // Ask for WM_MOUSELEAVE so the highlight clears when the pointer
+        // leaves the card.
+        TRACKMOUSEEVENT tme{sizeof(TRACKMOUSEEVENT), TME_LEAVE, input_, 0};
+        TrackMouseEvent(&tme);
+    }
+
+    void on_proctop_hover_leave() {
+        if (tree_.proctop_hover_pid() == 0 && tree_.proctop_hover_row() < 0) return;
+        tree_.set_proctop_hover(-1);
+        proctop_invalidate();
+    }
+
+    /// Left click: a row selects (or deselects) the process, a header cell
+    /// cycles the sort column.
+    void on_proctop_click(POINT client) {
+        const int row = proctop_hit_row(client);
+        if (row >= 0) {
+            const int pid = tree_.proctop_pid_at(row);
+            if (pid > 0) {
+                // Clicking the selected row again clears the selection.
+                const bool same = pid == tree_.proctop_selected_pid();
+                tree_.set_proctop_selected(same ? -1 : row);
+                tree_.set_proctop_selected_pid(same ? 0 : pid);
+                proctop_invalidate();
+            }
+            return;
+        }
+        const int col = proctop_hit_col(client);
+        if (!col) return;
+        auto view = load_proctop_view();
+        if (view.sort_col == col) {
+            view.sort_dir = view.sort_dir ? 0 : 1;
+        } else {
+            view.sort_col = col;
+            view.sort_dir = 0;
+        }
+        EngineConfig cfg;
+        const std::wstring ini = cfg.ini_path();
+        wchar_t buf[8];
+        swprintf_s(buf, L"%d", view.sort_col);
+        WritePrivateProfileStringW(L"proctop", L"sort", buf, ini.c_str());
+        swprintf_s(buf, L"%d", view.sort_dir);
+        WritePrivateProfileStringW(L"proctop", L"sort_dir", buf, ini.c_str());
+        tree_.set_proctop_view(view);
+        proctop_invalidate();
+    }
+
+    /// Wheel over the table scrolls the ranking (the daemon ships far more
+    /// rows than the card can show).
+    void on_proctop_wheel(POINT client, int delta) {
+        const RECT card = tree_.proctop_card_rect();
+        const int w = card.right - card.left;
+        const int h = card.bottom - card.top;
+        if (client.x < 0 || client.y < 0 || client.x >= w || client.y >= h) return;
+        const int step = delta > 0 ? -3 : 3;
+        const int total = tree_.proctop_row_count();
+        int scroll = tree_.proctop_scroll() + step;
+        scroll = std::max(0, std::min(scroll, std::max(0, total - 1)));
+        if (scroll == tree_.proctop_scroll()) return;
+        tree_.set_proctop_scroll(scroll);
+        proctop_invalidate();
+    }
+
+    /// Right click on a row: the process menu (end task / open location /
+    /// copy name / copy PID).
+    void on_proctop_menu(POINT client) {
+        const int row = proctop_hit_row(client);
+        if (row < 0) return;
+        const DCompTree::ProcTopRow* r = tree_.proctop_display_row(row);
+        if (!r) return;
+        const std::wstring name = r->name;
+        const std::wstring path = r->image_path;
+        const int pid = r->pid;
+
+        HMENU menu = CreatePopupMenu();
+        if (!menu) return;
+        const bool can_kill = pid > 0;
+        const bool can_reveal = !path.empty();
+        AppendMenuW(menu, MF_STRING | (can_kill ? 0 : MF_GRAYED), kMenuKill,
+                    L"结束任务\tEnd task");
+        AppendMenuW(menu, MF_STRING | (can_reveal ? 0 : MF_GRAYED), kMenuReveal,
+                    L"打开文件位置\tOpen file location");
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING, kMenuCopyName, L"复制进程名\tCopy name");
+        AppendMenuW(menu, MF_STRING, kMenuCopyPid, L"复制 PID\tCopy PID");
+        POINT screen{client.x, client.y};
+        ClientToScreen(input_, &screen);
+        const UINT cmd = TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD,
+                                        screen.x, screen.y, 0, input_, nullptr);
+        DestroyMenu(menu);
+        PostMessageW(input_, WM_NULL, 0, 0);
+        switch (cmd) {
+            case kMenuKill:
+                if (can_kill) terminate_process(pid);
+                break;
+            case kMenuReveal:
+                if (can_reveal) reveal_in_explorer(path);
+                break;
+            case kMenuCopyName:
+                copy_to_clipboard(name);
+                break;
+            case kMenuCopyPid: {
+                wchar_t buf[32];
+                swprintf_s(buf, L"%d", pid);
+                copy_to_clipboard(buf);
+                break;
+            }
+            default:
+                break;
+        }
+    }
+
+    /// End a process the user picked in the card. The engine runs as the same
+    /// user, so PROCESS_TERMINATE on the target is enough.
+    static void terminate_process(int pid) {
+        HANDLE h = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE,
+                                DWORD(pid));
+        if (!h) {
+            NV_LOG_WARN(L"proctop: cannot open pid %d (win32=%lu)", pid, GetLastError());
+            return;
+        }
+        const BOOL ok = TerminateProcess(h, 0);
+        NV_LOG_INFO(L"proctop: terminate pid %d -> %d", pid, ok ? 1 : 0);
+        CloseHandle(h);
+    }
+
+    /// Open Explorer with the image file selected.
+    static void reveal_in_explorer(const std::wstring& path) {
+        std::wstring args = L"/select,\"" + path + L"\"";
+        ShellExecuteW(nullptr, L"open", L"explorer.exe", args.c_str(), nullptr, SW_SHOWNORMAL);
+    }
+
+    void copy_to_clipboard(const std::wstring& text) {
+        if (!OpenClipboard(input_)) return;
+        EmptyClipboard();
+        const size_t bytes = (text.size() + 1) * sizeof(wchar_t);
+        HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+        if (mem) {
+            void* dst = GlobalLock(mem);
+            if (dst) {
+                memcpy(dst, text.c_str(), bytes);
+                GlobalUnlock(mem);
+                if (!SetClipboardData(CF_UNICODETEXT, mem)) GlobalFree(mem);
+            } else {
+                GlobalFree(mem);
+            }
+        }
+        CloseClipboard();
+    }
+
+    /// Park the invisible input overlay exactly on the card, or hide it while
+    /// the wallpaper is invisible / a fullscreen game owns the foreground.
+    void sync_input_window() {
+        if (!input_) return;
+        const int slot = EngineCore::text_slot_index(NV_WIDGET_PROCTOP);
+        const RECT r = tree_.proctop_card_rect();
+        const bool show = !hidden_ && window_ && IsWindowVisible(window_) &&
+                          !foreground_app_is_fullscreen() &&
+                          core_.text_slot[slot].enabled && tree_.proctop_card_visible() &&
+                          r.right > r.left && r.bottom > r.top;
+        if (!show) {
+            ShowWindow(input_, SW_HIDE);
+            return;
+        }
+        POINT tl{r.left, r.top};
+        ClientToScreen(window_, &tl);
+        SetWindowPos(input_, window_, tl.x, tl.y, r.right - r.left, r.bottom - r.top,
+                     SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    }
+
+    /// Show-desktop band tick (250ms): see the LayerScan comment above.
+    void on_layer_tick() {
+        sync_input_window();
+        if (!window_ || hidden_ || host_.topology() != NV_TOPOLOGY_LAYERED) return;
+        // A fullscreen game (borderless) must never have our window above it:
+        // a topmost wallpaper layer makes Windows show the system cursor over
+        // the game again and steals clicks. Drop out of the topmost band and
+        // stay at the bottom for as long as the game owns the foreground.
+        if (foreground_app_is_fullscreen()) {
+            if (layer_topmost_) {
+                layer_topmost_ = false;
+                SetWindowPos(window_, HWND_NOTOPMOST, 0, 0, 0, 0,
+                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                SetWindowPos(window_, HWND_BOTTOM, 0, 0, 0, 0,
+                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                NV_LOG_INFO(L"fullscreen app in foreground; leaving topmost band");
+            }
+            return;
+        }
+        LayerScan scan;
+        scan.self_pid = GetCurrentProcessId();
+        EnumWindows(layer_scan_cb, reinterpret_cast<LPARAM>(&scan));
+        bool top = force_layer_top_ || scan.apps == 0;
+        if (top == layer_topmost_) return;
+        layer_topmost_ = top;
+        if (top) {
+            SetWindowPos(window_, HWND_TOPMOST, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            // The taskbars are topmost too: stay directly under the lowest one
+            // instead of covering it.
+            if (scan.lowest_taskbar) {
+                SetWindowPos(window_, scan.lowest_taskbar, 0, 0, 0, 0,
+                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+        } else {
+            SetWindowPos(window_, HWND_NOTOPMOST, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            SetWindowPos(window_, HWND_BOTTOM, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+        NV_LOG_INFO(L"layer band -> %s (apps=%d)", top ? L"topmost" : L"bottom", scan.apps);
     }
 
 private:
@@ -492,6 +970,31 @@ private:
             WaitForSingleObject(e->exit_watch_, INFINITE);
             PostMessageW(e->window_, WM_CLOSE, 0, 0);
         }
+        return 0;
+    }
+
+    // Out-of-context shell events: a foreground / restore change flips the
+    // layer band immediately, so restoring an app never waits for the 250ms
+    // poll — a topmost wallpaper window would otherwise flash over it while
+    // the restore animation runs. (Not a LL hook: see v0.3.1 in the ADR.)
+    static void CALLBACK winevent_proc(HWINEVENTHOOK, DWORD event, HWND, LONG object,
+                                       LONG child, DWORD, DWORD) {
+        if (object != OBJID_WINDOW || child != 0) return;
+        if (event != EVENT_SYSTEM_FOREGROUND && event != EVENT_SYSTEM_MINIMIZEEND) return;
+        HWND w = instance().window_;
+        if (w) PostMessageW(w, kMsgLayerDirty, 0, 0);
+    }
+
+    static DWORD WINAPI winevent_entry(LPVOID) {
+        HWINEVENTHOOK hook =
+            SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, nullptr,
+                            winevent_proc, 0, 0, WINEVENT_OUTOFCONTEXT);
+        MSG msg;
+        while (GetMessageW(&msg, nullptr, 0, 0)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        if (hook) UnhookWinEvent(hook);
         return 0;
     }
 
@@ -559,6 +1062,102 @@ private:
                 auto& slot = core_.text_slot[idx];
                 slot.content = cmd.path;
                 slot.dirty = true;
+                return;
+            }
+            case NV_GRAPH_FEED: {
+                // a[0] = series (0 CPU, 1 MEM, 2 GPU, 3 DSK), a[1] = point
+                // count, a[2] = severity; path[] = 0..1000 heights.
+                int count = cmd.a[1];
+                if (count < 0) count = 0;
+                if (count > 256) count = 256;
+                float pts[256];
+                for (int i = 0; i < count; ++i) {
+                    uint32_t v = cmd.path[i] > 1000 ? 1000u : cmd.path[i];
+                    pts[i] = float(v) / 1000.f;
+                }
+                tree_.set_proctop_graph(cmd.a[0], pts, count, cmd.a[2]);
+                // The chart history grows every tick even when the rounded
+                // table text is unchanged, so repaint the card explicitly.
+                core_.text_slot[EngineCore::text_slot_index(NV_WIDGET_PROCTOP)].dirty = true;
+                return;
+            }
+            case NV_PROCTOP_ROW: {
+                // Taskinformer-style ranking row: see nvdesk_abi.h.
+                int index = cmd.a[0] & 0xff;
+                int count = (cmd.a[0] >> 8) & 0xff;
+                int category = cmd.a[1] & 0xff;
+                bool hot = ((cmd.a[1] >> 8) & 1) != 0;
+                std::wstring payload;
+                for (int i = 0; i < 2048 && cmd.path[i]; ++i) {
+                    payload.push_back(wchar_t(cmd.path[i]));
+                }
+                // path = "name\tpid\timage_path" (ABI v10). Older daemons sent
+                // the bare name, so a missing tab is not an error.
+                std::wstring name = payload;
+                std::wstring image_path;
+                int pid = 0;
+                const size_t tab1 = payload.find(L'\t');
+                if (tab1 != std::wstring::npos) {
+                    name = payload.substr(0, tab1);
+                    const size_t tab2 = payload.find(L'\t', tab1 + 1);
+                    if (tab2 == std::wstring::npos) {
+                        pid = _wtoi(payload.c_str() + tab1 + 1);
+                    } else {
+                        pid = _wtoi(payload.substr(tab1 + 1, tab2 - tab1 - 1).c_str());
+                        image_path = payload.substr(tab2 + 1);
+                    }
+                }
+                tree_.set_proctop_row_full(index, count, name.c_str(), pid, image_path.c_str(),
+                                          category, hot, float(cmd.a[2]) / 10.f, float(cmd.a[3]),
+                                          float(cmd.rgba), float(cmd.reserved) / 10.f,
+                                          (int)cmd.monitor, (int)cmd.flags);
+                core_.text_slot[EngineCore::text_slot_index(NV_WIDGET_PROCTOP)].dirty = true;
+                return;
+            }
+            case NV_PROCTOP_CORES: {
+                int start = cmd.a[0];
+                int count = cmd.a[1];
+                if (count > 0 && count <= 200 && start >= 0) {
+                    unsigned values[200];
+                    for (int i = 0; i < count; ++i) {
+                        unsigned lo = unsigned(cmd.path[2 * i]);
+                        unsigned hi = unsigned(cmd.path[2 * i + 1]);
+                        values[i] = std::min(lo | (hi << 16), 100u);
+                    }
+                    tree_.set_proctop_cores(start, count, values);
+                } else {
+                    tree_.set_proctop_cores(0, 0, nullptr);
+                }
+                core_.text_slot[EngineCore::text_slot_index(NV_WIDGET_PROCTOP)].dirty = true;
+                return;
+            }
+            case NV_PROCTOP_STAT: {
+                uint32_t w[16] = {};
+                for (int i = 0; i < 16; ++i) {
+                    w[i] = uint32_t(cmd.path[2 * i]) | (uint32_t(cmd.path[2 * i + 1]) << 16);
+                }
+                DCompTree::ProcTopStat st;
+                st.valid = w[0] > 0;
+                st.procs = int(w[0]);
+                st.threads = int(w[1]);
+                st.handles = int(w[2]);
+                st.cpu = float(w[3]) / 10.f;
+                st.mem_used_mb = float(w[4]);
+                st.mem_total_mb = float(w[5]);
+                st.gpu = w[6] == 0xffff ? -1.f : float(w[6]) / 10.f;
+                st.disk_kbps = float(w[7]);
+                st.net_in_kbps = float(w[8]);
+                st.net_out_kbps = float(w[9]);
+                st.levels[0] = int(w[10] & 0xf);
+                st.levels[1] = int((w[10] >> 4) & 0xf);
+                st.levels[2] = int((w[10] >> 8) & 0xf);
+                st.disk_total_mb = w[11];
+                st.disk_free_mb = w[12];
+                st.commit_used_mb = w[13];
+                st.commit_total_mb = w[14];
+                st.uptime_sec = w[15];
+                tree_.set_proctop_stat(st);
+                core_.text_slot[EngineCore::text_slot_index(NV_WIDGET_PROCTOP)].dirty = true;
                 return;
             }
             case NV_LYRIC_FEED:
@@ -739,9 +1338,11 @@ private:
             NV_LOG_ERR(L"MFCreateDXGIDeviceManager failed");
         }
         tree_ready_.store(true);
+        tree_.set_proctop_view(load_proctop_view());
 
         ULONGLONG last_demo_paint = 0;
         ULONGLONG last_clock_minute = (ULONGLONG)-1;
+        ULONGLONG last_proctop_view_check = 0;
         const void* last_image_frame = nullptr;
 
         // Monitor rects in SCREEN coordinates, translated to window-local
@@ -749,16 +1350,32 @@ private:
         // area, whose screen origin is the window's own origin — not the
         // virtual screen's). Used for per-widget display anchoring.
         std::vector<RECT> monitor_rects;
+        std::vector<RECT> work_rects;
+        struct MonCollect {
+            std::vector<RECT>* full;
+            std::vector<RECT>* work;
+        };
         auto refresh_monitors = [&]() {
             monitor_rects.clear();
+            work_rects.clear();
+            MonCollect mc{&monitor_rects, &work_rects};
             EnumDisplayMonitors(
                 nullptr, nullptr,
-                [](HMONITOR, HDC, LPRECT rc, LPARAM lp) -> BOOL {
-                    auto* v = reinterpret_cast<std::vector<RECT>*>(lp);
-                    v->push_back(RECT{rc->left, rc->top, rc->right, rc->bottom});
+                [](HMONITOR mon, HDC, LPRECT rc, LPARAM lp) -> BOOL {
+                    auto* m = reinterpret_cast<MonCollect*>(lp);
+                    m->full->push_back(RECT{rc->left, rc->top, rc->right, rc->bottom});
+                    MONITORINFO mi{};
+                    mi.cbSize = sizeof(mi);
+                    // rcWork excludes the taskbar (and any appbar), so widgets
+                    // can stay inside the usable desktop like taskinformer.
+                    m->work->push_back(GetMonitorInfoW(mon, &mi) ? RECT{mi.rcWork.left,
+                                                                        mi.rcWork.top,
+                                                                        mi.rcWork.right,
+                                                                        mi.rcWork.bottom}
+                                                                  : m->full->back());
                     return TRUE;
                 },
-                reinterpret_cast<LPARAM>(&monitor_rects));
+                reinterpret_cast<LPARAM>(&mc));
         };
         refresh_monitors();
         auto anchor_for = [&](int monitor_id) -> RECT {
@@ -769,6 +1386,16 @@ private:
                 return RECT{0, 0, vw, vh};
             }
             const RECT& mr = monitor_rects[monitor_id - 1];
+            return RECT{mr.left - wr.left, mr.top - wr.top, mr.right - wr.left,
+                        mr.bottom - wr.top};
+        };
+        auto anchor_work_for = [&](int monitor_id) -> RECT {
+            RECT wr{};
+            GetWindowRect(window_, &wr);
+            if (monitor_id <= 0 || monitor_id > (int)work_rects.size()) {
+                return anchor_for(monitor_id);
+            }
+            const RECT& mr = work_rects[monitor_id - 1];
             return RECT{mr.left - wr.left, mr.top - wr.top, mr.right - wr.left,
                         mr.bottom - wr.top};
         };
@@ -811,6 +1438,17 @@ private:
                 core_.boxes_dirty = true;           // force organizer boxes repaint
             }
 
+            // --- live proctop display switches (engine.ini [proctop]) ------
+            ULONGLONG view_now = GetTickCount64();
+            if (view_now - last_proctop_view_check >= 1000) {
+                last_proctop_view_check = view_now;
+                auto view = load_proctop_view();
+                if (view != tree_.proctop_view()) {
+                    tree_.set_proctop_view(view);
+                    core_.text_slot[EngineCore::text_slot_index(NV_WIDGET_PROCTOP)].dirty = true;
+                }
+            }
+
             int mode = core_.mode.load();
 
             uint32_t pause = power_.evaluate();
@@ -824,6 +1462,12 @@ private:
             // shell's own wallpaper. Only a hard pause (power / hidden /
             // manual) stops the loop.
             uint32_t hard_pause = pause & ~static_cast<uint32_t>(NV_PAUSE_NOMEDIA);
+            if (mode == MEDIA_NONE) {
+                // Widget-only overlay: a fullscreen game on the primary must
+                // not blank the widget panel on another monitor. Keep hard
+                // stops (hidden/manual/lock/power) but ignore fullscreen.
+                hard_pause &= ~static_cast<uint32_t>(NV_PAUSE_FULLSCREEN);
+            }
             if (hard_pause) {
                 if (mode == MEDIA_VIDEO && media_.playing()) media_.pause();
                 if (pause_started_ == 0) pause_started_ = GetTickCount64();
@@ -949,7 +1593,11 @@ private:
                     if (slot.content.empty()) {
                         tree_.clear_text_widget(i);
                     } else {
-                        RECT anchor = anchor_for(slot.monitor);
+                        // The dashboard must stay inside the work area: the
+                        // taskbar and Start menu live below it.
+                        bool is_proctop = i == int(NV_WIDGET_PROCTOP) - int(NV_WIDGET_TEXT);
+                        RECT anchor = is_proctop ? anchor_work_for(slot.monitor)
+                                                 : anchor_for(slot.monitor);
                         tree_.draw_text_widget(i, slot.content.c_str(), slot.align,
                                                slot.scale / 1000.0, &anchor);
                     }
@@ -1067,12 +1715,28 @@ private:
         Engine& e = instance();
         if (msg == g_msgTaskbarCreated) {
             // explorer restarted: the WorkerW tree is gone
-            e.host_.mount(e.window_);
+            e.mount_now();
             return 0;
         }
         switch (msg) {
+            case WM_NCHITTEST:
+                // The engine window is the desktop wallpaper band: it must
+                // never take mouse input. Returning HTTRANSPARENT lets the
+                // window below (the real desktop, or the app under the
+                // pointer) provide both the messages and its own cursor, so
+                // I-beam / hand / resize cursors keep working everywhere.
+                return HTTRANSPARENT;
+            case WM_SETCURSOR:
+                // Never pin a cursor here: returning TRUE would force the
+                // arrow for the whole desktop band. Default processing is
+                // correct once hit-testing is transparent.
+                return DefWindowProcW(hwnd, msg, wp, lp);
             case WM_TIMER:
                 if (wp == 1) e.on_timer_tick();
+                else if (wp == 2) e.on_layer_tick();
+                return 0;
+            case kMsgLayerDirty:
+                e.on_layer_tick();
                 return 0;
             case kMsgCmd:
                 if (auto* cmd = reinterpret_cast<NvCmd*>(lp)) {
@@ -1093,7 +1757,7 @@ private:
                 }
                 return TRUE;
             case WM_DISPLAYCHANGE:
-                e.host_.mount(e.window_);
+                e.mount_now();
                 return 0;
             case WM_CLOSE:
                 DestroyWindow(hwnd);
@@ -1113,11 +1777,14 @@ private:
     }
 
     HWND window_ = nullptr;
+    HWND input_ = nullptr;   // invisible click target over the proctop card
     HINSTANCE hinstance_ = GetModuleHandleW(nullptr);
     HANDLE mutex_ = nullptr;
     HANDLE render_thread_ = nullptr;
     HANDLE wait_thread_ = nullptr;
     HANDLE exit_watch_ = nullptr;
+    HANDLE hook_thread_ = nullptr;
+    DWORD hook_thread_id_ = 0;
     bool demo_ = false;
     bool hidden_ = false;
     ULONGLONG pause_started_ = 0;
@@ -1130,6 +1797,11 @@ private:
     // Overlay mode (no media, widget layers only) has already released the
     // media surface and the video swapchain.
     bool overlay_ready_ = false;
+    // Window currently parked in the topmost band (desktop shown, no apps up).
+    bool layer_topmost_ = false;
+    // Debug: NVDESK_FORCE_DESKTOP_LAYER=1 pins the topmost band so the
+    // show-desktop layer can be inspected without emptying the desktop.
+    bool force_layer_top_ = false;
     ULONGLONG last_present_count_ = 0;
     ULONGLONG last_fps_time_ = 0;
     uint32_t fps_ = 0;

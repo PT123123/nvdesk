@@ -8,6 +8,7 @@
 #include <d2d1_1.h>
 #include <d2d1_1helper.h>
 #include <dwrite.h>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -62,6 +63,158 @@ public:
     void draw_text_widget(int slot, const wchar_t* text, int align, double scale,
                           const RECT* anchor);
     void clear_text_widget(int slot);
+    // Proctop history series (0 = CPU, 1 = memory, 2 = GPU, 3 = disk I/O).
+    // Values are 0..1 fractions of the chart height, oldest first; `level` is
+    // the daemon's severity (0 normal, 1 warn, 2 critical) and only recolours
+    // the chart, so thresholds stay in one place. The card painter draws them
+    // as vector area charts under the table.
+    void set_proctop_graph(int series, const float* points, int count, int level);
+    int proctop_graph_rows() const;
+
+    // Live-tweakable display options, reloaded from engine.ini [proctop] once
+    // per second by main.cpp. Every section and column can be switched off
+    // without restarting the engine, so the portrait panel can be tuned in
+    // place while watching the result.
+    struct ProcTopView {
+        bool fill = true;      // stretch the glass card over the whole monitor
+        bool stats = true;     // header strip (counts / rings / I/O chips)
+        bool counts = true;    // process, thread and handle counters
+        bool rings = true;     // CPU / memory / GPU ring gauges
+        bool io_chips = true;  // disk rate chip + network in/out rates
+        bool table = true;     // process ranking table
+        bool graphs = true;    // CPU / MEM / GPU / disk history charts
+        bool verdict = true;   // "整体判断" footer line
+        bool hotspots = true;  // top CPU / memory / disk accent cards
+        bool cores = true;     // per-core CPU load strip
+        int table_rows = 18;   // table row cap (0 = fill all leftover space)
+        bool category = true;  // table columns
+        bool score = true;
+        bool cpu = true;
+        bool mem = true;
+        bool disk = true;
+        bool threads = true;
+        bool handles = true;
+        int row_h = 30;        // table row height in px (22..48)
+        // Click-to-sort state: 1 score, 2 CPU, 3 memory, 4 disk, 5 threads,
+        // 6 handles; sort_dir 0 = descending, 1 = ascending. Persisted by the
+        // input overlay into engine.ini [proctop] sort / sort_dir.
+        int sort_col = 1;
+        int sort_dir = 0;
+        bool operator==(const ProcTopView& o) const {
+            return fill == o.fill && stats == o.stats && counts == o.counts &&
+                   rings == o.rings && io_chips == o.io_chips && table == o.table &&
+                   graphs == o.graphs && verdict == o.verdict && category == o.category &&
+                   score == o.score && cpu == o.cpu && mem == o.mem && disk == o.disk &&
+                   threads == o.threads && handles == o.handles && row_h == o.row_h &&
+                   hotspots == o.hotspots && table_rows == o.table_rows &&
+                   cores == o.cores && sort_col == o.sort_col && sort_dir == o.sort_dir;
+        }
+        bool operator!=(const ProcTopView& o) const { return !(*this == o); }
+    };
+    void set_proctop_view(const ProcTopView& view) { proctop_view_ = view; }
+    const ProcTopView& proctop_view() const { return proctop_view_; }
+
+    // Taskinformer-style ranking rows painted by the card itself: category,
+    // per-metric mini bars and a tinted hot row. One call per row; `count` is
+    // the number of rows in this refresh (0 clears the table).
+    struct ProcTopRow {
+        std::wstring name;
+        // Full image path (may be empty when the daemon could not resolve it).
+        // The card shows it in the detail footer and the input overlay uses it
+        // for "打开文件位置".
+        std::wstring image_path;
+        int pid = 0;       // OS process id (0 = unknown)
+        int category = 0;   // 0 user, 1 service, 2 desktop, 3 kernel, 4 compressed
+        bool hot = false;
+        float cpu = 0.f;    // percent
+        float mem_mb = 0.f;
+        float disk_kbps = 0.f;
+        float score = 0.f;
+        int threads = 0;    // OS thread count of that image
+        int handles = 0;    // handle count of that image
+    };
+    void set_proctop_row(int index, int count, const wchar_t* name, int category, bool hot,
+                         float cpu, float mem_mb, float disk_kbps, float score, int threads,
+                         int handles);
+    void set_proctop_row_full(int index, int count, const wchar_t* name, int pid,
+                              const wchar_t* image_path, int category, bool hot, float cpu,
+                              float mem_mb, float disk_kbps, float score, int threads,
+                              int handles);
+    int proctop_row_count() const { return int(proctop_rows_.size()); }
+
+    // Pointer interaction state (driven by the invisible input overlay).
+    // The selection is remembered by PID, not by row index: the daemon
+    // re-sorts the rows on every refresh, so an index would silently jump to
+    // another process. `row` is the DISPLAY index (0-based, in the current
+    // sort order) the hit rects carry.
+    void set_proctop_hover(int row);
+    void set_proctop_selected(int row);
+    void set_proctop_hover_pid(int pid) { proctop_hover_pid_ = pid; }
+    void set_proctop_selected_pid(int pid) { proctop_selected_pid_ = pid; }
+    int proctop_hover_pid() const { return proctop_hover_pid_; }
+    int proctop_selected_pid() const { return proctop_selected_pid_; }
+    int proctop_hover_row() const { return proctop_hover_row_; }
+    int proctop_selected_row() const { return proctop_selected_row_; }
+    void set_proctop_scroll(int rows) { proctop_scroll_ = std::max(0, rows); }
+    int proctop_scroll() const { return proctop_scroll_; }
+    /// PID behind a display index (after sorting), 0 when unknown.
+    int proctop_pid_at(int display_index) const;
+    /// Row behind a display index (after sorting), nullptr when out of range.
+    /// Published after each paint so the overlay can act on the row the user
+    /// actually sees.
+    const ProcTopRow* proctop_display_row(int display_index) const;
+
+    // Header strip numbers; when valid the card paints icons + ring gauges
+    // instead of the old text summary lines.
+    struct ProcTopStat {
+        bool valid = false;
+        int procs = 0;
+        int threads = 0;
+        int handles = 0;
+        float cpu = 0.f;         // percent
+        float mem_used_mb = 0.f;
+        float mem_total_mb = 0.f;
+        float gpu = -1.f;        // percent, negative = unavailable
+        float disk_kbps = 0.f;
+        float net_in_kbps = 0.f;
+        float net_out_kbps = 0.f;
+        int levels[3] = {0, 0, 0};
+        // Extra system metrics (system drive capacity, commit charge, uptime).
+        // Zero when the daemon predates them.
+        unsigned disk_total_mb = 0;
+        unsigned disk_free_mb = 0;
+        unsigned commit_used_mb = 0;
+        unsigned commit_total_mb = 0;
+        unsigned uptime_sec = 0;
+    };
+    void set_proctop_stat(const ProcTopStat& stat) { proctop_stat_ = stat; }
+    const ProcTopStat& proctop_stat() const { return proctop_stat_; }
+    /// Per-core CPU load in percent (0..100), painted as a compact bar strip.
+    void set_proctop_cores(int start, int count, const unsigned* percent);
+    int proctop_core_count() const { return int(proctop_cores_.size()); }
+
+    /// Pointer interaction state of the proctop table (hover / selection /
+    /// scroll). PIDs identify the row across refreshes; the row indices are
+    /// the display indices used when the state was set.
+    struct ProcTopPointer {
+        int hover_row = -1;
+        int selected_row = -1;
+        int hover_pid = 0;
+        int selected_pid = 0;
+        int scroll = 0;
+    };
+
+    /// Clickable table cells (card-local rect + what they mean), published
+    /// after every paint for the invisible input overlay.
+    struct ProcTopHit {
+        RECT rect;
+        int col;   // header column id (1 score, 2 CPU, 3 memory, 4 disk, 5 threads, 6 handles)
+        int kind;  // 0 = header cell, 1 = table row
+        int row;   // display row index (kind == 1)
+    };
+    std::vector<ProcTopHit> proctop_header_hits() const;
+    RECT proctop_card_rect() const;
+    bool proctop_card_visible() const;
 
     // --- organizer boxes ----------------------------------------------------
     // One translucent titled panel per desktop category (Fences-like). The
@@ -149,6 +302,30 @@ private:
     TextLayer lyric_;
     TextLayer lyric_next_;
     TextLayer text_slots_[NVDESK_TEXT_SLOT_COUNT];  // kind 2..N → slot index
+    // proctop chart history (0..1 fractions), filled by NV_GRAPH_FEED
+    std::vector<float> proctop_graph_[4];
+    int proctop_level_[4] = {0, 0, 0, 0};
+    std::vector<ProcTopRow> proctop_rows_;
+    ProcTopStat proctop_stat_;
+    std::vector<unsigned> proctop_cores_;
+    std::vector<ProcTopHit> proctop_hits_;
+    std::vector<ProcTopHit> proctop_hits_pub_;
+    // Display order of the ranking rows (indices into proctop_rows_), published
+    // with the hit rects so the overlay can map a click back to its row.
+    std::vector<int> proctop_display_;
+    std::vector<int> proctop_display_pub_;
+    RECT proctop_card_rect_{};
+    RECT proctop_card_pub_{};
+    bool proctop_card_shown_ = false;
+    int proctop_hover_row_ = -1;
+    int proctop_selected_row_ = -1;
+    int proctop_hover_pid_ = 0;
+    int proctop_selected_pid_ = 0;
+    int proctop_scroll_ = 0;
+    // Snapshot handed to the card painter (pointer state + scroll).
+    ProcTopPointer proctop_pointer_;
+    mutable std::mutex proctop_ui_mutex_;
+    ProcTopView proctop_view_;
 
     // organizer boxes: one TextLayer per panel (generic surface + visual),
     // kept as a vector sized to the live box count

@@ -1,0 +1,30 @@
+{
+  "preset": "rain_glass",
+  "title": "Rain Glass",
+  "base": "rain_window",
+  "credit": "NeoWall examples/shaders/rain_window.glsl, (c) NeoWall contributors, MIT",
+  "layers": [
+    {
+      "effect": "gradient",
+      "opacity": 0.12,
+      "params": {
+        "top": [0.04, 0.06, 0.12],
+        "bottom": [0.01, 0.01, 0.04]
+      }
+    },
+    {
+      "effect": "grain",
+      "opacity": 0.35,
+      "params": {
+        "amount": 0.015
+      }
+    },
+    {
+      "effect": "vignette",
+      "opacity": 0.55,
+      "params": {
+        "strength": 0.4
+      }
+    }
+  ]
+}

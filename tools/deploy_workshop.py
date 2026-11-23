@@ -49,6 +49,7 @@ ROOT = os.path.dirname(HERE)
 CARGO_TOML = os.path.join(ROOT, "crates", "aura-core", "Cargo.toml")
 BINARY = os.path.join(ROOT, "target", "release", "nvdesk.exe")
 UI_BINARY = os.path.join(ROOT, "target", "release", "nvdesk-ui.exe")
+ENGINE_BINARY = os.path.join(ROOT, "build", "Release", "wallpaper-engine.exe")
 
 WORKSHOP = r"C:\workshop"
 APP_NAME = "aura"
@@ -192,10 +193,17 @@ def main() -> None:
     shutil.copy2(BINARY, dest_exe)
     dest_ui_exe = os.path.join(target, "nvdesk-ui.exe")
     shutil.copy2(UI_BINARY, dest_ui_exe)
+    dest_engine = os.path.join(target, "wallpaper-engine.exe")
+    if os.path.isfile(ENGINE_BINARY):
+        shutil.copy2(ENGINE_BINARY, dest_engine)
+    else:
+        print(f"[warn] 引擎产物不存在：{ENGINE_BINARY}；桌面组件将无法叠加")
 
     print("[done] deploy-workshop 完成:")
     print(f"  {dest_exe}")
     print(f"  {dest_ui_exe}")
+    if os.path.isfile(dest_engine):
+        print(f"  {dest_engine}")
 
     # 自检 1：构建产物是否比 Cargo.toml 新（防止「根本没重新构建」）
     if os.path.getmtime(BINARY) < os.path.getmtime(CARGO_TOML):

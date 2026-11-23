@@ -1,0 +1,29 @@
+{
+  "preset": "ir_thermal_091",
+  "title": "IR Thermal 091",
+  "base": "star_next",
+  "layers": [
+    {
+      "effect": "gradient",
+      "opacity": 0.40,
+      "params": {
+        "top": [1.00, 0.68, 0.10],
+        "bottom": [0.20, 0.05, 0.05]
+      }
+    },
+    {
+      "effect": "grain",
+      "opacity": 0.40,
+      "params": {
+        "amount": 0.010
+      }
+    },
+    {
+      "effect": "vignette",
+      "opacity": 0.80,
+      "params": {
+        "strength": 0.35
+      }
+    }
+  ]
+}

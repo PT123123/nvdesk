@@ -675,7 +675,7 @@ fn create_notify_icon_data(hwnd: HWND, hinstance: HINSTANCE) -> NOTIFYICONDATAW 
 
 /// nvdesk product milestone, shown on the tray tooltip (the crate version
 /// still tracks the upstream Aura release it fused from).
-pub const NVDESK_PRODUCT_VERSION: &str = "0.7";
+pub const NVDESK_PRODUCT_VERSION: &str = "0.9";
 
 /// The tray message window, published once created. The engine forwards
 /// desktop right-clicks here (same WM_TRAYICON protocol as the icon).

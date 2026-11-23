@@ -269,13 +269,17 @@ impl LinuxDesktopRuntime {
         config: ShaderConfig,
         events: UnboundedSender<RendererEvent>,
     ) -> Result<u64> {
-        let assets = precompiled::shader_assets(&config.name).ok_or_else(|| {
-            anyhow!(
-                "configured shader \"{}\" is unavailable; generated shaders: {}",
-                config.name,
-                precompiled::shader_names().join(", ")
-            )
-        })?;
+        let assets = precompiled::shader_assets(&config.name)
+            .or_else(|| precompiled::scene_assets(&config.name))
+            .ok_or_else(|| {
+                let mut available = precompiled::shader_names();
+                available.extend(precompiled::scene_names());
+                anyhow!(
+                    "configured shader or scene \"{}\" is unavailable; generated shaders and scenes: {}",
+                    config.name,
+                    available.join(", ")
+                )
+            })?;
         let (vertex_uri, fragment_uri) = materialize_plasma_assets(assets)?;
         let phase_start_unix_ms = unix_time_ms();
         let shader = ShaderSnapshot {

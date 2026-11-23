@@ -1,0 +1,30 @@
+{
+  "preset": "moon_tide",
+  "title": "Moon Tide",
+  "base": "moon_ocean",
+  "credit": "NeoWall examples/shaders/moon_ocean.glsl, (c) afl_ext, MIT",
+  "layers": [
+    {
+      "effect": "gradient",
+      "opacity": 0.18,
+      "params": {
+        "top": [0.02, 0.05, 0.12],
+        "bottom": [0.0, 0.01, 0.03]
+      }
+    },
+    {
+      "effect": "grain",
+      "opacity": 0.4,
+      "params": {
+        "amount": 0.015
+      }
+    },
+    {
+      "effect": "vignette",
+      "opacity": 0.5,
+      "params": {
+        "strength": 0.35
+      }
+    }
+  ]
+}

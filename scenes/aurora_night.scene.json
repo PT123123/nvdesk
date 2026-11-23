@@ -1,0 +1,30 @@
+{
+  "preset": "aurora_night",
+  "title": "Aurora Night",
+  "base": "living_aurora",
+  "credit": "NeoWall examples/shaders/living_aurora.glsl, (c) NeoWall contributors, MIT",
+  "layers": [
+    {
+      "effect": "gradient",
+      "opacity": 0.2,
+      "params": {
+        "top": [0.02, 0.03, 0.09],
+        "bottom": [0.0, 0.01, 0.02]
+      }
+    },
+    {
+      "effect": "grain",
+      "opacity": 0.4,
+      "params": {
+        "amount": 0.018
+      }
+    },
+    {
+      "effect": "vignette",
+      "opacity": 0.45,
+      "params": {
+        "strength": 0.3
+      }
+    }
+  ]
+}

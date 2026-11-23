@@ -1,0 +1,29 @@
+{
+  "preset": "mono_dither",
+  "title": "Mono Dither",
+  "base": "dither_asci_1",
+  "layers": [
+    {
+      "effect": "gradient",
+      "opacity": 0.22,
+      "params": {
+        "top": [0.06, 0.16, 0.24],
+        "bottom": [0.0, 0.01, 0.03]
+      }
+    },
+    {
+      "effect": "grain",
+      "opacity": 0.4,
+      "params": {
+        "amount": 0.02
+      }
+    },
+    {
+      "effect": "vignette",
+      "opacity": 0.9,
+      "params": {
+        "strength": 0.7
+      }
+    }
+  ]
+}

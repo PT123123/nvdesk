@@ -618,6 +618,9 @@ export component AuraWindow inherits Window {
     in-out property <int> updater-interval-secs: 21600;
     in-out property <string> feed-url: "";
     in-out property <string> shader-name: "";
+    in property <[string]> shader-preset-labels: [];
+    in property <[string]> shader-preset-ids: [];
+    in-out property <int> shader-preset-index: 0;
     in-out property <int> shader-fps: 60;
     in-out property <int> shader-resolution: 100;
     in-out property <bool> shader-mouse-enabled: false;
@@ -628,6 +631,19 @@ export component AuraWindow inherits Window {
     in-out property <string> video-path: "";
     in-out property <bool> video-muted: true;
     in-out property <int> video-volume: 300;
+    // Video playlist: a local folder of clips and/or an online source.
+    in-out property <bool> video-source-dir-enabled: false;
+    in-out property <string> video-source-dir: "";
+    in-out property <bool> video-source-dir-recursive: true;
+    in-out property <bool> video-source-pixabay-enabled: false;
+    in-out property <string> video-source-pixabay-query: "";
+    in-out property <string> video-source-pixabay-category: "";
+    in-out property <int> video-source-pixabay-type-index: 0;
+    in-out property <bool> video-source-pixabay-nsfw: false;
+    in-out property <int> video-source-pixabay-min-width: 1920;
+    in-out property <int> video-source-pixabay-max-items: 20;
+    in-out property <string> video-source-pixabay-api-key: "";
+    in-out property <int> video-rotate-min: 0;
     in-out property <bool> lyrics-enabled: false;
     in-out property <int> lyrics-offset-ms: 0;
     in-out property <int> lyrics-align-index: 0;
@@ -664,6 +680,7 @@ export component AuraWindow inherits Window {
     callback group-include-changed(int, string);
     callback group-enabled-changed(int, bool);
     callback clear-drag-overrides();
+    callback shader-preset-selected(int);
     in-out property <bool> note-enabled: false;
     in-out property <string> note-text: "";
     in-out property <int> note-align-index: 1;
@@ -1796,6 +1813,18 @@ export component AuraWindow inherits Window {
                                     spacing: 8px;
                                     HorizontalBox {
                                         spacing: 8px;
+                                        Text { text: "预设"; color: #e0e0e0; vertical-alignment: center; }
+                                        ComboBox {
+                                            model: root.shader-preset-labels;
+                                            current-index: root.shader-preset-index;
+                                            selected => {
+                                                root.shader-preset-index = self.current-index;
+                                                root.shader-preset-selected(self.current-index);
+                                            }
+                                        }
+                                    }
+                                    HorizontalBox {
+                                        spacing: 8px;
                                         Text { text: "名称"; color: #e0e0e0; vertical-alignment: center; }
                                         LineEdit { text: root.shader-name; edited => { root.shader-name = self.text; } }
                                     }
@@ -2133,6 +2162,131 @@ export component AuraWindow inherits Window {
                                     }
                                     Text {
                                         text: "支持 mp4/mkv/webm/gif/jpg/png。引擎把画面压在桌面图标下方：游戏全屏/锁屏/熄屏时自动暂停。不支持 HTML/JS 网页壁纸（本项目不含浏览器内核）。HEVC/AV1 需要系统的商店视频扩展。";
+                                        color: #8a8a8a;
+                                        font-size: 11px;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
+
+                            GroupBox {
+                                title: "视频壁纸来源（可选，配置后接管上面的“媒体文件”，可循环轮播）";
+                                VerticalBox {
+                                    spacing: 8px;
+
+                                    HorizontalBox {
+                                        spacing: 8px;
+                                        CheckBox {
+                                            text: "本地文件夹";
+                                            checked: root.video-source-dir-enabled;
+                                            toggled => { root.video-source-dir-enabled = self.checked; }
+                                        }
+                                        Text { text: "目录"; color: #e0e0e0; vertical-alignment: center; }
+                                        LineEdit {
+                                            width: 320px;
+                                            enabled: root.video-source-dir-enabled;
+                                            text: root.video-source-dir;
+                                            placeholder-text: "C:/Videos/Wallpapers";
+                                            edited => { root.video-source-dir = self.text; }
+                                        }
+                                        CheckBox {
+                                            text: "含子目录";
+                                            enabled: root.video-source-dir-enabled;
+                                            checked: root.video-source-dir-recursive;
+                                            toggled => { root.video-source-dir-recursive = self.checked; }
+                                        }
+                                    }
+
+                                    HorizontalBox {
+                                        spacing: 8px;
+                                        CheckBox {
+                                            text: "在线视频源 Pixabay";
+                                            checked: root.video-source-pixabay-enabled;
+                                            toggled => { root.video-source-pixabay-enabled = self.checked; }
+                                        }
+                                        Text { text: "关键词"; color: #e0e0e0; vertical-alignment: center; }
+                                        LineEdit {
+                                            width: 200px;
+                                            enabled: root.video-source-pixabay-enabled;
+                                            text: root.video-source-pixabay-query;
+                                            placeholder-text: "nature（留空=全部）";
+                                            edited => { root.video-source-pixabay-query = self.text; }
+                                        }
+                                        Text { text: "分类"; color: #e0e0e0; vertical-alignment: center; }
+                                        LineEdit {
+                                            width: 140px;
+                                            enabled: root.video-source-pixabay-enabled;
+                                            text: root.video-source-pixabay-category;
+                                            placeholder-text: "backgrounds";
+                                            edited => { root.video-source-pixabay-category = self.text; }
+                                        }
+                                    }
+
+                                    HorizontalBox {
+                                        spacing: 8px;
+                                        Text { text: "类型"; color: #e0e0e0; vertical-alignment: center; }
+                                        ComboBox {
+                                            enabled: root.video-source-pixabay-enabled;
+                                            model: ["全部 all", "实拍 film", "动画 animation"];
+                                            current-index: root.video-source-pixabay-type-index;
+                                            selected => { root.video-source-pixabay-type-index = self.current-index; }
+                                        }
+                                        Text { text: "最小宽度"; color: #e0e0e0; vertical-alignment: center; }
+                                        SpinBox {
+                                            enabled: root.video-source-pixabay-enabled;
+                                            minimum: 0;
+                                            maximum: 7680;
+                                            step-size: 128;
+                                            value: root.video-source-pixabay-min-width;
+                                            edited => { root.video-source-pixabay-min-width = round(self.value); }
+                                        }
+                                        Text { text: "数量"; color: #e0e0e0; vertical-alignment: center; }
+                                        SpinBox {
+                                            enabled: root.video-source-pixabay-enabled;
+                                            minimum: 1;
+                                            maximum: 100;
+                                            value: root.video-source-pixabay-max-items;
+                                            edited => { root.video-source-pixabay-max-items = round(self.value); }
+                                        }
+                                    }
+
+                                    HorizontalBox {
+                                        spacing: 8px;
+                                        Text { text: "API Key"; color: #e0e0e0; vertical-alignment: center; }
+                                        LineEdit {
+                                            width: 320px;
+                                            enabled: root.video-source-pixabay-enabled;
+                                            text: root.video-source-pixabay-api-key;
+                                            placeholder-text: "pixabay.com/api/docs 免费申请";
+                                            edited => { root.video-source-pixabay-api-key = self.text; }
+                                        }
+                                        CheckBox {
+                                            text: "NSFW 成人内容";
+                                            enabled: root.video-source-pixabay-enabled;
+                                            checked: root.video-source-pixabay-nsfw;
+                                            toggled => { root.video-source-pixabay-nsfw = self.checked; }
+                                        }
+                                    }
+
+                                    HorizontalBox {
+                                        spacing: 8px;
+                                        Text { text: "轮播间隔（分钟）"; color: #e0e0e0; vertical-alignment: center; }
+                                        SpinBox {
+                                            minimum: 0;
+                                            maximum: 1440;
+                                            value: root.video-rotate-min;
+                                            edited => { root.video-rotate-min = round(self.value); }
+                                        }
+                                        Text {
+                                            text: "0 = 不自动切换";
+                                            color: #8a8a8a;
+                                            font-size: 11px;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+
+                                    Text {
+                                        text: "在线源的视频会下载到本地缓存后再播放（引擎只播本地文件）。NSFW 开关对应 Pixabay 的 SafeSearch，关闭即不过滤年龄；默认关闭。";
                                         color: #8a8a8a;
                                         font-size: 11px;
                                         wrap: word-wrap;

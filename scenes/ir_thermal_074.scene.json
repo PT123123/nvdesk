@@ -1,0 +1,29 @@
+{
+  "preset": "ir_thermal_074",
+  "title": "IR Thermal 074",
+  "base": "circadian_sky",
+  "layers": [
+    {
+      "effect": "gradient",
+      "opacity": 0.31,
+      "params": {
+        "top": [0.75, 0.35, 1.00],
+        "bottom": [0.08, 0.02, 0.20]
+      }
+    },
+    {
+      "effect": "grain",
+      "opacity": 0.40,
+      "params": {
+        "amount": 0.022
+      }
+    },
+    {
+      "effect": "vignette",
+      "opacity": 0.80,
+      "params": {
+        "strength": 0.39
+      }
+    }
+  ]
+}

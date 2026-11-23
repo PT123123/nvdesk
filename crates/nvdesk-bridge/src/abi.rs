@@ -1,7 +1,7 @@
 //! Byte-exact mirror of engine/src/nvdesk_abi.h — keep the two files in sync
 //! (CI should diff them; the const asserts below catch drift at compile time).
 
-pub const NVDESK_ABI_VERSION: u32 = 8;
+pub const NVDESK_ABI_VERSION: u32 = 10;
 
 pub const NV_SET_MEDIA: u32 = 1;
 pub const NV_PAUSE: u32 = 2;
@@ -20,6 +20,24 @@ pub const NV_BOX_META: u32 = 14;
 pub const NV_BOX_ITEM: u32 = 15;
 pub const NV_BOX_COMMIT: u32 = 16;
 pub const NV_BOX_HOVER: u32 = 17;
+pub const NV_GRAPH_FEED: u32 = 18;
+/// One row of the proctop ranking table (engine paints it, Taskinformer style).
+/// a[0] = row index | (row count << 8); a[1] = category | (flags << 8);
+/// a[2] = CPU permille; a[3] = working set MB; rgba = disk KB/s;
+/// reserved = score ×10; monitor = thread count; flags = handle count;
+/// path = "name\tpid\timage_path" (tab separated, image_path may be empty).
+/// A count of 0 clears the table.
+pub const NV_PROCTOP_ROW: u32 = 19;
+pub const NV_PROCTOP_ROW_MAX: usize = 64;
+/// Proctop header strip (icons + gauges). `path` carries u32 slots, low half
+/// first: 0 processes, 1 threads, 2 handles, 3 CPU‰, 4 memory used MB,
+/// 5 memory total MB, 6 GPU‰ (0xFFFF = unavailable), 7 disk KB/s,
+/// 8 net in KB/s, 9 net out KB/s, 10 levels (CPU | MEM<<4 | GPU<<8),
+/// 11 storage total MB, 12 storage free MB, 13 commit used MB,
+/// 14 commit limit MB, 15 uptime seconds (11..15 ignored by older engines).
+pub const NV_PROCTOP_STAT: u32 = 20;
+/// Per-core CPU load: a[0]=start index, a[1]=count, path words = percent.
+pub const NV_PROCTOP_CORES: u32 = 21;
 
 pub const NV_WIDGET_CLOCK: i32 = 0;
 pub const NV_WIDGET_LYRICS: i32 = 1;
@@ -73,7 +91,9 @@ pub const NV_SET_MEDIA_FLAGS_DEMO: u32 = 0x01;
 /// painting on top of the shell's own wallpaper).
 pub const NV_SET_MEDIA_FLAGS_OVERLAY: u32 = 0x02;
 
-/// Fixed-size pipe command (560 bytes). POD only — see nvdesk_abi.h.
+/// Fixed-size pipe command (4136 bytes). POD only — see nvdesk_abi.h.
+/// `path` is large enough for multi-line widget panels (proctop), not just
+/// filesystem paths.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct NvCmd {
@@ -81,12 +101,12 @@ pub struct NvCmd {
     pub type_: u32,
     pub monitor: u32,
     pub flags: u32,
-    pub path: [u16; 260],
+    pub path: [u16; 2048],
     pub a: [i32; 4],
     pub rgba: u32,
     pub reserved: u32,
 }
-const _: () = assert!(size_of::<NvCmd>() == 560);
+const _: () = assert!(size_of::<NvCmd>() == 4136);
 
 /// Fixed-size pipe reply (176 bytes: 4+4+4+4 +8 +4*5 +128, padded to align 8).
 /// POD only — see nvdesk_abi.h.
@@ -132,7 +152,7 @@ impl Default for NvCmd {
             type_: 0,
             monitor: 0,
             flags: 0,
-            path: [0; 260],
+            path: [0; 2048],
             a: [0; 4],
             rgba: 0,
             reserved: 0,
@@ -147,10 +167,10 @@ impl NvCmd {
         cmd
     }
 
-    /// Sets `path` from a UTF-16-encodable string, truncating to 259 chars.
+    /// Sets `path` from a UTF-16-encodable string, truncating to 2047 chars.
     pub fn with_path<S: AsRef<str>>(mut self, path: S) -> Self {
         let text = path.as_ref();
-        let max = 259;
+        let max = 2047;
         let mut chars = text.encode_utf16().take(max).collect::<Vec<_>>();
         chars.push(0);
         self.path[..chars.len()].copy_from_slice(&chars);
@@ -160,6 +180,32 @@ impl NvCmd {
     /// Fills the `a[4]` integer slots (rect coords, indices, …).
     pub fn with_a(mut self, a: [i32; 4]) -> Self {
         self.a = a;
+        self
+    }
+
+    /// Writes raw `u16` values into `path` (NV_GRAPH_FEED chart heights).
+    pub fn with_values(mut self, values: &[u16]) -> Self {
+        let n = values.len().min(self.path.len());
+        self.path[..n].copy_from_slice(&values[..n]);
+        self
+    }
+
+    pub fn with_rgba(mut self, rgba: u32) -> Self {
+        self.rgba = rgba;
+        self
+    }
+
+    /// Packs `u32` words into `path` (low half first) for the stat strip.
+    pub fn with_words(mut self, words: &[u32]) -> Self {
+        for (i, w) in words.iter().take(self.path.len() / 2).enumerate() {
+            self.path[2 * i] = (w & 0xffff) as u16;
+            self.path[2 * i + 1] = (w >> 16) as u16;
+        }
+        self
+    }
+
+    pub fn with_reserved(mut self, reserved: u32) -> Self {
+        self.reserved = reserved;
         self
     }
 
@@ -225,7 +271,7 @@ mod tests {
 
     #[test]
     fn abi_sizes_match_engine() {
-        assert_eq!(size_of::<NvCmd>(), 560);
+        assert_eq!(size_of::<NvCmd>(), 4136);
         assert_eq!(size_of::<NvStats>(), 176);
     }
 
@@ -252,10 +298,10 @@ mod tests {
         let cmd = NvCmd::new(NV_SET_MEDIA).with_path("C:\\视频\\测试.mp4");
         assert_eq!(cmd.path_str(), "C:\\视频\\测试.mp4");
 
-        let long = "x".repeat(500);
+        let long = "x".repeat(3000);
         let cmd = NvCmd::new(NV_SET_MEDIA).with_path(long);
-        assert_eq!(cmd.path_str().chars().count(), 259);
-        assert_eq!(cmd.path[259], 0);
+        assert_eq!(cmd.path_str().chars().count(), 2047);
+        assert_eq!(cmd.path[2047], 0);
     }
 
     #[test]

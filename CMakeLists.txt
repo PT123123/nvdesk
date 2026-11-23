@@ -28,7 +28,7 @@ target_link_libraries(wallpaper-engine PRIVATE
     windowscodecs
     ole32 oleaut32
     shlwapi shell32 wtsapi32
-    user32 gdi32
+    user32 gdi32 dwmapi
     psapi
 )
 

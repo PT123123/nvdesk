@@ -203,6 +203,16 @@ fn run_main_window(context: MainContext) -> Result<()> {
         }
     });
 
+    let weak = ui.as_weak();
+    ui.on_shader_preset_selected(move |index| {
+        if let Some(ui) = weak.upgrade() {
+            let ids = ui.get_shader_preset_ids();
+            if let Some(id) = ids.row_data(index.max(0) as usize) {
+                ui.set_shader_name(id);
+            }
+        }
+    });
+
     // --- desktop-card editor (add / remove / reorder / rename) ---------------
     let weak = ui.as_weak();
     let drafts = group_drafts.clone();
@@ -588,9 +598,39 @@ fn fill_ui_from_config(ui: &AuraWindow, config: &AuraConfig, config_path: &Path)
         RendererMode::Shader => 1,
         RendererMode::Video => 2,
     });
+
+    let presets = aura_core::renderer::render_presets();
+    let current_shader = config.shader.as_ref().map(|shader| shader.name.as_str());
+    let mut preset_labels: Vec<slint::SharedString> =
+        Vec::with_capacity(presets.len() + 1);
+    let mut preset_ids: Vec<slint::SharedString> = Vec::with_capacity(presets.len() + 1);
+    let mut preset_index = 0i32;
+    if let Some(current) = current_shader {
+        if !current.is_empty() && !presets.iter().any(|(id, _)| *id == current) {
+            preset_labels.push(format!("{current}（自定义）").into());
+            preset_ids.push(current.to_string().into());
+        }
+    }
+    for (id, title) in &presets {
+        if current_shader == Some(*id) {
+            preset_index = preset_labels.len() as i32;
+        }
+        preset_labels.push(format!("{title}（{id}）").into());
+        preset_ids.push((*id).to_string().into());
+    }
+    ui.set_shader_preset_labels(slint::ModelRc::from(Rc::new(
+        slint::VecModel::from(preset_labels),
+    )));
+    ui.set_shader_preset_ids(slint::ModelRc::from(Rc::new(slint::VecModel::from(
+        preset_ids,
+    ))));
+    ui.set_shader_preset_index(preset_index);
+
     ui.set_video_path(config.video.path.to_string_lossy().into_owned().into());
     ui.set_video_muted(config.video.muted);
     ui.set_video_volume(config.video.volume as i32);
+    load_video_sources(ui, &config.video.sources);
+    ui.set_video_rotate_min(config.video.rotate_min as i32);
     ui.set_lyrics_enabled(config.lyrics.enabled);
     ui.set_lyrics_offset_ms(config.lyrics.offset_ms as i32);
     ui.set_lyrics_align_index(align_index(config.lyrics.align));
@@ -1228,6 +1268,8 @@ fn save_config_from_ui(
     set_in_object_bool(video, "pause_monitor_off", true)?;
     set_in_object_bool(video, "pause_battery", false)?;
     set_in_object_bool(video, "pause_remote", true)?;
+    save_video_sources(video, ui)?;
+    set_in_object_number(video, "rotateMin", ui.get_video_rotate_min().max(0) as i64)?;
     let lyrics = ensure_object(&mut root, "lyrics")?;
     set_in_object_bool(lyrics, "enabled", ui.get_lyrics_enabled())?;
     set_in_object_number(lyrics, "offset_ms", ui.get_lyrics_offset_ms() as i64)?;
@@ -1402,6 +1444,146 @@ fn tray_double_click_index(action: TrayDoubleClickAction) -> i32 {
         TrayDoubleClickAction::Next => 1,
         TrayDoubleClickAction::Picker => 0,
     }
+}
+
+/// Fill the video-source form from the configured sources.
+///
+/// The form models one local folder and one online (Pixabay) source, which
+/// is what the UI can express. A config file with more entries than that
+/// still works — the daemon reads the whole list — but the form only shows
+/// the first of each kind.
+fn load_video_sources(ui: &AuraWindow, sources: &[aura_core::config::VideoSourceConfig]) {
+    use aura_core::config::VideoSourceConfig;
+
+    let mut dir_enabled = false;
+    let mut dir_path = String::new();
+    let mut dir_recursive = true;
+    let mut pixabay_enabled = false;
+    let mut pixabay_query = String::new();
+    let mut pixabay_category = String::new();
+    let mut pixabay_type_index = 0;
+    let mut pixabay_nsfw = false;
+    let mut pixabay_min_width = 1920;
+    let mut pixabay_max_items = 20;
+    let mut pixabay_api_key = String::new();
+
+    for source in sources {
+        match source {
+            VideoSourceConfig::Directory { path, recursive } => {
+                if !dir_enabled {
+                    dir_enabled = true;
+                    dir_path = path.to_string_lossy().into_owned();
+                    dir_recursive = *recursive;
+                }
+            }
+            VideoSourceConfig::Pixabay {
+                query,
+                video_type,
+                category,
+                purity,
+                min_width,
+                max_items,
+                api_key,
+                ..
+            } => {
+                if pixabay_enabled {
+                    continue;
+                }
+                pixabay_enabled = true;
+                pixabay_query = query.clone().unwrap_or_default();
+                pixabay_category = category.clone().unwrap_or_default();
+                pixabay_type_index = match video_type.as_str() {
+                    "film" => 1,
+                    "animation" => 2,
+                    _ => 0,
+                };
+                pixabay_nsfw = purity == "nsfw";
+                pixabay_min_width = *min_width;
+                pixabay_max_items = *max_items;
+                pixabay_api_key = api_key.clone().unwrap_or_default();
+            }
+        }
+    }
+
+    ui.set_video_source_dir_enabled(dir_enabled);
+    ui.set_video_source_dir(dir_path.into());
+    ui.set_video_source_dir_recursive(dir_recursive);
+    ui.set_video_source_pixabay_enabled(pixabay_enabled);
+    ui.set_video_source_pixabay_query(pixabay_query.into());
+    ui.set_video_source_pixabay_category(pixabay_category.into());
+    ui.set_video_source_pixabay_type_index(pixabay_type_index);
+    ui.set_video_source_pixabay_nsfw(pixabay_nsfw);
+    ui.set_video_source_pixabay_min_width(pixabay_min_width as i32);
+    ui.set_video_source_pixabay_max_items(pixabay_max_items as i32);
+    ui.set_video_source_pixabay_api_key(pixabay_api_key.into());
+}
+
+/// Write the video-source form back into the `video` object.
+///
+/// The list is rebuilt from the form, so switching a source off removes it
+/// from the config instead of leaving a stale entry behind.
+fn save_video_sources(
+    video: &mut hcl::Map<String, hcl::Value>,
+    ui: &AuraWindow,
+) -> Result<()> {
+    let mut sources: Vec<hcl::Value> = Vec::new();
+
+    if ui.get_video_source_dir_enabled() {
+        let path = ui.get_video_source_dir().trim().to_string();
+        if !path.is_empty() {
+            let mut entry = hcl::Map::new();
+            entry.insert("type".to_string(), hcl::Value::from("directory"));
+            entry.insert("path".to_string(), hcl::Value::from(path));
+            entry.insert(
+                "recursive".to_string(),
+                hcl::Value::from(ui.get_video_source_dir_recursive()),
+            );
+            sources.push(hcl::Value::from(entry));
+        }
+    }
+
+    if ui.get_video_source_pixabay_enabled() {
+        let mut entry = hcl::Map::new();
+        entry.insert("type".to_string(), hcl::Value::from("pixabay"));
+        let query = ui.get_video_source_pixabay_query().trim().to_string();
+        if !query.is_empty() {
+            entry.insert("query".to_string(), hcl::Value::from(query));
+        }
+        let category = ui.get_video_source_pixabay_category().trim().to_string();
+        if !category.is_empty() {
+            entry.insert("category".to_string(), hcl::Value::from(category));
+        }
+        let video_type = match ui.get_video_source_pixabay_type_index() {
+            1 => "film",
+            2 => "animation",
+            _ => "all",
+        };
+        entry.insert("videoType".to_string(), hcl::Value::from(video_type));
+        entry.insert(
+            "purity".to_string(),
+            hcl::Value::from(if ui.get_video_source_pixabay_nsfw() {
+                "nsfw"
+            } else {
+                "sfw"
+            }),
+        );
+        let min_width = ui.get_video_source_pixabay_min_width().max(0) as i64;
+        if min_width > 0 {
+            entry.insert("minWidth".to_string(), hcl::Value::from(min_width));
+        }
+        entry.insert(
+            "maxItems".to_string(),
+            hcl::Value::from(ui.get_video_source_pixabay_max_items().max(1) as i64),
+        );
+        let api_key = ui.get_video_source_pixabay_api_key().trim().to_string();
+        if !api_key.is_empty() {
+            entry.insert("apiKey".to_string(), hcl::Value::from(api_key));
+        }
+        sources.push(hcl::Value::from(entry));
+    }
+
+    video.insert("sources".to_string(), hcl::Value::Array(sources));
+    Ok(())
 }
 
 /// Returns the object map for `key` (empty string = root object), creating it

@@ -275,8 +275,52 @@ struct RawVideoConfig {
     pause_battery: Option<Lenient<bool>>,
     pause_remote: Option<Lenient<bool>>,
     force_raised_render: Option<Lenient<bool>>,
+    /// Playlist sources for the video wallpaper. Each entry is a tagged
+    /// object (`{ type = "directory" | "pixabay", … }`), mirroring the shape
+    /// of `image.sources`.
+    sources: Option<Lenient<Vec<Lenient<RawVideoSourceConfig>>>>,
+    /// Minutes between automatic playlist advances; 0 disables the timer.
+    #[serde(rename = "rotateMin", alias = "rotate_min")]
+    rotate_min: Option<Lenient<u32>>,
     #[serde(flatten)]
     extra: hcl::Map<String, hcl::Value>,
+}
+
+/// A video wallpaper source. Local directories hold files the user already
+/// has; remote sources are pulled from the network into the media cache.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+enum RawVideoSourceConfig {
+    Directory {
+        path: PathBuf,
+        #[serde(default = "default_recursive")]
+        recursive: bool,
+        #[serde(flatten)]
+        extra: hcl::Map<String, hcl::Value>,
+    },
+    Pixabay {
+        query: Option<String>,
+        /// `latest` or `popular`; anything else degrades to `popular`.
+        order: Option<String>,
+        /// `all`, `film` or `animation`.
+        #[serde(rename = "videoType", alias = "video_type")]
+        video_type: Option<String>,
+        /// Pixabay category filter, e.g. `nature` or `backgrounds`.
+        category: Option<String>,
+        /// Age filter. `sfw` keeps the API's SafeSearch on; `nsfw` turns it
+        /// off, which is the adult-content switch the picture sources expose
+        /// through Wallhaven's `purity`.
+        purity: Option<String>,
+        /// Minimum video width in pixels; short clips are filtered out.
+        #[serde(rename = "minWidth", alias = "min_width")]
+        min_width: Option<u32>,
+        #[serde(rename = "maxItems", alias = "max_items")]
+        max_items: Option<usize>,
+        #[serde(rename = "apiKey", alias = "api_key")]
+        api_key: Option<String>,
+        #[serde(flatten)]
+        extra: hcl::Map<String, hcl::Value>,
+    },
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -510,6 +554,32 @@ pub struct ShaderConfig {
     pub color_space: ShaderColorSpace,
 }
 
+/// A video wallpaper source.
+///
+/// The engine only ever plays a **local file**, so remote sources resolve to
+/// a cached file on disk before the path reaches it. That keeps the C++
+/// engine free of any download logic.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VideoSourceConfig {
+    /// A local directory of video files.
+    Directory {
+        path: PathBuf,
+        recursive: bool,
+    },
+    /// The Pixabay video API (`/api/videos/`), pulled over the network.
+    Pixabay {
+        query: Option<String>,
+        order: String,
+        video_type: String,
+        category: Option<String>,
+        /// `sfw` keeps the API's SafeSearch filter on, `nsfw` turns it off.
+        purity: String,
+        min_width: u32,
+        max_items: usize,
+        api_key: Option<String>,
+    },
+}
+
 /// `renderer = "video"` settings, pushed to the C++ engine over the pipe.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VideoConfig {
@@ -529,6 +599,11 @@ pub struct VideoConfig {
     /// (measured; see ADR 0001). Video mode therefore REFUSES to start on the
     /// raised topology unless this experimental switch is set explicitly.
     pub force_raised_render: bool,
+    /// Playlist sources for the video wallpaper. Empty keeps the single-file
+    /// `path` behaviour.
+    pub sources: Vec<VideoSourceConfig>,
+    /// Minutes between automatic playlist advances; 0 disables the timer.
+    pub rotate_min: u32,
 }
 
 impl Default for VideoConfig {
@@ -543,6 +618,8 @@ impl Default for VideoConfig {
             pause_battery: false,
             pause_remote: true,
             force_raised_render: false,
+            sources: Vec::new(),
+            rotate_min: 0,
         }
     }
 }
@@ -772,7 +849,7 @@ pub struct DesktopWidgetConfig {
     /// - countdown: target date `YYYY-MM-DD` (optionally `YYYY-MM-DD label`)
     /// - disk: comma-separated drive filter (`C:,D:`; empty = all fixed drives)
     /// - stocks: comma-separated symbol list (`1.000001,600519,usAAPL`)
-    /// - proctop: max process rows to show (`1..=10`, default 5)
+    /// - proctop: max process rows to show (`1..=64`, `auto` = fill the panel)
     /// - network/battery/uptime: unused (kept for a uniform config shape)
     pub value: String,
 }
@@ -817,12 +894,12 @@ impl DesktopWidgetConfig {
     pub fn default_stocks() -> Self {
         Self::with_defaults(WidgetAlign::TopRight, 60, "1.000001,0.399001")
     }
-    /// Resource hotspot digest: top 5 CPU processes, refreshed every 2s.
+    /// Resource hotspot digest: top 10 CPU processes, refreshed every 2s.
     /// Anchored to the portrait display by default — a tall side panel fits
     /// a top-N list far better than the wide primary screen.
     pub fn default_proctop() -> Self {
         let monitor = crate::displays::preferred_monitor();
-        let mut config = Self::with_defaults(WidgetAlign::TopRight, 2, "5");
+        let mut config = Self::with_defaults(WidgetAlign::TopRight, 2, "10");
         config.monitor = monitor;
         config
     }
@@ -936,7 +1013,8 @@ image = {{
 
 # Shader mode options (used when renderer = "shader")
 shader = {{
-	name = "gradient_glossy"         # "gradient_glossy" | "limestone_cave" | "dither_asci_1" | "dither_asci_2" | "dither_warp" | "silk"
+	name = "gradient_glossy"         # shader core: "gradient_glossy" | "limestone_cave" | "dither_asci_1" | "dither_asci_2" | "dither_warp" | "silk"
+	                                 # scene preset: "aurora_glass" | "aurora_night" | "cave_glow" | "deep_space" | "firefly_dusk" | "moon_tide" | "mono_dither" | "plasma_flow" | "rain_glass" | "sky_cycle" | "star_drift" | "star_nest"
 	target_fps = 60                  # 1-999
 	resolution = 100                 # 1-100 (% internal shader render resolution; output stays full-screen)
 	mouse_enabled = false            # false | true
@@ -1038,7 +1116,7 @@ shader = {{
 #countdown = {{ enabled = true, align = "top_center",  monitor = 0, value = "2027-01-01 元旦" }}
 #battery   = {{ enabled = true, align = "top_right",   monitor = 0, refresh_sec = 30 }}
 #stocks    = {{ enabled = true, align = "top_right",   monitor = 0, refresh_sec = 60, value = "1.000001,0.399001,600519,usAAPL" }}
-#proctop   = {{ enabled = true, align = "top_right",   monitor = 0, refresh_sec = 2, value = "5" }}  # value = max rows (1..10)
+#proctop   = {{ enabled = true, align = "top_right",   monitor = 0, refresh_sec = 2, value = "auto" }}  # value = max rows (1..64) | "auto"
 
 # App update settings
 updater = {{
@@ -1156,6 +1234,7 @@ impl AuraConfig {
                 &mut warnings,
                 "using default video settings",
             ),
+            config_parent,
             &mut warnings,
         );
         let lyrics = parse_lyrics_config(
@@ -1491,7 +1570,11 @@ fn parse_updater_config(
     })
 }
 
-fn parse_video_config(raw: Option<RawVideoConfig>, warnings: &mut Vec<ConfigWarning>) -> VideoConfig {
+fn parse_video_config(
+    raw: Option<RawVideoConfig>,
+    config_parent: &Path,
+    warnings: &mut Vec<ConfigWarning>,
+) -> VideoConfig {
     let Some(raw) = raw else {
         return VideoConfig::default();
     };
@@ -1525,7 +1608,129 @@ fn parse_video_config(raw: Option<RawVideoConfig>, warnings: &mut Vec<ConfigWarn
     if let Some(v) = take_lenient("video.force_raised_render", raw.force_raised_render, warnings, "default false") {
         config.force_raised_render = v;
     }
+    if let Some(minutes) = take_lenient("video.rotate_min", raw.rotate_min, warnings, "default 0 (no rotation)") {
+        config.rotate_min = minutes;
+    }
+    if let Some(sources) = raw.sources {
+        let mut parsed = Vec::new();
+        let source_list = match sources {
+            Lenient::Valid(list) => list,
+            Lenient::Invalid(raw_value) => {
+                warnings.push(ConfigWarning::invalid_value(
+                    "video.sources",
+                    "invalid value",
+                    "ignoring video sources",
+                    Some(&raw_value),
+                ));
+                Vec::new()
+            }
+        };
+        for (index, source) in source_list.into_iter().enumerate() {
+            let field = format!("video.sources[{index}]");
+            let Some(source) = take_lenient(&field, Some(source), warnings, "dropping source entry")
+            else {
+                continue;
+            };
+            match parse_video_source_config(source, index, config_parent, warnings) {
+                Ok(source) => parsed.push(source),
+                Err(error) => {
+                    warnings.push(ConfigWarning::invalid_value(
+                        field,
+                        error.to_string(),
+                        "source skipped",
+                        None,
+                    ));
+                }
+            }
+        }
+        config.sources = parsed;
+    }
     config
+}
+
+/// Parse one `video.sources` entry.
+///
+/// A missing local directory is a hard error (the user typed a path that is
+/// not there — silently ignoring it would look like the source did nothing),
+/// while a malformed remote source only disables that one entry.
+fn parse_video_source_config(
+    raw: RawVideoSourceConfig,
+    index: usize,
+    config_parent: &Path,
+    warnings: &mut Vec<ConfigWarning>,
+) -> Result<VideoSourceConfig> {
+    match raw {
+        RawVideoSourceConfig::Directory {
+            path,
+            recursive,
+            extra,
+        } => {
+            warn_unknown_keys(&format!("video.sources[{index}]"), &extra, warnings);
+            let path = resolve_path(path, config_parent);
+            if !path.exists() || !path.is_dir() {
+                anyhow::bail!(
+                    "video directory source does not exist or is not a directory: {}",
+                    path.display()
+                );
+            }
+            Ok(VideoSourceConfig::Directory { path, recursive })
+        }
+        RawVideoSourceConfig::Pixabay {
+            query,
+            order,
+            video_type,
+            category,
+            purity,
+            min_width,
+            max_items,
+            api_key,
+            extra,
+        } => {
+            warn_unknown_keys(&format!("video.sources[{index}]"), &extra, warnings);
+            Ok(VideoSourceConfig::Pixabay {
+                query: query.map(|query| query.trim().to_string()).filter(|query| !query.is_empty()),
+                order: normalize_video_order(order.as_deref()),
+                video_type: normalize_video_type(video_type.as_deref()),
+                category: category
+                    .map(|category| category.trim().to_ascii_lowercase())
+                    .filter(|category| !category.is_empty()),
+                purity: normalize_video_purity(purity.as_deref()),
+                min_width: min_width.unwrap_or(0),
+                max_items: max_items.unwrap_or(20).clamp(1, 100),
+                api_key: api_key.map(|key| key.trim().to_string()).filter(|key| !key.is_empty()),
+            })
+        }
+    }
+}
+
+/// The Pixabay API only honours `latest` and `popular`; anything else
+/// degrades to `popular` instead of returning nothing.
+fn normalize_video_order(raw: Option<&str>) -> String {
+    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("latest") => "latest".to_string(),
+        _ => "popular".to_string(),
+    }
+}
+
+/// The API's `video_type` filter: `all`, `film` or `animation`.
+fn normalize_video_type(raw: Option<&str>) -> String {
+    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("film") => "film".to_string(),
+        Some("animation") => "animation".to_string(),
+        _ => "all".to_string(),
+    }
+}
+
+/// Age filter for the video sources.
+///
+/// `sfw` (the default) keeps the API's SafeSearch on. `nsfw` turns it off,
+/// which is the adult-content switch — it mirrors Wallhaven's `purity` on
+/// the picture side so one vocabulary covers every source.
+fn normalize_video_purity(raw: Option<&str>) -> String {
+    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("nsfw") => "nsfw".to_string(),
+        _ => "sfw".to_string(),
+    }
 }
 
 fn parse_lyrics_config(raw: Option<RawLyricsConfig>, warnings: &mut Vec<ConfigWarning>) -> LyricsConfig {

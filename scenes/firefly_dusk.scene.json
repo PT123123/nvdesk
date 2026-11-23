@@ -1,0 +1,30 @@
+{
+  "preset": "firefly_dusk",
+  "title": "Firefly Dusk",
+  "base": "fireflies",
+  "credit": "NeoWall examples/shaders/fireflies.glsl, (c) NeoWall contributors, MIT",
+  "layers": [
+    {
+      "effect": "gradient",
+      "opacity": 0.15,
+      "params": {
+        "top": [0.1, 0.05, 0.02],
+        "bottom": [0.0, 0.0, 0.01]
+      }
+    },
+    {
+      "effect": "grain",
+      "opacity": 0.4,
+      "params": {
+        "amount": 0.02
+      }
+    },
+    {
+      "effect": "vignette",
+      "opacity": 0.55,
+      "params": {
+        "strength": 0.45
+      }
+    }
+  ]
+}

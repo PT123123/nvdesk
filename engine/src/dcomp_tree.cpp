@@ -36,10 +36,10 @@ void align_rect(int align, int surface_w, int surface_h, int win_w, int win_h,
 
 ComPtr<IDWriteTextFormat> make_format(IDWriteFactory* dw, float px, DWRITE_FONT_WEIGHT weight,
                                       DWRITE_TEXT_ALIGNMENT halign = DWRITE_TEXT_ALIGNMENT_CENTER,
-                                      bool ellipsis = false) {
+                                      bool ellipsis = false, const wchar_t* family = L"Segoe UI") {
     ComPtr<IDWriteTextFormat> fmt;
     if (!dw) return fmt;
-    dw->CreateTextFormat(L"Segoe UI", nullptr, weight, DWRITE_FONT_STYLE_NORMAL,
+    dw->CreateTextFormat(family, nullptr, weight, DWRITE_FONT_STYLE_NORMAL,
                          DWRITE_FONT_STRETCH_NORMAL, px, L"", fmt.GetAddressOf());
     if (fmt) {
         fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
@@ -51,6 +51,27 @@ ComPtr<IDWriteTextFormat> make_format(IDWriteFactory* dw, float px, DWRITE_FONT_
         }
     }
     return fmt;
+}
+
+// The proctop table aligns its columns with spaces, which only lines up in a
+// monospaced face. Cascadia Mono ships with Win11; Consolas is the fallback.
+const wchar_t* mono_family(IDWriteFactory* dw) {
+    static const wchar_t* cached = L"Consolas";
+    static bool probed = false;
+    if (probed) return cached;
+    probed = true;
+    ComPtr<IDWriteFontCollection> coll;
+    if (dw && SUCCEEDED(dw->GetSystemFontCollection(coll.GetAddressOf(), FALSE))) {
+        for (const wchar_t* name : {L"Cascadia Mono", L"Cascadia Code", L"Consolas"}) {
+            UINT32 idx = 0;
+            BOOL exists = FALSE;
+            if (SUCCEEDED(coll->FindFamilyName(name, &idx, &exists)) && exists) {
+                cached = name;
+                break;
+            }
+        }
+    }
+    return cached;
 }
 
 // Draws centered text with a soft dark halo for readability over any wallpaper.
@@ -371,17 +392,1138 @@ struct TextPaintCtx {
     double scale;      // ppm / 1000
     float font_px;
     DWRITE_FONT_WEIGHT weight;
+    float pad;
+    const wchar_t* family = L"Segoe UI";
+    // Proctop card only: top-aligned text plus vector charts in a reserved
+    // band at the bottom of the card.
+    bool top_align = false;
+    float bottom_reserve = 0.f;
+    const std::vector<float>* graphs[4] = {nullptr, nullptr, nullptr, nullptr};
+    const int* levels = nullptr;
+    // Ranking table (engine-painted), laid out under the header lines:
+    // `header_lines` sizes the text block, `rows` is painted by the card.
+    int header_lines = 0;
+    const std::vector<DCompTree::ProcTopRow>* rows = nullptr;
+    const DCompTree::ProcTopStat* stat = nullptr;
+    /// Per-core CPU load in percent, painted as a compact bar strip.
+    const std::vector<unsigned>* cores = nullptr;
+    /// Filled with clickable table-header cells while painting.
+    std::vector<DCompTree::ProcTopHit>* hits = nullptr;
+    // Pointer state (from the invisible input overlay): hovered / selected
+    // row and the first visible row.
+    const DCompTree::ProcTopPointer* pointer = nullptr;
+    /// Display order (indices into `rows`) published while painting.
+    std::vector<int>* display = nullptr;
+    // Live display switches (engine.ini [proctop]); null → all sections on.
+    const DCompTree::ProcTopView* view = nullptr;
 };
 
 static void text_painter(ID2D1DeviceContext* ctx, D2D1_SIZE_F size, void* user) {
     auto* p = static_cast<TextPaintCtx*>(user);
     if (!p->dwrite) return;
     float px = p->font_px * float(p->scale);
-    auto fmt = make_format(p->dwrite, px, p->weight);
+    // The ranking table is left-aligned, so its header lines follow it;
+    // generic widgets stay centred.
+    bool leading = p->rows && !p->rows->empty();
+    auto fmt = make_format(p->dwrite, px, p->weight,
+                           leading ? DWRITE_TEXT_ALIGNMENT_LEADING : DWRITE_TEXT_ALIGNMENT_CENTER,
+                           false, p->family);
     if (!fmt) return;
-    D2D1_RECT_F rect{0, 0, size.width, size.height};
+    if (p->top_align) fmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+    D2D1_RECT_F rect{p->pad, p->pad, size.width - p->pad,
+                     size.height - p->pad - p->bottom_reserve};
+    // Keep the header lines out of the strip / table the card paints below.
+    if (p->stat && p->stat->valid) {
+        rect.bottom = p->pad + 34.f * float(p->scale);
+    } else if (p->rows && !p->rows->empty() && p->header_lines > 0) {
+        rect.bottom = p->pad + p->font_px * float(p->scale) * 1.42f * float(p->header_lines);
+    }
     draw_halo_text(ctx, fmt.Get(), rect, p->text, p->alpha,
                    D2D1_COLOR_F{1.f, 1.f, 1.f, 1.f});
+}
+
+// Proctop gets a Taskinformer-style glass card behind the text, with a thin
+// iOS-blue edge; the other generic text widgets stay transparent.
+//
+// Chart band: up to four stacked area charts (CPU / memory / GPU / disk I/O)
+// drawn with D2D under the table. Block/spark glyphs were tried first, but
+// DWrite falls back to another font for U+2581..U+2588 and the wider advance
+// broke the monospace column grid.
+constexpr float kCardPad = 18.f;
+constexpr float kChartLabelW = 76.f;
+constexpr float kChartRowH = 62.f;
+constexpr float kChartAreaH = 40.f;
+constexpr float kChartGap = 4.f;
+
+/// Height of the chart band for `rows` non-empty series (0 when none).
+static float chart_band_h(int rows) {
+    if (rows <= 0) return 0.f;
+    return rows * kChartRowH + (rows - 1) * kChartGap + 14.f;
+}
+
+static float chart_band_top(D2D1_SIZE_F size, int rows) {
+    return size.height - kCardPad - chart_band_h(rows) + 14.f;
+}
+
+/// Base colours per series, overridden by the daemon's severity so a value
+/// crossing its threshold turns amber/red in the chart and its label.
+static D2D1_COLOR_F series_color(int series, int level) {
+    static const D2D1_COLOR_F kBase[4] = {
+        {0.20f, 0.56f, 1.00f, 1.f},  // CPU — iOS blue
+        {0.18f, 0.78f, 0.66f, 1.f},  // memory — teal
+        {0.30f, 0.82f, 0.40f, 1.f},  // GPU — green
+        {0.62f, 0.50f, 1.00f, 1.f},  // disk — violet
+    };
+    const D2D1_COLOR_F kWarn{1.00f, 0.72f, 0.20f, 1.f};
+    const D2D1_COLOR_F kCrit{1.00f, 0.32f, 0.28f, 1.f};
+    if (level >= 2) return kCrit;
+    if (level == 1) return kWarn;
+    return kBase[series < 0 ? 0 : (series > 3 ? 3 : series)];
+}
+
+static void paint_series(ID2D1DeviceContext* ctx, IDWriteFactory* dw, D2D1_RECT_F area,
+                         const std::vector<float>& pts, const wchar_t* label,
+                         const wchar_t* value, D2D1_COLOR_F color, float alpha) {
+    // Faint rules at the top (full scale) and bottom (zero) frame the plot.
+    ComPtr<ID2D1SolidColorBrush> rule;
+    ctx->CreateSolidColorBrush(D2D1_COLOR_F{1.f, 1.f, 1.f, 0.09f * alpha}, rule.GetAddressOf());
+    if (rule) {
+        ctx->FillRectangle(D2D1_RECT_F{area.left, area.top, area.right, area.top + 1.f}, rule.Get());
+        ctx->FillRectangle(D2D1_RECT_F{area.left, area.bottom - 1.f, area.right, area.bottom},
+                           rule.Get());
+    }
+    if (pts.size() >= 2) {
+        ComPtr<ID2D1Factory> factory;
+        ctx->GetFactory(factory.GetAddressOf());
+        ComPtr<ID2D1PathGeometry> geo;
+        ComPtr<ID2D1GeometrySink> sink;
+        if (factory && SUCCEEDED(factory->CreatePathGeometry(geo.GetAddressOf())) &&
+            SUCCEEDED(geo->Open(sink.GetAddressOf()))) {
+            float step = (area.right - area.left) / float(pts.size() - 1);
+            float h = area.bottom - area.top;
+            sink->BeginFigure(D2D1_POINT_2F{area.left, area.bottom},
+                              D2D1_FIGURE_BEGIN_FILLED);
+            for (size_t i = 0; i < pts.size(); ++i) {
+                float v = pts[i] < 0.f ? 0.f : (pts[i] > 1.f ? 1.f : pts[i]);
+                sink->AddLine(D2D1_POINT_2F{area.left + step * float(i),
+                                            area.bottom - v * h});
+            }
+            // Close along the baseline so the fill is the area under the curve.
+            sink->AddLine(D2D1_POINT_2F{area.right, area.bottom});
+            sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink->Close();
+            ComPtr<ID2D1SolidColorBrush> fill;
+            ctx->CreateSolidColorBrush(D2D1_COLOR_F{color.r, color.g, color.b, 0.26f * alpha},
+                                       fill.GetAddressOf());
+            if (fill) ctx->FillGeometry(geo.Get(), fill.Get());
+            ComPtr<ID2D1SolidColorBrush> line;
+            ctx->CreateSolidColorBrush(D2D1_COLOR_F{color.r, color.g, color.b, 1.f * alpha},
+                                       line.GetAddressOf());
+            if (line) ctx->DrawGeometry(geo.Get(), line.Get(), 2.f);
+        }
+    }
+    // "CPU 37%" label above the plot, left-aligned with the card padding.
+    auto fmt = make_format(dw, 14.f, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                           DWRITE_TEXT_ALIGNMENT_LEADING);
+    if (fmt) {
+        ComPtr<ID2D1SolidColorBrush> lb;
+        ctx->CreateSolidColorBrush(D2D1_COLOR_F{color.r, color.g, color.b, 0.9f * alpha},
+                                   lb.GetAddressOf());
+        if (lb) {
+            wchar_t buf[64];
+            if (value && *value) {
+                swprintf_s(buf, L"%s  %s", label, value);
+            } else {
+                swprintf_s(buf, L"%s", label);
+            }
+            ctx->DrawText(buf, UINT32(wcslen(buf)), fmt.Get(),
+                          D2D1_RECT_F{kCardPad + 2.f, area.top - 18.f, area.left - 6.f,
+                                      area.top - 2.f},
+                          lb.Get(), D2D1_DRAW_TEXT_OPTIONS_NONE,
+                          DWRITE_MEASURING_MODE_NATURAL);
+        }
+    }
+}
+
+static void paint_graphs(ID2D1DeviceContext* ctx, IDWriteFactory* dw, D2D1_SIZE_F size,
+                         const std::vector<float>* const graphs[4],
+                         const int levels[4], float alpha, float band_h) {
+    static const wchar_t* kLabels[4] = {L"CPU", L"MEM", L"GPU", L"DSK"};
+    int rows = 0;
+    for (int i = 0; i < 4; ++i) {
+        if (graphs[i] && !graphs[i]->empty()) ++rows;
+    }
+    if (rows == 0 || band_h <= 0.f) return;
+    // The band is whatever vertical space the table left over, split evenly:
+    // a portrait panel gives each series far more height than the old fixed
+    // 62px, so the curve shapes stay readable.
+    float top = size.height - kCardPad - band_h + 14.f;
+    float row_h = (band_h - 14.f - float(rows - 1) * kChartGap) / float(rows);
+    float area_h = std::max(18.f, row_h - 22.f);
+    float left = kCardPad + kChartLabelW;
+    float right = size.width - kCardPad;
+    int row = 0;
+    for (int i = 0; i < 4; ++i) {
+        if (!graphs[i] || graphs[i]->empty()) continue;
+        D2D1_RECT_F area{left, top + row * (row_h + kChartGap) + 16.f, right,
+                         top + row * (row_h + kChartGap) + 16.f + area_h};
+        // CPU/memory/GPU share a fixed 0..100 axis, so the newest sample is a
+        // percentage; disk is auto-scaled, so its absolute rate stays in the
+        // summary line above.
+        wchar_t value[32] = L"";
+        if (i < 3) {
+            swprintf_s(value, L"%.0f%%", graphs[i]->back() * 100.f);
+        }
+        paint_series(ctx, dw, area, *graphs[i], kLabels[i], value,
+                     series_color(i, levels[i]), alpha);
+        ++row;
+    }
+}
+
+// --- proctop header strip (icons + ring gauges) ------------------------------
+//
+// The old text summary ("CPU 37% · 内存 24.1G/31.6G · …") is gone: numbers now
+// live inside rings and icon chips, so the panel reads as a dashboard instead
+// of a paragraph. Severity still comes from the daemon, so ring colour matches
+// the chart colour for the same metric.
+constexpr float kStatsH = 94.f;
+
+static void table_text(ID2D1DeviceContext* ctx, IDWriteFactory* dw, const wchar_t* text,
+                       D2D1_RECT_F rect, float px, DWRITE_FONT_WEIGHT weight,
+                       DWRITE_TEXT_ALIGNMENT align, D2D1_COLOR_F color, float alpha);
+
+static float proctop_stats_h(const DCompTree::ProcTopView& view) {
+    if (!view.stats) return 34.f;  // title line only
+    // The rings/chips row is what makes the strip tall; counters alone fit on
+    // the title line.
+    return (view.rings || view.io_chips) ? kStatsH : 40.f;
+}
+
+static D2D1_COLOR_F severity_color(int base_r, int base_g, int base_b, int level) {
+    if (level >= 2) return D2D1_COLOR_F{1.0f, 0.32f, 0.28f, 1.f};
+    if (level >= 1) return D2D1_COLOR_F{1.0f, 0.72f, 0.20f, 1.f};
+    return D2D1_COLOR_F{base_r / 255.f, base_g / 255.f, base_b / 255.f, 1.f};
+}
+
+/// 0 normal, 1 warn, 2 critical — mirrors the daemon's severity idea but for
+/// one process cell, so a single hot process stands out in the table.
+static int level_at(float value, float warn, float crit) {
+    if (value >= crit) return 2;
+    if (value >= warn) return 1;
+    return 0;
+}
+
+static const D2D1_COLOR_F kWarnColor{1.00f, 0.72f, 0.20f, 1.f};
+static const D2D1_COLOR_F kCritColor{1.00f, 0.32f, 0.28f, 1.f};
+
+/// Per-process emphasis thresholds (CPU %, working set MB, disk KB/s).
+constexpr float kProcCpuWarn = 25.f;
+constexpr float kProcCpuCrit = 50.f;
+constexpr float kProcMemWarn = 1200.f;
+constexpr float kProcMemCrit = 3000.f;
+constexpr float kProcDiskWarn = 5.f * 1024.f;
+constexpr float kProcDiskCrit = 20.f * 1024.f;
+
+static void ring_gauge(ID2D1DeviceContext* ctx, IDWriteFactory* dw, float cx, float cy,
+                       float r, float stroke, float ratio, D2D1_COLOR_F color,
+                       const wchar_t* center, const wchar_t* label, float px, float alpha) {
+    ComPtr<ID2D1SolidColorBrush> track;
+    ctx->CreateSolidColorBrush(D2D1_COLOR_F{1.f, 1.f, 1.f, 0.13f * alpha},
+                               track.GetAddressOf());
+    if (track) {
+        ctx->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), r, r), track.Get(), stroke);
+    }
+    float f = ratio < 0.f ? 0.f : (ratio > 1.f ? 1.f : ratio);
+    if (f > 0.001f) {
+        ComPtr<ID2D1Factory> factory;
+        ctx->GetFactory(factory.GetAddressOf());
+        ComPtr<ID2D1PathGeometry> path;
+        ComPtr<ID2D1GeometrySink> sink;
+        if (factory && SUCCEEDED(factory->CreatePathGeometry(path.GetAddressOf())) &&
+            SUCCEEDED(path->Open(sink.GetAddressOf()))) {
+            const float pad = stroke * 0.5f;
+            float rr = r - pad;
+            float a0 = -1.5707964f;                 // top
+            float a1 = a0 + 6.2831853f * f;         // clockwise
+            D2D1_POINT_2F p0 = D2D1::Point2F(cx + rr * cosf(a0), cy + rr * sinf(a0));
+            D2D1_POINT_2F p1 = D2D1::Point2F(cx + rr * cosf(a1), cy + rr * sinf(a1));
+            sink->BeginFigure(p0, D2D1_FIGURE_BEGIN_HOLLOW);
+            D2D1_ARC_SEGMENT arc{};
+            arc.point = p1;
+            arc.size = D2D1::SizeF(rr, rr);
+            arc.rotationAngle = 0.f;
+            arc.sweepDirection = D2D1_SWEEP_DIRECTION_CLOCKWISE;
+            arc.arcSize = f > 0.5f ? D2D1_ARC_SIZE_LARGE : D2D1_ARC_SIZE_SMALL;
+            sink->AddArc(&arc);
+            sink->EndFigure(D2D1_FIGURE_END_OPEN);
+            sink->Close();
+            ComPtr<ID2D1SolidColorBrush> fill;
+            ctx->CreateSolidColorBrush(
+                D2D1_COLOR_F{color.r, color.g, color.b, 0.95f * alpha},
+                fill.GetAddressOf());
+            if (fill) ctx->DrawGeometry(path.Get(), fill.Get(), stroke);
+        }
+    }
+    table_text(ctx, dw, center,
+               D2D1_RECT_F{cx - r, cy - px * 0.75f, cx + r, cy + px * 0.75f}, px,
+               DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER,
+               D2D1_COLOR_F{1.f, 1.f, 1.f, 0.94f}, alpha);
+    if (label) {
+        table_text(ctx, dw, label,
+                   D2D1_RECT_F{cx - r, cy + r - px * 0.2f, cx + r, cy + r + px * 1.5f},
+                   px * 0.82f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER,
+                   D2D1_COLOR_F{1.f, 1.f, 1.f, 0.58f}, alpha);
+    }
+}
+
+/// Small icon + number, right-aligned; returns the width used.
+static float count_chip(ID2D1DeviceContext* ctx, IDWriteFactory* dw, float right, float y,
+                        int kind, const wchar_t* value, float px, float alpha) {
+    D2D1_COLOR_F tone{1.f, 1.f, 1.f, 0.62f};
+    ComPtr<ID2D1SolidColorBrush> brush;
+    ctx->CreateSolidColorBrush(D2D1_COLOR_F{tone.r, tone.g, tone.b, tone.a * alpha},
+                               brush.GetAddressOf());
+    float icon = px * 0.95f;
+    float text_w = 58.f * (px / 12.f);
+    float x = right - text_w;
+    table_text(ctx, dw, value, D2D1_RECT_F{x, y - px * 0.15f, right, y + px * 1.5f}, px,
+               DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_TRAILING,
+               D2D1_COLOR_F{1.f, 1.f, 1.f, 0.88f}, alpha);
+    float ix = x - icon - px * 0.35f;
+    float iy = y + px * 0.28f;
+    if (brush) {
+        switch (kind) {
+            case 0: {  // processes: two stacked windows
+                ctx->DrawRoundedRectangle(
+                    D2D1::RoundedRect(D2D1::RectF(ix, iy, ix + icon, iy + icon * 0.8f), 2.f,
+                                      2.f),
+                    brush.Get(), 1.4f);
+                ctx->FillRectangle(D2D1::RectF(ix + icon * 0.25f, iy + icon * 0.62f,
+                                               ix + icon * 1.25f, iy + icon * 1.35f),
+                                   brush.Get());
+                break;
+            }
+            case 1: {  // threads: three strokes
+                for (int i = 0; i < 3; ++i) {
+                    float sx = ix + i * icon * 0.45f;
+                    ctx->DrawLine(D2D1::Point2F(sx, iy + icon * 0.15f),
+                                  D2D1::Point2F(sx + icon * 0.2f, iy + icon * 1.1f),
+                                  brush.Get(), 1.6f);
+                }
+                break;
+            }
+            default: {  // handles: ring with a dot
+                ctx->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(ix + icon * 0.5f,
+                                                             iy + icon * 0.6f),
+                                               icon * 0.45f, icon * 0.45f),
+                                 brush.Get(), 1.4f);
+                ctx->FillEllipse(D2D1::Ellipse(D2D1::Point2F(ix + icon * 0.5f,
+                                                             iy + icon * 0.6f),
+                                               icon * 0.15f, icon * 0.15f),
+                                 brush.Get());
+                break;
+            }
+        }
+    }
+    return ix - px * 0.2f;  // left edge of this chip
+}
+
+/// Compact "1.2M/s" style rate for chips.
+static void rate_text(float kbps, wchar_t* out, size_t n) {
+    if (kbps >= 1024.f * 1024.f) {
+        swprintf_s(out, n, L"%.1fG/s", kbps / (1024.f * 1024.f));
+    } else if (kbps >= 1024.f) {
+        swprintf_s(out, n, L"%.1fM/s", kbps / 1024.f);
+    } else {
+        swprintf_s(out, n, L"%.0fK/s", kbps);
+    }
+}
+
+static void paint_proctop_stats(ID2D1DeviceContext* ctx, IDWriteFactory* dw, D2D1_SIZE_F size,
+                                const DCompTree::ProcTopStat& st, float top, float scale,
+                                float alpha, const DCompTree::ProcTopView& view) {
+    const float left = kCardPad + 6.f;
+    const float right = size.width - kCardPad;
+    const float px = 12.5f * scale;
+
+    // Row 1: counts right-aligned on the title line.
+    wchar_t buf[48];
+    if (view.counts) {
+        float x = right;
+        swprintf_s(buf, L"%d", st.handles);
+        x = count_chip(ctx, dw, x, top, 2, buf, px, alpha) - 16.f * scale;
+        if (st.threads >= 100000) {
+            swprintf_s(buf, L"%.0fK", st.threads / 1000.f);
+        } else if (st.threads >= 1000) {
+            swprintf_s(buf, L"%.1fK", st.threads / 1000.f);
+        } else {
+            swprintf_s(buf, L"%d", st.threads);
+        }
+        x = count_chip(ctx, dw, x, top, 1, buf, px, alpha) - 16.f * scale;
+        swprintf_s(buf, L"%d", st.procs);
+        count_chip(ctx, dw, x, top, 0, buf, px, alpha);
+    }
+    if (!view.rings && !view.io_chips) return;
+
+    // Row 2: rings + disk / network chips.
+    const float cy = top + 62.f * scale;
+    const float r = 20.f * scale;
+    const float stroke = 4.5f * scale;
+    const float spacing = 92.f * scale;
+    const int rings = st.gpu >= 0.f ? 3 : 2;
+
+    if (view.rings) {
+        float mem_ratio = st.mem_total_mb > 0.f ? st.mem_used_mb / st.mem_total_mb : 0.f;
+        float cpu_ratio = st.cpu / 100.f;
+        swprintf_s(buf, L"%.0f%%", st.cpu);
+        ring_gauge(ctx, dw, left + r + 4.f, cy, r, stroke, cpu_ratio,
+                   severity_color(51, 143, 255, st.levels[0]), buf, L"CPU", 13.f * scale,
+                   alpha);
+
+        float cx2 = left + r + 4.f + spacing;
+        swprintf_s(buf, L"%.0f%%", mem_ratio * 100.f);
+        ring_gauge(ctx, dw, cx2, cy, r, stroke, mem_ratio,
+                   severity_color(46, 199, 168, st.levels[1]), buf, L"内存", 13.f * scale,
+                   alpha);
+
+        if (st.gpu >= 0.f) {
+            float cx3 = cx2 + spacing;
+            swprintf_s(buf, L"%.0f%%", st.gpu);
+            ring_gauge(ctx, dw, cx3, cy, r, stroke, st.gpu / 100.f,
+                       severity_color(77, 209, 102, st.levels[2]), buf, L"GPU", 13.f * scale,
+                       alpha);
+        }
+    }
+    if (!view.io_chips) return;
+
+    // Disk chip: drive icon + rate, right after the rings (or at the left edge
+    // when the rings are hidden).
+    float chip_x = view.rings ? left + r + 4.f + spacing * float(rings) + 10.f * scale : left;
+    float chip_w = 118.f * scale;
+    float chip_h = 30.f * scale;
+    float chip_y = cy - chip_h * 0.5f;
+    ComPtr<ID2D1SolidColorBrush> chip_bg, chip_fg;
+    ctx->CreateSolidColorBrush(D2D1_COLOR_F{1.f, 1.f, 1.f, 0.07f * alpha},
+                               chip_bg.GetAddressOf());
+    ctx->CreateSolidColorBrush(D2D1_COLOR_F{0.62f, 0.50f, 1.0f, 0.95f * alpha},
+                               chip_fg.GetAddressOf());
+    if (chip_bg) {
+        ctx->FillRoundedRectangle(
+            D2D1::RoundedRect(D2D1::RectF(chip_x, chip_y, chip_x + chip_w,
+                                          chip_y + chip_h), chip_h * 0.5f, chip_h * 0.5f),
+            chip_bg.Get());
+    }
+    if (chip_fg) {
+        float ix = chip_x + 12.f * scale;
+        float iy = chip_y + chip_h * 0.5f;
+        ctx->FillRoundedRectangle(
+            D2D1::RoundedRect(D2D1::RectF(ix, iy - 7.f * scale, ix + 17.f * scale,
+                                          iy + 7.f * scale), 3.f, 3.f),
+            chip_fg.Get());
+        ctx->FillRectangle(
+            D2D1::RectF(ix + 7.f * scale, iy + 3.f * scale, ix + 12.f * scale,
+                        iy + 8.f * scale),
+            chip_fg.Get());
+    }
+    rate_text(st.disk_kbps, buf, 48);
+    table_text(ctx, dw, buf,
+               D2D1_RECT_F{chip_x + 34.f * scale, chip_y + 6.f * scale, chip_x + chip_w,
+                           chip_y + chip_h},
+               12.f * scale, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_TRAILING,
+               D2D1_COLOR_F{1.f, 1.f, 1.f, 0.90f}, alpha);
+
+    // Extra system metrics in the gap before the network rates: system-drive
+    // capacity, commit charge and uptime.
+    if (st.disk_total_mb > 0) {
+        wchar_t info[160];
+        unsigned used_gb = (st.disk_total_mb - st.disk_free_mb) / 1024;
+        unsigned total_gb = st.disk_total_mb / 1024;
+        unsigned days = st.uptime_sec / 86400;
+        unsigned hours = (st.uptime_sec % 86400) / 3600;
+        if (st.commit_total_mb > 0) {
+            swprintf_s(info, L"存储 %u/%uG · 提交 %u/%uG · 运行 %ud %02uh", used_gb, total_gb,
+                       st.commit_used_mb / 1024, st.commit_total_mb / 1024, days, hours);
+        } else {
+            swprintf_s(info, L"存储 %u/%uG · 运行 %ud %02uh", used_gb, total_gb, days, hours);
+        }
+        table_text(ctx, dw, info,
+                   D2D1_RECT_F{chip_x + chip_w + 18.f * scale, chip_y,
+                               right - 200.f * scale, chip_y + chip_h},
+                   12.f * scale, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING,
+                   D2D1_COLOR_F{1.f, 1.f, 1.f, 0.62f}, alpha);
+    }
+
+    // Network: ↓ in / ↑ out, right-aligned on the gauge row.
+    wchar_t inbuf[32], outbuf[32];
+    rate_text(st.net_in_kbps, inbuf, 32);
+    rate_text(st.net_out_kbps, outbuf, 32);
+    table_text(ctx, dw, L"↑", D2D1_RECT_F{right - 190.f * scale, chip_y, right - 168.f * scale,
+                                          chip_y + chip_h},
+               13.f * scale, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER,
+               D2D1_COLOR_F{1.f, 0.58f, 0.45f, 0.95f}, alpha);
+    table_text(ctx, dw, outbuf, D2D1_RECT_F{right - 168.f * scale, chip_y, right - 96.f * scale,
+                                            chip_y + chip_h},
+               12.f * scale, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING,
+               D2D1_COLOR_F{1.f, 1.f, 1.f, 0.82f}, alpha);
+    table_text(ctx, dw, L"↓", D2D1_RECT_F{right - 92.f * scale, chip_y, right - 70.f * scale,
+                                          chip_y + chip_h},
+               13.f * scale, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER,
+               D2D1_COLOR_F{0.55f, 0.78f, 1.f, 0.95f}, alpha);
+    table_text(ctx, dw, inbuf, D2D1_RECT_F{right - 70.f * scale, chip_y, right,
+                                           chip_y + chip_h},
+               12.f * scale, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING,
+               D2D1_COLOR_F{1.f, 1.f, 1.f, 0.82f}, alpha);
+}
+
+/// taskinformer-style ranking table follows.
+//
+// Mirrors taskinformer's page: category label, ranking value, then one impact
+// column per resource with a mini bar under the number, and the top row tinted
+// orange. The daemon ships numbers only (NV_PROCTOP_ROW); all painting and
+// scaling lives here.
+constexpr float kTableHeadH = 22.f;
+constexpr float kTableRowH = 30.f;
+/// Verdict line under the table ("整体判断：热点是 …"), like taskinformer.
+constexpr float kTableFootH = 26.f;
+
+static float proctop_table_h(int rows, const DCompTree::ProcTopView& view, bool footer = false) {
+    if (rows <= 0 || !view.table) return 0.f;
+    // The footer slot is used by the verdict line OR by the selected row's
+    // detail line, so it must be reserved in both cases.
+    float foot = (view.verdict || footer) ? kTableFootH : 0.f;
+    return kTableHeadH + float(rows) * float(view.row_h) + foot + 6.f;
+}
+
+static const wchar_t* kCategoryLabel(int id) {
+    switch (id) {
+        case 1: return L"服务";
+        case 2: return L"桌面";
+        case 3: return L"内核";
+        case 4: return L"压缩";
+        default: return L"用户";
+    }
+}
+
+static void table_text(ID2D1DeviceContext* ctx, IDWriteFactory* dw, const wchar_t* text,
+                       D2D1_RECT_F rect, float px, DWRITE_FONT_WEIGHT weight,
+                       DWRITE_TEXT_ALIGNMENT align, D2D1_COLOR_F color, float alpha) {
+    auto fmt = make_format(dw, px, weight, align, true);
+    if (!fmt) return;
+    fmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+    ComPtr<ID2D1SolidColorBrush> brush;
+    ctx->CreateSolidColorBrush(D2D1_COLOR_F{color.r, color.g, color.b, color.a * alpha},
+                               brush.GetAddressOf());
+    if (brush) {
+        ctx->DrawText(text, UINT32(wcslen(text)), fmt.Get(), rect, brush.Get(),
+                      D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+    }
+}
+
+/// 3px track + fill at the bottom of a numeric cell.
+static void table_bar(ID2D1DeviceContext* ctx, D2D1_RECT_F cell, float ratio,
+                      D2D1_COLOR_F color, float alpha) {
+    D2D1_RECT_F track{cell.left, cell.bottom - 4.f, cell.right, cell.bottom - 1.f};
+    ComPtr<ID2D1SolidColorBrush> tb;
+    ctx->CreateSolidColorBrush(D2D1_COLOR_F{0.26f, 0.30f, 0.37f, 0.85f * alpha},
+                               tb.GetAddressOf());
+    if (tb) ctx->FillRectangle(track, tb.Get());
+    float r = ratio < 0.f ? 0.f : (ratio > 1.f ? 1.f : ratio);
+    if (r <= 0.f) return;
+    D2D1_RECT_F fill{track.left, track.top, track.left + (track.right - track.left) * r,
+                     track.bottom};
+    ComPtr<ID2D1SolidColorBrush> fb;
+    ctx->CreateSolidColorBrush(D2D1_COLOR_F{color.r, color.g, color.b, 0.95f * alpha},
+                               fb.GetAddressOf());
+    if (fb) ctx->FillRectangle(fill, fb.Get());
+}
+
+static void paint_proctop_table(ID2D1DeviceContext* ctx, IDWriteFactory* dw, D2D1_SIZE_F size,
+                                const std::vector<DCompTree::ProcTopRow>& rows, float top,
+                                float scale, float alpha,
+                                const DCompTree::ProcTopView& view, int max_rows,
+                                std::vector<DCompTree::ProcTopHit>* hits = nullptr,
+                                const DCompTree::ProcTopPointer* pointer = nullptr,
+                                std::vector<int>* display = nullptr) {
+    if (rows.empty() || !view.table) return;
+    const float left = kCardPad + 6.f;
+    const float right = size.width - kCardPad;
+    const float gap = 10.f * scale;
+    const float row_h = float(view.row_h) * scale;
+    const float head_h = kTableHeadH * scale;
+    const float px_value = 17.f * scale;
+    const float px_head = 12.f * scale;
+
+    // Column maxima give every mini bar the same "relative to the table"
+    // scale taskinformer uses.
+    float max_cpu = 0.f, max_mem = 0.f, max_disk = 0.f, max_score = 0.f;
+    for (const auto& r : rows) {
+        if (r.cpu > max_cpu) max_cpu = r.cpu;
+        if (r.mem_mb > max_mem) max_mem = r.mem_mb;
+        if (r.disk_kbps > max_disk) max_disk = r.disk_kbps;
+        if (r.score > max_score) max_score = r.score;
+    }
+
+    // Right-anchored numeric columns, right to left. A hidden column collapses
+    // to zero width, so the process name takes the freed space.
+    float col_r = right;
+    auto place = [&](bool on, float w, float* l, float* r) {
+        if (!on) {
+            *l = *r = col_r;
+            return;
+        }
+        *r = col_r;
+        *l = col_r - w * float(scale);
+        col_r = *l - gap;
+    };
+    float disk_l = 0, disk_r = 0, mem_l = 0, mem_r = 0, cpu_l = 0, cpu_r = 0;
+    float hdl_l = 0, hdl_r = 0, thr_l = 0, thr_r = 0;
+    float score_l = 0, score_r = 0, cat_l = 0, cat_r = 0;
+    place(view.disk, 104.f, &disk_l, &disk_r);
+    place(view.mem, 100.f, &mem_l, &mem_r);
+    place(view.cpu, 92.f, &cpu_l, &cpu_r);
+    place(view.handles, 78.f, &hdl_l, &hdl_r);
+    place(view.threads, 66.f, &thr_l, &thr_r);
+    place(view.score, 92.f, &score_l, &score_r);
+    place(view.category, 56.f, &cat_l, &cat_r);
+    float name_l = left;
+    float name_r = std::max(left + 40.f, col_r);
+
+    const D2D1_COLOR_F kDim{1.f, 1.f, 1.f, 0.55f};
+    const D2D1_COLOR_F kValue{1.f, 1.f, 1.f, 0.88f};
+    const D2D1_COLOR_F kHot{0.92f, 0.45f, 0.13f, 1.f};
+
+    float hy = top;
+    // Sort affordances + clickable header cells for the input overlay.
+    auto sort_arrow = [&](int col, float l) {
+        if (view.sort_col != col) return;
+        table_text(ctx, dw, view.sort_dir ? L"▲" : L"▼",
+                   D2D1_RECT_F{l - 2.f * scale, hy, l + 11.f * scale, hy + head_h},
+                   9.f * scale, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING,
+                   kHot, alpha);
+    };
+    auto hit_cell = [&](int col, float l, float r) {
+        if (!hits) return;
+        hits->push_back(DCompTree::ProcTopHit{RECT{LONG(l), LONG(hy), LONG(r), LONG(hy + head_h)},
+                                               col, 0, -1});
+    };
+
+    // Header row + a hairline under it.
+    table_text(ctx, dw, L"进程", D2D1_RECT_F{name_l, hy, name_r, hy + head_h}, px_head,
+               DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, kDim, alpha);
+    if (view.category) {
+        table_text(ctx, dw, L"类别", D2D1_RECT_F{cat_l, hy, cat_r, hy + head_h}, px_head,
+                   DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, kDim, alpha);
+    }
+    if (view.score) {
+        table_text(ctx, dw, L"排序值", D2D1_RECT_F{score_l, hy, score_r, hy + head_h}, px_head,
+                   DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING, kDim, alpha);
+        sort_arrow(1, score_l);
+        hit_cell(1, score_l, score_r);
+    }
+    if (view.threads) {
+        table_text(ctx, dw, L"线程", D2D1_RECT_F{thr_l, hy, thr_r, hy + head_h}, px_head,
+                   DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING, kDim, alpha);
+        sort_arrow(5, thr_l);
+        hit_cell(5, thr_l, thr_r);
+    }
+    if (view.handles) {
+        table_text(ctx, dw, L"句柄", D2D1_RECT_F{hdl_l, hy, hdl_r, hy + head_h}, px_head,
+                   DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING, kDim, alpha);
+        sort_arrow(6, hdl_l);
+        hit_cell(6, hdl_l, hdl_r);
+    }
+    if (view.cpu) {
+        table_text(ctx, dw, L"CPU影响", D2D1_RECT_F{cpu_l, hy, cpu_r, hy + head_h}, px_head,
+                   DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING, kDim, alpha);
+        sort_arrow(2, cpu_l);
+        hit_cell(2, cpu_l, cpu_r);
+    }
+    if (view.mem) {
+        table_text(ctx, dw, L"内存影响", D2D1_RECT_F{mem_l, hy, mem_r, hy + head_h}, px_head,
+                   DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING, kDim, alpha);
+        sort_arrow(3, mem_l);
+        hit_cell(3, mem_l, mem_r);
+    }
+    if (view.disk) {
+        table_text(ctx, dw, L"磁盘影响", D2D1_RECT_F{disk_l, hy, disk_r, hy + head_h}, px_head,
+                   DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING, kDim, alpha);
+        sort_arrow(4, disk_l);
+        hit_cell(4, disk_l, disk_r);
+    }
+    {
+        ComPtr<ID2D1SolidColorBrush> rule;
+        ctx->CreateSolidColorBrush(D2D1_COLOR_F{1.f, 1.f, 1.f, 0.10f * alpha},
+                                   rule.GetAddressOf());
+        if (rule) {
+            ctx->FillRectangle(D2D1_RECT_F{left, hy + head_h, right, hy + head_h + 1.f},
+                               rule.Get());
+        }
+    }
+
+    const D2D1_COLOR_F kScoreColor{1.00f, 0.84f, 0.54f, 1.f};
+    const D2D1_COLOR_F kCpuColor{0.20f, 0.56f, 1.00f, 1.f};
+    const D2D1_COLOR_F kMemColor{0.18f, 0.78f, 0.66f, 1.f};
+    const D2D1_COLOR_F kDiskColor{0.62f, 0.50f, 1.00f, 1.f};
+
+    // Click-sort: the daemon ships rows ranked by score; re-rank locally so a
+    // header click reorders instantly, without a daemon round trip.
+    std::vector<const DCompTree::ProcTopRow*> order;
+    order.reserve(rows.size());
+    for (const auto& r : rows) order.push_back(&r);
+    if (view.sort_col >= 2 && view.sort_col <= 6) {
+        auto metric = [&](const DCompTree::ProcTopRow* r) -> double {
+            switch (view.sort_col) {
+                case 2: return r->cpu;
+                case 3: return r->mem_mb;
+                case 4: return r->disk_kbps;
+                case 5: return double(r->threads);
+                default: return double(r->handles);
+            }
+        };
+        std::stable_sort(order.begin(), order.end(), [&](const auto* a, const auto* b) {
+            const double ka = metric(a), kb = metric(b);
+            return view.sort_dir ? ka < kb : ka > kb;
+        });
+    } else if (view.sort_col == 1 && view.sort_dir == 1) {
+        std::stable_sort(order.begin(), order.end(), [](const auto* a, const auto* b) {
+            return a->score < b->score;
+        });
+    }
+
+    float y = hy + head_h + 1.f;
+    int shown = 0;
+    // Display order is published so the overlay can map a click back to the
+    // row the user actually sees (the daemon's order differs once the user
+    // sorts by another column).
+    if (display) {
+        display->clear();
+        display->reserve(order.size());
+        for (const auto* rp : order) {
+            display->push_back(int(rp - rows.data()));
+        }
+    }
+    // Hover / selection are stored as PIDs; resolve them against the CURRENT
+    // order so a daemon refresh (which re-sorts) cannot move the highlight
+    // onto a different process.
+    const int scroll = pointer ? pointer->scroll : 0;
+    int hover_row = -1;
+    int selected_row = -1;
+    if (pointer) {
+        if (pointer->hover_pid > 0) {
+            for (size_t i = 0; i < order.size(); ++i) {
+                if (order[i]->pid == pointer->hover_pid) {
+                    hover_row = int(i);
+                    break;
+                }
+            }
+        } else if (pointer->hover_row >= 0) {
+            hover_row = pointer->hover_row;
+        }
+        if (pointer->selected_pid > 0) {
+            for (size_t i = 0; i < order.size(); ++i) {
+                if (order[i]->pid == pointer->selected_pid) {
+                    selected_row = int(i);
+                    break;
+                }
+            }
+        } else if (pointer->selected_row >= 0) {
+            selected_row = pointer->selected_row;
+        }
+    }
+    for (size_t display_index = 0; display_index < order.size(); ++display_index) {
+        // Scrolled-away rows keep their slot in the display order but are not
+        // painted (the wheel scrolls the table).
+        if (int(display_index) < scroll) continue;
+        if (max_rows > 0 && shown >= max_rows) break;
+        const auto* rp = order[display_index];
+        const auto& r = *rp;
+        ++shown;
+        const int cpu_lv = level_at(r.cpu, kProcCpuWarn, kProcCpuCrit);
+        const int mem_lv = level_at(r.mem_mb, kProcMemWarn, kProcMemCrit);
+        const int dsk_lv = level_at(r.disk_kbps, kProcDiskWarn, kProcDiskCrit);
+        // Pointer feedback: the hovered row gets a faint wash, the selected
+        // row a brighter one plus an accent bar on the left.
+        if (int(display_index) == hover_row || int(display_index) == selected_row) {
+            const bool selected = int(display_index) == selected_row;
+            ComPtr<ID2D1SolidColorBrush> hl;
+            ctx->CreateSolidColorBrush(
+                D2D1_COLOR_F{1.f, 1.f, 1.f, selected ? 0.10f : 0.05f}, hl.GetAddressOf());
+            if (hl) {
+                ctx->FillRectangle(D2D1_RECT_F{left - 4.f, y - 1.f, right, y + row_h - 2.f},
+                                   hl.Get());
+            }
+            if (selected) {
+                ComPtr<ID2D1SolidColorBrush> bar;
+                ctx->CreateSolidColorBrush(D2D1_COLOR_F{0.20f, 0.56f, 1.f, 0.95f}, bar.GetAddressOf());
+                if (bar) {
+                    ctx->FillRectangle(D2D1_RECT_F{left - 4.f, y - 1.f, left - 1.f, y + row_h - 2.f},
+                                       bar.Get());
+                }
+            }
+        }
+        // Like taskinformer, only the metric cells carry emphasis colour; the
+        // process name and the row itself stay neutral so a busy row does not
+        // turn into a block of red.
+        table_text(ctx, dw, r.name.c_str(),
+                   D2D1_RECT_F{name_l, y, name_r, y + px_value * 1.5f}, px_value,
+                   DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING,
+                   D2D1_COLOR_F{1.f, 0.98f, 0.96f, 0.94f}, alpha);
+        if (view.category) {
+            table_text(ctx, dw, kCategoryLabel(r.category),
+                       D2D1_RECT_F{cat_l, y, cat_r, y + px_value * 1.5f}, px_value,
+                       DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER,
+                       D2D1_COLOR_F{1.f, 1.f, 1.f, 0.62f}, alpha);
+        }
+
+        wchar_t buf[32];
+        if (view.score) {
+            swprintf_s(buf, L"%.1f", r.score);
+            table_text(ctx, dw, buf, D2D1_RECT_F{score_l, y, score_r, y + px_value * 1.5f},
+                       px_value, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_TRAILING,
+                       kValue, alpha);
+            table_bar(ctx, D2D1_RECT_F{score_l, y, score_r, y + row_h - 2.f},
+                      max_score > 0.f ? r.score / max_score : 0.f, kScoreColor, alpha);
+        }
+
+        if (view.threads) {
+            swprintf_s(buf, L"%d", r.threads);
+            table_text(ctx, dw, buf, D2D1_RECT_F{thr_l, y, thr_r, y + px_value * 1.5f},
+                       px_value, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING,
+                       D2D1_COLOR_F{1.f, 1.f, 1.f, 0.72f}, alpha);
+        }
+
+        if (view.handles) {
+            swprintf_s(buf, L"%d", r.handles);
+            table_text(ctx, dw, buf, D2D1_RECT_F{hdl_l, y, hdl_r, y + px_value * 1.5f},
+                       px_value, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING,
+                       D2D1_COLOR_F{1.f, 1.f, 1.f, 0.72f}, alpha);
+        }
+
+        if (view.cpu) {
+            D2D1_COLOR_F accent = severity_color(51, 143, 255, cpu_lv);
+            swprintf_s(buf, L"%.0f%%", r.cpu);
+            table_text(ctx, dw, buf, D2D1_RECT_F{cpu_l, y, cpu_r, y + px_value * 1.5f},
+                       px_value,
+                       cpu_lv > 0 ? DWRITE_FONT_WEIGHT_BOLD : DWRITE_FONT_WEIGHT_NORMAL,
+                       DWRITE_TEXT_ALIGNMENT_TRAILING,
+                       cpu_lv > 0 ? accent : kValue, alpha);
+            table_bar(ctx, D2D1_RECT_F{cpu_l, y, cpu_r, y + row_h - 2.f},
+                      max_cpu > 0.f ? r.cpu / max_cpu : 0.f, accent, alpha);
+        }
+
+        if (view.mem) {
+            D2D1_COLOR_F accent = severity_color(46, 199, 168, mem_lv);
+            if (r.mem_mb >= 1024.f) {
+                swprintf_s(buf, L"%.1fG", r.mem_mb / 1024.f);
+            } else {
+                swprintf_s(buf, L"%.0fM", r.mem_mb);
+            }
+            table_text(ctx, dw, buf, D2D1_RECT_F{mem_l, y, mem_r, y + px_value * 1.5f},
+                       px_value,
+                       mem_lv > 0 ? DWRITE_FONT_WEIGHT_BOLD : DWRITE_FONT_WEIGHT_NORMAL,
+                       DWRITE_TEXT_ALIGNMENT_TRAILING,
+                       mem_lv > 0 ? accent : kValue, alpha);
+            table_bar(ctx, D2D1_RECT_F{mem_l, y, mem_r, y + row_h - 2.f},
+                      max_mem > 0.f ? r.mem_mb / max_mem : 0.f, accent, alpha);
+        }
+
+        if (view.disk) {
+            D2D1_COLOR_F accent = severity_color(159, 128, 255, dsk_lv);
+            if (r.disk_kbps >= 1024.f) {
+                swprintf_s(buf, L"%.1fM/s", r.disk_kbps / 1024.f);
+            } else {
+                swprintf_s(buf, L"%.0fK/s", r.disk_kbps);
+            }
+            table_text(ctx, dw, buf, D2D1_RECT_F{disk_l, y, disk_r, y + px_value * 1.5f},
+                       px_value,
+                       dsk_lv > 0 ? DWRITE_FONT_WEIGHT_BOLD : DWRITE_FONT_WEIGHT_NORMAL,
+                       DWRITE_TEXT_ALIGNMENT_TRAILING,
+                       dsk_lv > 0 ? accent : kValue, alpha);
+            table_bar(ctx, D2D1_RECT_F{disk_l, y, disk_r, y + row_h - 2.f},
+                      max_disk > 0.f ? r.disk_kbps / max_disk : 0.f, accent, alpha);
+        }
+
+        if (hits) {
+            // The whole row is clickable, not just the name cell.
+            hits->push_back(DCompTree::ProcTopHit{
+                RECT{LONG(left - 4.f), LONG(y - 1.f), LONG(right), LONG(y + row_h - 2.f)}, 0, 1,
+                int(display_index)});
+        }
+        y += row_h;
+    }
+
+    // Footer: the selected row's details replace the verdict line while a row
+    // is selected — the user asked "what is this process?", not a summary.
+    if (selected_row >= 0 && selected_row < int(order.size())) {
+        const auto& r = *order[selected_row];
+        wchar_t detail[512];
+        const wchar_t* path = r.image_path.empty() ? L"（路径未知）" : r.image_path.c_str();
+        if (r.mem_mb >= 1024.f) {
+            swprintf_s(detail, L"选中：%s · PID %d · %s · CPU %.0f%% · 内存 %.1f GB",
+                       r.name.c_str(), r.pid, path, r.cpu, r.mem_mb / 1024.f);
+        } else {
+            swprintf_s(detail, L"选中：%s · PID %d · %s · CPU %.0f%% · 内存 %.0f MB",
+                       r.name.c_str(), r.pid, path, r.cpu, r.mem_mb);
+        }
+        table_text(ctx, dw, detail,
+                   D2D1_RECT_F{left, y + 4.f * scale, right, y + 22.f * scale}, 13.f * scale,
+                   DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING,
+                   D2D1_COLOR_F{0.72f, 0.84f, 1.f, 0.92f}, alpha);
+    } else if (view.verdict) {
+        // The verdict talks about the TOP VISIBLE row, not the daemon's #1 —
+        // after a scroll the first row on screen is the interesting one.
+        const auto& top_row = order.empty() ? rows.front() : *order.front();
+        wchar_t verdict[160];
+        if (top_row.mem_mb >= 1024.f) {
+            swprintf_s(verdict, L"整体判断：热点是 %s（CPU %.0f%%，工作集 %.1f GB）",
+                       top_row.name.c_str(), top_row.cpu, top_row.mem_mb / 1024.f);
+        } else {
+            swprintf_s(verdict, L"整体判断：热点是 %s（CPU %.0f%%，工作集 %.0f MB）",
+                       top_row.name.c_str(), top_row.cpu, top_row.mem_mb);
+        }
+        table_text(ctx, dw, verdict,
+                   D2D1_RECT_F{left, y + 4.f * scale, right, y + 22.f * scale}, 13.f * scale,
+                   DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING,
+                   D2D1_COLOR_F{1.f, 1.f, 1.f, 0.72f}, alpha);
+    }
+}
+
+constexpr float kHotspotH = 88.f;
+constexpr float kCoreStripH = 50.f;
+
+/// One thin bar per logical processor, taskinformer style: bottom-anchored
+/// fill over a dim track, amber above 60% and red above 85%.
+static void paint_proctop_cores(ID2D1DeviceContext* ctx, IDWriteFactory* dw,
+                                D2D1_SIZE_F size, const std::vector<unsigned>& cores,
+                                float top, float scale, float alpha) {
+    if (cores.empty()) return;
+    const float left = kCardPad + 6.f;
+    const float right = size.width - kCardPad;
+    unsigned sum = 0, peak = 0, peak_i = 0;
+    for (size_t i = 0; i < cores.size(); ++i) {
+        sum += cores[i];
+        if (cores[i] > peak) {
+            peak = cores[i];
+            peak_i = unsigned(i);
+        }
+    }
+    const unsigned avg = unsigned(sum / cores.size());
+    wchar_t head[160];
+    swprintf_s(head, L"每核负载 · %u 核 · 平均 %u%% · 最高 %u%% (核 %u)",
+               unsigned(cores.size()), avg, peak, peak_i + 1);
+    table_text(ctx, dw, head, D2D1_RECT_F{left, top, right, top + 18.f * scale},
+               12.f * scale, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING,
+               D2D1_COLOR_F{1.f, 1.f, 1.f, 0.62f}, alpha);
+
+    const float bar_top = top + 20.f * scale;
+    const float bar_h = 24.f * scale;
+    const float avail = right - left;
+    const int n = int(cores.size());
+    const float gap = n > 48 ? 1.f : 2.f;
+    const float cell = avail / float(n);
+    const float bw = std::max(2.f, cell - gap);
+    ComPtr<ID2D1SolidColorBrush> track;
+    ctx->CreateSolidColorBrush(D2D1_COLOR_F{1.f, 1.f, 1.f, 0.07f * alpha},
+                               track.GetAddressOf());
+    for (int i = 0; i < n; ++i) {
+        const float x = left + float(i) * cell;
+        if (track) {
+            ctx->FillRectangle(D2D1_RECT_F{x, bar_top, x + bw, bar_top + bar_h}, track.Get());
+        }
+        const int lv = level_at(float(cores[i]), 60.f, 85.f);
+        D2D1_COLOR_F c = severity_color(51, 143, 255, lv);
+        const float hgt = bar_h * (float(cores[i]) / 100.f);
+        if (hgt <= 0.f) continue;
+        ComPtr<ID2D1SolidColorBrush> fill;
+        ctx->CreateSolidColorBrush(D2D1_COLOR_F{c.r, c.g, c.b, 0.95f * alpha},
+                                   fill.GetAddressOf());
+        if (fill) {
+            ctx->FillRectangle(D2D1_RECT_F{x, bar_top + bar_h - hgt, x + bw, bar_top + bar_h},
+                               fill.Get());
+        }
+    }
+}
+
+/// Three accent cards spotlighting the busiest process per metric — the
+/// taskinformer "at a glance" row. Values turn amber/red at the same
+/// per-process thresholds the table cells use.
+static void paint_proctop_hotspots(ID2D1DeviceContext* ctx, IDWriteFactory* dw,
+                                   D2D1_SIZE_F size,
+                                   const std::vector<DCompTree::ProcTopRow>& rows,
+                                   float top, float scale, float alpha) {
+    if (rows.empty()) return;
+    const DCompTree::ProcTopRow* best[3] = {nullptr, nullptr, nullptr};
+    for (const auto& r : rows) {
+        if (!best[0] || r.cpu > best[0]->cpu) best[0] = &r;
+        if (!best[1] || r.mem_mb > best[1]->mem_mb) best[1] = &r;
+        if (!best[2] || r.disk_kbps > best[2]->disk_kbps) best[2] = &r;
+    }
+    const float left = kCardPad + 6.f;
+    const float right = size.width - kCardPad;
+    const float gap = 10.f * scale;
+    const float w = (right - left - gap * 2.f) / 3.f;
+    const float h = kHotspotH * scale;
+    static const wchar_t* kTitles[3] = {L"CPU 最高", L"内存 最大", L"磁盘 最忙"};
+    for (int i = 0; i < 3; ++i) {
+        const auto* r = best[i];
+        if (!r) continue;
+        const float x = left + float(i) * (w + gap);
+        int level = 0;
+        wchar_t value[32];
+        D2D1_COLOR_F accent{0.2f, 0.56f, 1.f, 1.f};
+        if (i == 0) {
+            level = level_at(r->cpu, kProcCpuWarn, kProcCpuCrit);
+            swprintf_s(value, L"%.1f%%", r->cpu);
+            accent = severity_color(51, 143, 255, level);
+        } else if (i == 1) {
+            level = level_at(r->mem_mb, kProcMemWarn, kProcMemCrit);
+            if (r->mem_mb >= 1024.f) {
+                swprintf_s(value, L"%.1fG", r->mem_mb / 1024.f);
+            } else {
+                swprintf_s(value, L"%.0fM", r->mem_mb);
+            }
+            accent = severity_color(46, 199, 168, level);
+        } else {
+            level = level_at(r->disk_kbps, kProcDiskWarn, kProcDiskCrit);
+            if (r->disk_kbps >= 1024.f) {
+                swprintf_s(value, L"%.1fM/s", r->disk_kbps / 1024.f);
+            } else {
+                swprintf_s(value, L"%.0fK/s", r->disk_kbps);
+            }
+            accent = severity_color(159, 128, 255, level);
+        }
+        ComPtr<ID2D1SolidColorBrush> fill;
+        ctx->CreateSolidColorBrush(D2D1_COLOR_F{1.f, 1.f, 1.f, 0.055f * alpha},
+                                   fill.GetAddressOf());
+        if (fill) {
+            D2D1_ROUNDED_RECT rr{D2D1_RECT_F{x, top, x + w, top + h}, 12.f, 12.f};
+            ctx->FillRoundedRectangle(rr, fill.Get());
+        }
+        ComPtr<ID2D1SolidColorBrush> stripe;
+        ctx->CreateSolidColorBrush(D2D1_COLOR_F{accent.r, accent.g, accent.b,
+                                                (level > 0 ? 0.95f : 0.7f) * alpha},
+                                   stripe.GetAddressOf());
+        if (stripe) {
+            D2D1_ROUNDED_RECT rr{D2D1_RECT_F{x + 4.f, top + 12.f, x + 8.f, top + h - 12.f},
+                                 2.f, 2.f};
+            ctx->FillRoundedRectangle(rr, stripe.Get());
+        }
+        table_text(ctx, dw, kTitles[i],
+                   D2D1_RECT_F{x + 16.f, top + 6.f, x + w - 8.f, top + 24.f * scale},
+                   11.5f * scale, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING,
+                   D2D1_COLOR_F{1.f, 1.f, 1.f, 0.5f}, alpha);
+        table_text(ctx, dw, value,
+                   D2D1_RECT_F{x + 16.f, top + 22.f * scale, x + w - 8.f, top + 52.f * scale},
+                   24.f * scale, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING,
+                   accent, alpha);
+        table_text(ctx, dw, r->name.c_str(),
+                   D2D1_RECT_F{x + 16.f, top + 58.f * scale, x + w - 8.f, top + h - 4.f},
+                   13.f * scale, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING,
+                   D2D1_COLOR_F{1.f, 0.98f, 0.96f, level > 0 ? 0.95f : 0.8f}, alpha);
+    }
+}
+
+static void text_painter_card(ID2D1DeviceContext* ctx, D2D1_SIZE_F size, void* user) {
+    ComPtr<ID2D1SolidColorBrush> bg;
+    ctx->CreateSolidColorBrush(D2D1_COLOR_F{0.03f, 0.045f, 0.07f, 0.68f}, bg.GetAddressOf());
+    if (bg) {
+        D2D1_ROUNDED_RECT rr{D2D1_RECT_F{0, 0, size.width, size.height}, 18.f, 18.f};
+        ctx->FillRoundedRectangle(rr, bg.Get());
+        ComPtr<ID2D1SolidColorBrush> border;
+        ctx->CreateSolidColorBrush(D2D1_COLOR_F{1.f, 1.f, 1.f, 0.10f}, border.GetAddressOf());
+        if (border) ctx->DrawRoundedRectangle(rr, border.Get(), 1.f);
+    }
+    ComPtr<ID2D1SolidColorBrush> accent;
+    ctx->CreateSolidColorBrush(D2D1_COLOR_F{0.f, 0.48f, 1.f, 0.85f}, accent.GetAddressOf());
+    if (accent) {
+        D2D1_ROUNDED_RECT bar{D2D1_RECT_F{0, 0, 4.f, size.height}, 2.f, 2.f};
+        ctx->FillRoundedRectangle(bar, accent.Get());
+    }
+    auto* p = static_cast<TextPaintCtx*>(user);
+    const DCompTree::ProcTopView fallback;
+    const DCompTree::ProcTopView& view = p->view ? *p->view : fallback;
+    const float s = float(p->scale);
+    const bool has_rows = p->rows && !p->rows->empty();
+
+    int nseries = 0;
+    if (view.graphs && p->levels) {
+        for (int i = 0; i < 4; ++i) {
+            if (p->graphs[i] && !p->graphs[i]->empty()) ++nseries;
+        }
+    }
+
+    float top = kCardPad;
+    if (p->stat && p->stat->valid && view.stats) {
+        paint_proctop_stats(ctx, p->dwrite, size, *p->stat, top, s, p->alpha, view);
+        top += proctop_stats_h(view) * s;
+    } else {
+        // No header strip: the title still needs its line before the table.
+        float title_h = (has_rows && p->header_lines > 0)
+                            ? p->font_px * s * 1.42f * float(p->header_lines)
+                            : 34.f * s;
+        top += title_h;
+    }
+    if (has_rows && view.hotspots) {
+        paint_proctop_hotspots(ctx, p->dwrite, size, *p->rows, top + 8.f * s, s, p->alpha);
+        top += (kHotspotH + 10.f) * s;
+    }
+    if (view.cores && p->cores && !p->cores->empty()) {
+        paint_proctop_cores(ctx, p->dwrite, size, *p->cores, top + 6.f * s, s, p->alpha);
+        top += kCoreStripH * s;
+    }
+
+    const float row_h = float(view.row_h) * s;
+    const bool has_selection = p->pointer && p->pointer->selected_pid != 0;
+    const float head_foot =
+        kTableHeadH * s + ((view.verdict || has_selection) ? (kTableFootH + 4.f) * s : 0.f);
+    const float chart_gap = kChartGap;
+    // Smallest chart band we accept: 42px per series plus label gaps.
+    const float min_chart =
+        nseries > 0 ? (42.f * s * float(nseries) + float(nseries - 1) * chart_gap + 14.f * s)
+                    : 0.f;
+
+    float table_top = top + 6.f * s;
+    float avail = size.height - kCardPad - table_top - 8.f * s;
+    int shown = 0;
+    if (has_rows && view.table) {
+        shown = view.table_rows > 0 ? std::min<int>(view.table_rows, int(p->rows->size()))
+                                    : int(p->rows->size());
+    }
+
+    float chart_band = 0.f;
+    if (shown > 0) {
+        if (view.table_rows > 0 && nseries > 0) {
+            // Capped table: the charts get the rest, but no single series
+            // should grow into a mostly-empty slab — once the band reaches
+            // 200px per series the surplus rows go back to the table.
+            const float max_chart =
+                200.f * s * float(nseries) + float(nseries - 1) * chart_gap + 14.f * s;
+            while (shown > 3 && head_foot + float(shown) * row_h + min_chart > avail) --shown;
+            while (shown < int(p->rows->size()) &&
+                   avail - (head_foot + float(shown + 1) * row_h) >= max_chart) {
+                ++shown;
+            }
+            chart_band = std::max(min_chart, avail - (head_foot + float(shown) * row_h));
+            chart_band = std::min(chart_band, std::max(max_chart, min_chart));
+        } else {
+            // Auto: fill the card with rows; charts keep their default band.
+            float fixed_chart = chart_band_h(nseries) * s;
+            int fit = int(std::max(0.f, (avail - head_foot - fixed_chart) / row_h));
+            shown = std::min(shown, std::max(0, fit));
+            chart_band = fixed_chart;
+        }
+        if (shown > 0) {
+            paint_proctop_table(ctx, p->dwrite, size, *p->rows, table_top, s, p->alpha, view,
+                                shown, p->hits, p->pointer, p->display);
+        }
+    } else if (nseries > 0) {
+        chart_band = std::max(min_chart, avail);
+    }
+
+    if (nseries > 0 && chart_band > 0.f) {
+        paint_graphs(ctx, p->dwrite, size, p->graphs, p->levels, p->alpha, chart_band);
+    }
+    text_painter(ctx, size, user);
 }
 
 void DCompTree::draw_clock(const wchar_t* text, int align, double scale, const RECT* anchor) {
@@ -396,7 +1538,7 @@ void DCompTree::draw_clock(const wchar_t* text, int align, double scale, const R
     align_rect(align, w, h, aw, ah, 28, &ox, &oy);
     clock_.visual->SetOffsetX(ax + ox);
     clock_.visual->SetOffsetY(ay + oy);
-    TextPaintCtx p{dwrite_.Get(), text, 0.85f, scale, 64.f, DWRITE_FONT_WEIGHT_SEMI_LIGHT};
+    TextPaintCtx p{dwrite_.Get(), text, 0.85f, scale, 64.f, DWRITE_FONT_WEIGHT_SEMI_LIGHT, 0.f};
     paint_text_layer(clock_, text_painter, &p);
 }
 
@@ -413,7 +1555,7 @@ void DCompTree::draw_lyric_current(const wchar_t* text, float alpha, int align, 
     align_rect(align, w, h, aw, ah, 44, &ox, &oy);
     lyric_.visual->SetOffsetX(ax + ox);
     lyric_.visual->SetOffsetY(ay + oy);
-    TextPaintCtx p{dwrite_.Get(), text, alpha, scale, 46.f, DWRITE_FONT_WEIGHT_NORMAL};
+    TextPaintCtx p{dwrite_.Get(), text, alpha, scale, 46.f, DWRITE_FONT_WEIGHT_NORMAL, 0.f};
     paint_text_layer(lyric_, text_painter, &p);
 }
 
@@ -435,7 +1577,7 @@ void DCompTree::draw_lyric_next(const wchar_t* text, int align, double scale, co
                       || align == NV_ALIGN_TOP_RIGHT;
     lyric_next_.visual->SetOffsetX(ax + ox);
     lyric_next_.visual->SetOffsetY(ay + (top_layout ? oy + 128.f : oy - 128.f));
-    TextPaintCtx p{dwrite_.Get(), text, 0.4f, scale * 0.6, 46.f, DWRITE_FONT_WEIGHT_NORMAL};
+    TextPaintCtx p{dwrite_.Get(), text, 0.4f, scale * 0.6, 46.f, DWRITE_FONT_WEIGHT_NORMAL, 0.f};
     paint_text_layer(lyric_next_, text_painter, &p);
 }
 
@@ -454,18 +1596,197 @@ void DCompTree::draw_text_widget(int slot_idx, const wchar_t* text, int align, d
     int ay = anchor ? anchor->top : 0;
     int aw = anchor ? anchor->right - anchor->left : width_;
     int ah = anchor ? anchor->bottom - anchor->top : height_;
-    int w = std::min(760, aw);
+    const bool detailed = slot_idx == int(NV_WIDGET_PROCTOP) - int(NV_WIDGET_TEXT);
+    const auto& view = proctop_view_;
+    // Monospaced 26px keeps the space-padded columns of the process table
+    // aligned; the card is sized from the same constant so the panel height
+    // tracks the row count exactly.
+    constexpr float kProctopPx = 26.f;
+    // The 68-cell process table measures ~990px in this face, so the card
+    // needs ~1030px of inner width; 1100 leaves a little slack on the 1200px
+    // portrait panel. With fill=1 the card instead stretches to the monitor
+    // work area minus a 28px margin on each side.
+    int w = std::min(detailed ? 1100 : 760, aw);
     int h = 340;
+    int lines = 1;
+    if (detailed) {
+        // Fit the glass card to the number of rows so a 5-row list and a
+        // 40-row list both look tight instead of leaving a large empty panel.
+        // The engine-painted table and the chart band add fixed reserves.
+        for (const wchar_t* q = text; q && *q; ++q) {
+            if (*q == L'\n') ++lines;
+        }
+        h = int(std::max(kProctopPx * float(scale) * 1.42f * float(lines),
+                         proctop_stat_.valid && view.stats ? proctop_stats_h(view) * float(scale)
+                                                           : 0.f) +
+                40.f +
+                (proctop_table_h(view.table_rows > 0
+                                     ? std::min(view.table_rows, proctop_row_count())
+                                     : proctop_row_count(),
+                                 view, proctop_selected_pid_ != 0) +
+                 chart_band_h(view.graphs ? proctop_graph_rows() : 0) +
+                 (view.hotspots && proctop_row_count() > 0 ? kHotspotH + 10.f : 0.f) +
+                 (view.cores && !proctop_cores_.empty() ? kCoreStripH : 0.f)) *
+                    float(scale));
+        h = std::max(140, std::min(h, 1080));
+        if (view.fill) {
+            w = std::max(360, std::min(aw - 56, 2400));
+            h = std::max(300, std::min(ah - 56, 2300));
+        }
+    }
     if (!ensure_text_layer(layer, w, h)) return;
     float ox = 0, oy = 0;
     align_rect(align, w, h, aw, ah, 28, &ox, &oy);
     layer.visual->SetOffsetX(ax + ox);
     layer.visual->SetOffsetY(ay + oy);
+    static int last_w = -1, last_h = -1, last_x = -1, last_y = -1;
+    if (detailed && (w != last_w || h != last_h || int(ax + ox) != last_x || int(ay + oy) != last_y)) {
+        NV_LOG_INFO(L"proctop layer w=%d h=%d x=%d y=%d", w, h, int(ax + ox), int(ay + oy));
+        last_w = w;
+        last_h = h;
+        last_x = int(ax + ox);
+        last_y = int(ay + oy);
+    }
     // Slightly smaller and dimmer than the clock; explicit \n in the feed
     // breaks lines (DirectWrite honors LF even with NO_WRAP).
-    TextPaintCtx p{dwrite_.Get(), text, 0.8f, scale, 34.f, DWRITE_FONT_WEIGHT_NORMAL};
-    paint_text_layer(layer, text_painter, &p);
+    TextPaintCtx p{dwrite_.Get(), text, detailed ? 0.92f : 0.8f, scale,
+                   detailed ? kProctopPx : 34.f, DWRITE_FONT_WEIGHT_NORMAL,
+                   detailed ? 18.f : 0.f,
+                   detailed ? mono_family(dwrite_.Get()) : L"Segoe UI"};
+    if (detailed) {
+        p.top_align = true;
+        p.bottom_reserve =
+            view.graphs ? chart_band_h(proctop_graph_rows()) * float(scale) : 0.f;
+        for (int i = 0; i < 4; ++i) p.graphs[i] = &proctop_graph_[i];
+        p.levels = proctop_level_;
+        p.header_lines = lines;
+        p.rows = &proctop_rows_;
+        p.stat = &proctop_stat_;
+        p.cores = &proctop_cores_;
+        p.hits = &proctop_hits_;
+        proctop_pointer_.hover_row = proctop_hover_row_;
+        proctop_pointer_.selected_row = proctop_selected_row_;
+        proctop_pointer_.hover_pid = proctop_hover_pid_;
+        proctop_pointer_.selected_pid = proctop_selected_pid_;
+        proctop_pointer_.scroll = proctop_scroll_;
+        p.pointer = &proctop_pointer_;
+        p.display = &proctop_display_;
+        p.view = &view;
+        proctop_hits_.clear();
+        proctop_card_rect_ = RECT{LONG(ax + ox), LONG(ay + oy), LONG(ax + ox + w),
+                                  LONG(ay + oy + h)};
+        proctop_card_shown_ = !text || !*text ? false : true;
+    }
+    paint_text_layer(layer, detailed ? text_painter_card : text_painter, &p);
+    if (detailed) {
+        std::lock_guard<std::mutex> lk(proctop_ui_mutex_);
+        proctop_hits_pub_ = proctop_hits_;
+        proctop_display_pub_ = proctop_display_;
+        proctop_card_pub_ = proctop_card_rect_;
+    }
 }
+
+int DCompTree::proctop_graph_rows() const {
+    int rows = 0;
+    for (int i = 0; i < 4; ++i) {
+        if (!proctop_graph_[i].empty()) ++rows;
+    }
+    return rows;
+}
+
+void DCompTree::set_proctop_graph(int series, const float* points, int count, int level) {
+    if (series < 0 || series >= 4) return;
+    int n = std::max(0, std::min(count, 256));
+    proctop_graph_[series].assign(points, points + n);
+    proctop_level_[series] = level;
+}
+
+void DCompTree::set_proctop_row(int index, int count, const wchar_t* name, int category,
+                                bool hot, float cpu, float mem_mb, float disk_kbps,
+                                float score, int threads, int handles) {
+    set_proctop_row_full(index, count, name, 0, nullptr, category, hot, cpu, mem_mb, disk_kbps,
+                         score, threads, handles);
+}
+
+void DCompTree::set_proctop_row_full(int index, int count, const wchar_t* name, int pid,
+                                     const wchar_t* image_path, int category, bool hot,
+                                     float cpu, float mem_mb, float disk_kbps, float score,
+                                     int threads, int handles) {
+    if (count <= 0) {
+        proctop_rows_.clear();
+        return;
+    }
+    count = std::min(count, 64);
+    if (index < 0 || index >= count) return;
+    if (int(proctop_rows_.size()) != count) proctop_rows_.resize(count);
+    auto& row = proctop_rows_[index];
+    row.name = name ? name : L"";
+    row.pid = pid;
+    row.image_path = image_path ? image_path : L"";
+    row.category = category;
+    row.hot = hot;
+    row.cpu = cpu;
+    row.mem_mb = mem_mb;
+    row.disk_kbps = disk_kbps;
+    row.score = score;
+    row.threads = threads;
+    row.handles = handles;
+}
+
+const DCompTree::ProcTopRow* DCompTree::proctop_display_row(int display_index) const {
+    std::lock_guard<std::mutex> lk(proctop_ui_mutex_);
+    if (display_index < 0 || display_index >= int(proctop_display_pub_.size())) return nullptr;
+    const int idx = proctop_display_pub_[display_index];
+    if (idx < 0 || idx >= int(proctop_rows_.size())) return nullptr;
+    return &proctop_rows_[idx];
+}
+
+/// Resolve a display index to its PID using the published display order.
+int DCompTree::proctop_pid_at(int display_index) const {
+    std::lock_guard<std::mutex> lk(proctop_ui_mutex_);
+    if (display_index < 0 || display_index >= int(proctop_display_pub_.size())) return 0;
+    const int idx = proctop_display_pub_[display_index];
+    if (idx < 0 || idx >= int(proctop_rows_.size())) return 0;
+    return proctop_rows_[idx].pid;
+}
+
+/// Hover / selection are remembered by PID: the daemon re-sorts on every
+/// refresh, so a row index would drift onto another process. A row without a
+/// PID (never happens in practice — every process has one) simply cannot be
+/// selected.
+void DCompTree::set_proctop_hover(int row) {
+    proctop_hover_row_ = row;
+    proctop_hover_pid_ = proctop_pid_at(row);
+}
+
+void DCompTree::set_proctop_selected(int row) {
+    proctop_selected_row_ = row;
+    proctop_selected_pid_ = proctop_pid_at(row);
+}
+
+void DCompTree::set_proctop_cores(int start, int count, const unsigned* percent) {
+    if (count <= 0 || start < 0) {
+        proctop_cores_.clear();
+        return;
+    }
+    size_t need = size_t(start) + size_t(count);
+    if (proctop_cores_.size() < need) proctop_cores_.resize(need, 0u);
+    for (int i = 0; i < count; ++i) {
+        proctop_cores_[size_t(start + i)] = percent ? percent[i] : 0u;
+    }
+}
+
+std::vector<DCompTree::ProcTopHit> DCompTree::proctop_header_hits() const {
+    std::lock_guard<std::mutex> lk(proctop_ui_mutex_);
+    return proctop_hits_pub_;
+}
+
+RECT DCompTree::proctop_card_rect() const {
+    std::lock_guard<std::mutex> lk(proctop_ui_mutex_);
+    return proctop_card_pub_;
+}
+
+bool DCompTree::proctop_card_visible() const { return proctop_card_shown_; }
 
 void DCompTree::clear_text_widget(int slot_idx) {
     if (slot_idx < 0 || slot_idx >= NVDESK_TEXT_SLOT_COUNT) return;
@@ -632,19 +1953,24 @@ void DCompTree::set_boxes(const std::vector<BoxRender>& boxes, int hover_box, in
     hover_box_ = hover_box;
     hover_item_ = hover_item;
 
+    bool structure_changed = box_layers_.size() != boxes.size();
     box_layers_.resize(boxes.size());
     for (size_t i = 0; i < boxes.size(); ++i) {
         const BoxRender& box = boxes[i];
         TextLayer& layer = box_layers_[i];
         int w = std::max(60, int(box.w));
         int h = std::max(60, int(box.h));
+        bool was_valid = layer.valid();
         if (!ensure_text_layer(layer, w, h)) continue;
+        if (!was_valid) structure_changed = true;
         layer.visual->SetOffsetX(box.x);
         layer.visual->SetOffsetY(box.y);
         BoxPaintCtx p{this, &box, i == hover_box_ ? hover_item_ : -1};
         paint_text_layer(layer, draw_box_panel, &p);
     }
-    layout_visuals();
+    // Rebuilding the visual tree on every box repaint makes the text widgets
+    // (proctop) blink; only relayout when layers were actually added/removed.
+    if (structure_changed) layout_visuals();
     commit();
 }
 

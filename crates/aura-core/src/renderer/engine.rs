@@ -1,6 +1,6 @@
 use super::desktop_windows::{
-    attach_window_to_desktop, cursor_position_for_scope, desktop_rect_for_scope,
-    place_window_over_desktop, show_desktop_window,
+    attach_window_to_desktop, cursor_position_for_scope, desktop_coverage_rect,
+    foreground_is_fullscreen, place_window_over_desktop, show_desktop_window,
 };
 use super::precompiled;
 use super::wgpu_runtime::WgpuRuntime;
@@ -90,17 +90,42 @@ impl ShaderRenderer {
         } = pending;
 
         if let Some(result_rx) = result_rx {
-            result_rx
-                .await
-                .context("shader renderer shutdown response channel closed before completion")??;
+            // A hung renderer must never turn "Exit" into a permanent hang:
+            // wait for the acknowledgement, but only for a bounded time.
+            match tokio::time::timeout(Duration::from_secs(3), result_rx).await {
+                Ok(Ok(Ok(()))) => {}
+                Ok(Ok(Err(error))) => {
+                    return Err(error).context("shader renderer shutdown failed");
+                }
+                Ok(Err(_)) => {
+                    return Err(anyhow!(
+                        "shader renderer shutdown response channel closed before completion"
+                    ));
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        "shader renderer did not acknowledge shutdown within 3s; proceeding without it"
+                    );
+                    return Ok(());
+                }
+            }
         }
 
-        tokio::task::spawn_blocking(move || join_handle.join())
-            .await
-            .context("failed to join shader renderer shutdown task")?
-            .map_err(|panic| {
-                anyhow!("shader renderer thread panicked during shutdown: {panic:?}")
-            })?;
+        match tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio::task::spawn_blocking(move || join_handle.join()),
+        )
+        .await
+        {
+            Ok(Ok(result)) => result
+                .map_err(|panic| anyhow!("shader renderer thread panicked during shutdown: {panic:?}"))?,
+            Ok(Err(error)) => {
+                return Err(error).context("failed to join shader renderer shutdown task");
+            }
+            Err(_) => {
+                tracing::warn!("shader renderer thread did not exit within 2s; leaving it detached");
+            }
+        }
 
         Ok(())
     }
@@ -206,6 +231,7 @@ struct RendererApp {
     enabled: bool,
     next_frame_at: Instant,
     next_geometry_poll_at: Instant,
+    next_fullscreen_check_at: Instant,
     geometry_poll_interval: Duration,
     last_desktop_rect: Option<DesktopRect>,
     frame_interval: Duration,
@@ -222,6 +248,7 @@ impl RendererApp {
         Self {
             frame_interval: frame_interval_for_target_fps(config.target_fps),
             next_geometry_poll_at: Instant::now() + geometry_poll_interval,
+            next_fullscreen_check_at: Instant::now(),
             geometry_poll_interval,
             last_desktop_rect: None,
             config,
@@ -277,7 +304,7 @@ impl RendererApp {
             return Ok(());
         };
 
-        let target_rect = desktop_rect_for_scope(config.desktop_scope);
+        let target_rect = desktop_coverage_rect(config.desktop_scope);
         if target_rect.width <= 0 || target_rect.height <= 0 {
             bail!(
                 "failed to size render window for config update: empty desktop bounds for {:?}",
@@ -319,7 +346,7 @@ impl RendererApp {
             return;
         };
 
-        let current_rect = desktop_rect_for_scope(self.config.desktop_scope);
+        let current_rect = desktop_coverage_rect(self.config.desktop_scope);
         if current_rect.width <= 0 || current_rect.height <= 0 {
             tracing::warn!(
                 x = current_rect.x,
@@ -521,8 +548,27 @@ impl ApplicationHandler<UserEvent> for RendererApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        // Games: a wallpaper window composited over the desktop forces DWM to
+        // keep composing and keeps the GPU busy, which shows up as mouse lag in
+        // fullscreen games. Hide the surface (and stop rendering) while a
+        // foreground app covers a whole monitor, then bring it back.
+        if self.enabled {
+            let now = Instant::now();
+            if now >= self.next_fullscreen_check_at {
+                self.next_fullscreen_check_at = now + Duration::from_millis(800);
+                let fullscreen = foreground_is_fullscreen();
+                if fullscreen != self.paused {
+                    self.paused = fullscreen;
+                    if let Some(window) = self.window.as_ref().cloned() {
+                        if let Ok(hwnd) = window_hwnd(window.as_ref()) {
+                            show_desktop_window(hwnd, !fullscreen);
+                        }
+                    }
+                }
+            }
+        }
         if self.paused || !self.enabled {
-            event_loop.set_control_flow(ControlFlow::Wait);
+            event_loop.set_control_flow(ControlFlow::WaitUntil(self.next_fullscreen_check_at));
             return;
         }
 
@@ -558,14 +604,17 @@ fn frame_interval_for_target_fps(target_fps: u16) -> Duration {
 
 fn resolve_shader_assets(config: &ShaderConfig) -> Result<&'static precompiled::ShaderAssets> {
     let shader_name = config.name.clone();
-    precompiled::shader_assets(&shader_name).ok_or_else(|| {
-        let available = precompiled::shader_names();
-        anyhow!(
-            "configured shader \"{}\" is not available; precompiled shaders: {}",
-            shader_name,
-            available.join(", ")
-        )
-    })
+    precompiled::shader_assets(&shader_name)
+        .or_else(|| precompiled::scene_assets(&shader_name))
+        .ok_or_else(|| {
+            let mut available = precompiled::shader_names();
+            available.extend(precompiled::scene_names());
+            anyhow!(
+                "configured shader \"{}\" is not available; precompiled shaders and scenes: {}",
+                shader_name,
+                available.join(", ")
+            )
+        })
 }
 
 fn window_hwnd(window: &Window) -> Result<HWND> {
