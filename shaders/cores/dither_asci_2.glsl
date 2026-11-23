@@ -48,7 +48,7 @@ vec3 aura_glass_normal(vec2 uv) {
     return normalize(vec3(height - aura_glass_height(uv + e), height - aura_glass_height(uv + e.yx), 0.02));
 }
 
-vec4 aura_main(vec2 fragCoord, AuraUniforms uniforms) {
+vec4 aura_main(vec2 fragCoord, NvdeskUniforms uniforms) {
     vec2 resolution = max(uniforms.resolution.xy, vec2(1.0));
     vec2 uv = fragCoord / resolution;
     vec2 mouse = uniforms.mouse.xy;

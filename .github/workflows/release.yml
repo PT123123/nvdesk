@@ -65,9 +65,9 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Path dist -Force | Out-Null
-          $exeName = "aura-${{ needs.validate.outputs.version }}-windows.exe"
+          $exeName = "nvdesk-${{ needs.validate.outputs.version }}-windows.exe"
           Copy-Item target\release\nvdesk.exe "dist\$exeName" -Force
-          Compress-Archive -Path "dist\$exeName" -DestinationPath "dist\aura-${{ needs.validate.outputs.version }}-windows.zip" -Force
+          Compress-Archive -Path "dist\$exeName" -DestinationPath "dist\nvdesk-${{ needs.validate.outputs.version }}-windows.zip" -Force
 
       - name: Package Squirrel artifacts
         shell: pwsh
@@ -78,10 +78,10 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Path release-assets -Force | Out-Null
-          Copy-Item "dist\aura-${{ needs.validate.outputs.version }}-windows.exe" release-assets -Force
-          Copy-Item "dist\aura-${{ needs.validate.outputs.version }}-windows.zip" release-assets -Force
-          Copy-Item "dist\squirrel\aura-${{ needs.validate.outputs.version }}-windows-installer.exe" release-assets -Force
-          Copy-Item "dist\squirrel\aura-${{ needs.validate.outputs.version }}-windows-installer.zip" release-assets -Force
+          Copy-Item "dist\nvdesk-${{ needs.validate.outputs.version }}-windows.exe" release-assets -Force
+          Copy-Item "dist\nvdesk-${{ needs.validate.outputs.version }}-windows.zip" release-assets -Force
+          Copy-Item "dist\squirrel\nvdesk-${{ needs.validate.outputs.version }}-windows-installer.exe" release-assets -Force
+          Copy-Item "dist\squirrel\nvdesk-${{ needs.validate.outputs.version }}-windows-installer.zip" release-assets -Force
           Copy-Item dist\squirrel\RELEASES release-assets -Force
           Copy-Item dist\squirrel\*.nupkg release-assets -Force
 
@@ -131,7 +131,7 @@ jobs:
       - name: Test
         run: |
           cargo test --locked --all-targets
-          dbus-run-session -- env AURA_TEST_PRIVATE_BUS=1 cargo test --locked linux_desktop::tests::private_session_bus_roundtrip_and_single_instance_rejection -- --exact
+          dbus-run-session -- env NVDESK_TEST_PRIVATE_BUS=1 cargo test --locked linux_desktop::tests::private_session_bus_roundtrip_and_single_instance_rejection -- --exact
 
       - name: Build release
         run: cargo build --release --locked
@@ -142,20 +142,20 @@ jobs:
           ARCH: ${{ matrix.arch }}
         run: |
           test "$(uname -m)" = "$ARCH"
-          ./target/release/aura --version | grep -F "Version $VERSION"
-          bash scripts/linux/check-glibc.sh target/release/aura
+          ./target/release/nvdesk --version | grep -F "Version $VERSION"
+          bash scripts/linux/check-glibc.sh target/release/nvdesk
           SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) \
             bash scripts/linux/package-release.sh \
               --version "$VERSION" \
               --arch "$ARCH" \
-              --binary target/release/aura \
+              --binary target/release/nvdesk \
               --output release-assets
 
       - name: Upload Linux asset
         uses: actions/upload-artifact@v7
         with:
           name: release-linux-${{ matrix.arch }}
-          path: release-assets/aura-linux-${{ matrix.arch }}.tar.gz
+          path: release-assets/nvdesk-linux-${{ matrix.arch }}.tar.gz
           if-no-files-found: error
 
   build_macos_arm64:
@@ -186,11 +186,11 @@ jobs:
 
       - name: Validate and package release
         run: |
-          test "$(lipo -archs target/aarch64-apple-darwin/release/aura)" = arm64
-          target/aarch64-apple-darwin/release/aura --version | grep -F "Version ${{ needs.validate.outputs.version }}"
+          test "$(lipo -archs target/aarch64-apple-darwin/release/nvdesk)" = arm64
+          target/aarch64-apple-darwin/release/nvdesk --version | grep -F "Version ${{ needs.validate.outputs.version }}"
           bash scripts/macos/package-release.sh \
             --version "${{ needs.validate.outputs.version }}" \
-            --binary target/aarch64-apple-darwin/release/aura \
+            --binary target/aarch64-apple-darwin/release/nvdesk \
             --output release-assets
 
       - name: Upload macOS assets
@@ -198,8 +198,8 @@ jobs:
         with:
           name: release-macos-arm64
           path: |
-            release-assets/aura-macos-arm64.dmg
-            release-assets/aura-macos-arm64.tar.gz
+            release-assets/nvdesk-macos-arm64.dmg
+            release-assets/nvdesk-macos-arm64.tar.gz
           if-no-files-found: error
 
   publish_draft:
@@ -221,8 +221,8 @@ jobs:
           bash scripts/linux/generate-manifest.sh \
             "${{ needs.validate.outputs.version }}" \
             release-assets \
-            release-assets/aura-linux-manifest
-          cat release-assets/aura-linux-manifest
+            release-assets/nvdesk-linux-manifest
+          cat release-assets/nvdesk-linux-manifest
 
       - name: Generate release checksums
         working-directory: release-assets

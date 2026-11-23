@@ -10,12 +10,12 @@ fi
 version=$1
 asset_dir=$2
 output=$3
-repo="${GITHUB_REPOSITORY:-hmerritt/aura}"
+repo="${GITHUB_REPOSITORY:-hmerritt/nvdesk}"
 
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { printf 'Invalid version: %s\n' "$version" >&2; exit 1; }
 
-x86_name="aura-linux-x86_64.tar.gz"
-arm_name="aura-linux-aarch64.tar.gz"
+x86_name="nvdesk-linux-x86_64.tar.gz"
+arm_name="nvdesk-linux-aarch64.tar.gz"
 [[ -f "$asset_dir/$x86_name" ]] || { printf 'Missing %s\n' "$asset_dir/$x86_name" >&2; exit 1; }
 [[ -f "$asset_dir/$arm_name" ]] || { printf 'Missing %s\n' "$asset_dir/$arm_name" >&2; exit 1; }
 

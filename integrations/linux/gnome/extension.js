@@ -11,13 +11,13 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 
-const AURA_BUS = 'io.github.hmerritt.Aura';
-const COMPANION_BUS = 'io.github.hmerritt.Aura.Gnome';
-const AURA_PATH = '/io/github/hmerritt/Aura';
+const NVDESK_BUS = 'io.github.hmerritt.Nvdesk';
+const COMPANION_BUS = 'io.github.hmerritt.Nvdesk.Gnome';
+const NVDESK_PATH = '/io/github/hmerritt/Nvdesk';
 const SHADER_STARTUP_TIMEOUT_MS = 5000;
 
-const AuraXml = `<node>
-  <interface name="io.github.hmerritt.Aura1">
+const NvdeskXml = `<node>
+  <interface name="io.github.hmerritt.Nvdesk1">
     <method name="GetSnapshot"><arg type="s" direction="out"/></method>
     <method name="NextBackground"/>
     <method name="ReloadSettings"/>
@@ -33,12 +33,12 @@ const AuraXml = `<node>
   </interface>
 </node>`;
 
-const AuraProxy = Gio.DBusProxy.makeProxyWrapper(AuraXml);
+const NvdeskProxy = Gio.DBusProxy.makeProxyWrapper(NvdeskXml);
 
 const shaderEffectClasses = new Map();
 let shaderEffectTypeSerial = 0;
 
-function getAuraShaderEffectClass(core) {
+function getNvdeskShaderEffectClass(core) {
     if (typeof core !== 'string' || core.trim() === '')
         throw new Error('GNOME shader source must be a non-empty string');
     const cached = shaderEffectClasses.get(core);
@@ -46,35 +46,35 @@ function getAuraShaderEffectClass(core) {
         return cached;
 
     const shaderCore = core;
-    const typeName = `AuraShaderEffect${++shaderEffectTypeSerial}`;
-    const AuraShaderEffect = GObject.registerClass({
+    const typeName = `NvdeskShaderEffect${++shaderEffectTypeSerial}`;
+    const NvdeskShaderEffect = GObject.registerClass({
         GTypeName: typeName,
         Signals: {
             'first-frame': {},
             'paint-error': {param_types: [GObject.TYPE_STRING]},
         },
-    }, class AuraShaderEffect extends Shell.GLSLEffect {
+    }, class NvdeskShaderEffect extends Shell.GLSLEffect {
         _init(colorSpace) {
             super._init();
             this._colorSpace = colorSpace;
-            this._time = this.get_uniform_location('aura_time_seconds');
-            this._frame = this.get_uniform_location('aura_frame_index');
-            this._mouseEnabled = this.get_uniform_location('aura_mouse_enabled');
-            this._resolution = this.get_uniform_location('aura_resolution');
-            this._mouse = this.get_uniform_location('aura_mouse');
-            this._srgb = this.get_uniform_location('aura_color_space_srgb');
+            this._time = this.get_uniform_location('nvdesk_time_seconds');
+            this._frame = this.get_uniform_location('nvdesk_frame_index');
+            this._mouseEnabled = this.get_uniform_location('nvdesk_mouse_enabled');
+            this._resolution = this.get_uniform_location('nvdesk_resolution');
+            this._mouse = this.get_uniform_location('nvdesk_mouse');
+            this._srgb = this.get_uniform_location('nvdesk_color_space_srgb');
         }
 
         vfunc_build_pipeline() {
             const declarations = `
-uniform float aura_time_seconds;
-uniform float aura_frame_index;
-uniform float aura_mouse_enabled;
-uniform vec4 aura_resolution;
-uniform vec4 aura_mouse;
-uniform float aura_color_space_srgb;
+uniform float nvdesk_time_seconds;
+uniform float nvdesk_frame_index;
+uniform float nvdesk_mouse_enabled;
+uniform vec4 nvdesk_resolution;
+uniform vec4 nvdesk_mouse;
+uniform float nvdesk_color_space_srgb;
 ${shaderCore}
-vec3 aura_linear_to_srgb(vec3 value) {
+vec3 nvdesk_linear_to_srgb(vec3 value) {
     vec3 low = value * 12.92;
     vec3 high = 1.055 * pow(max(value, vec3(0.0)), vec3(1.0 / 2.4)) - vec3(0.055);
     return vec3(
@@ -84,20 +84,20 @@ vec3 aura_linear_to_srgb(vec3 value) {
     );
 }`;
             const code = `
-vec2 aura_size = max(aura_resolution.xy, vec2(1.0));
-vec2 aura_coord = floor(cogl_tex_coord_in[0].xy * aura_size) + vec2(0.5);
-AuraUniforms aura_values = AuraUniforms(
-    aura_time_seconds,
-    max(aura_frame_index, 0.0),
-    max(aura_mouse_enabled, 0.0),
+vec2 nvdesk_size = max(nvdesk_resolution.xy, vec2(1.0));
+vec2 nvdesk_coord = floor(cogl_tex_coord_in[0].xy * nvdesk_size) + vec2(0.5);
+NvdeskUniforms nvdesk_values = NvdeskUniforms(
+    nvdesk_time_seconds,
+    max(nvdesk_frame_index, 0.0),
+    max(nvdesk_mouse_enabled, 0.0),
     0.0,
-    aura_resolution,
-    aura_mouse
+    nvdesk_resolution,
+    nvdesk_mouse
 );
-vec4 aura_result = aura_main(aura_coord, aura_values);
-if (aura_color_space_srgb > 0.5)
-    aura_result.rgb = aura_linear_to_srgb(aura_result.rgb);
-cogl_color_out = aura_result;`;
+vec4 nvdesk_result = nvdesk_main(nvdesk_coord, nvdesk_values);
+if (nvdesk_color_space_srgb > 0.5)
+    nvdesk_result.rgb = nvdesk_linear_to_srgb(nvdesk_result.rgb);
+cogl_color_out = nvdesk_result;`;
             this.add_glsl_snippet(Cogl.SnippetHook.FRAGMENT, declarations, code, true);
         }
 
@@ -129,20 +129,20 @@ cogl_color_out = aura_result;`;
             this.queue_repaint();
         }
     });
-    shaderEffectClasses.set(core, AuraShaderEffect);
-    return AuraShaderEffect;
+    shaderEffectClasses.set(core, NvdeskShaderEffect);
+    return NvdeskShaderEffect;
 }
 
-const AuraIndicator = GObject.registerClass(
-class AuraIndicator extends PanelMenu.Button {
+const NvdeskIndicator = GObject.registerClass(
+class NvdeskIndicator extends PanelMenu.Button {
     _init(extension) {
-        super._init(0.0, 'Aura');
+        super._init(0.0, 'Nvdesk');
         this._extension = extension;
         this.add_child(new St.Icon({
             icon_name: 'preferences-desktop-wallpaper-symbolic',
             style_class: 'system-status-icon',
         }));
-        this._stats = new PopupMenu.PopupMenuItem('Aura is connecting…', {reactive: false});
+        this._stats = new PopupMenu.PopupMenuItem('Nvdesk is connecting…', {reactive: false});
         this.menu.addMenuItem(this._stats);
         this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
         this._next = this._action('Next Background', 'NextBackground');
@@ -177,7 +177,7 @@ class AuraIndicator extends PanelMenu.Button {
     }
 });
 
-export default class AuraExtension extends Extension {
+export default class NvdeskExtension extends Extension {
     enable() {
         this._proxy = null;
         this._imageActor = null;
@@ -202,7 +202,7 @@ export default class AuraExtension extends Extension {
         );
         this._watchId = Gio.bus_watch_name(
             Gio.BusType.SESSION,
-            AURA_BUS,
+            NVDESK_BUS,
             Gio.BusNameWatcherFlags.NONE,
             () => this._connectProxy(),
             () => this._serviceVanished()
@@ -234,13 +234,13 @@ export default class AuraExtension extends Extension {
 
     _connectProxy() {
         this._disconnectProxy();
-        this._proxy = new AuraProxy(
+        this._proxy = new NvdeskProxy(
             Gio.DBus.session,
-            AURA_BUS,
-            AURA_PATH,
+            NVDESK_BUS,
+            NVDESK_PATH,
             (proxy, error) => {
                 if (error) {
-                    console.error(`Aura: failed to connect: ${error.message}`);
+                    console.error(`Nvdesk: failed to connect: ${error.message}`);
                     return;
                 }
                 this._snapshotSignalId = proxy.connectSignal(
@@ -248,7 +248,7 @@ export default class AuraExtension extends Extension {
                     (_proxy, _sender, [json]) => this._consumeSnapshot(json)
                 );
                 proxy.GetSnapshotRemote((result, callError) => {
-                    if (callError) console.error(`Aura: GetSnapshot failed: ${callError.message}`);
+                    if (callError) console.error(`Nvdesk: GetSnapshot failed: ${callError.message}`);
                     else this._consumeSnapshot(result[0]);
                 });
             }
@@ -275,7 +275,7 @@ export default class AuraExtension extends Extension {
             snapshot = JSON.parse(json);
             if (snapshot.version !== 1) throw new Error(`unsupported snapshot version ${snapshot.version}`);
         } catch (error) {
-            console.error(`Aura: invalid snapshot: ${error.message}`);
+            console.error(`Nvdesk: invalid snapshot: ${error.message}`);
             return;
         }
         this._snapshot = snapshot;
@@ -288,7 +288,7 @@ export default class AuraExtension extends Extension {
             this._applyRendererSnapshot(snapshot, forceRendererRebuild);
         } catch (error) {
             const detail = error.message ?? String(error);
-            console.error(`Aura: failed to apply ${snapshot.mode} renderer: ${detail}`);
+            console.error(`Nvdesk: failed to apply ${snapshot.mode} renderer: ${detail}`);
             if (snapshot.mode === 'shader') {
                 this._report(snapshot.rendererGeneration, 'error', detail);
                 this._destroyShader();
@@ -298,7 +298,7 @@ export default class AuraExtension extends Extension {
             this._syncIndicator(snapshot);
         } catch (error) {
             const detail = error.message ?? String(error);
-            console.error(`Aura: failed to update panel indicator: ${detail}`);
+            console.error(`Nvdesk: failed to update panel indicator: ${detail}`);
             this._destroyIndicator();
         }
     }
@@ -321,8 +321,8 @@ export default class AuraExtension extends Extension {
             return;
         }
         if (!this._indicator) {
-            this._indicator = new AuraIndicator(this);
-            Main.panel.addToStatusArea('aura', this._indicator);
+            this._indicator = new NvdeskIndicator(this);
+            Main.panel.addToStatusArea('nvdesk', this._indicator);
         }
         this._indicator.update(snapshot);
     }
@@ -360,9 +360,9 @@ export default class AuraExtension extends Extension {
         this._shaderActor.set_position(monitor.x, monitor.y);
         this._shaderActor.set_size(monitor.width, monitor.height);
         Main.layoutManager._backgroundGroup.add_child(this._shaderActor);
-        const ShaderEffect = getAuraShaderEffectClass(shader.gnomeGlsl);
+        const ShaderEffect = getNvdeskShaderEffectClass(shader.gnomeGlsl);
         this._shaderEffect = new ShaderEffect(shader.colorSpace);
-        this._shaderActor.add_effect_with_name('aura-shader', this._shaderEffect);
+        this._shaderActor.add_effect_with_name('nvdesk-shader', this._shaderEffect);
         this._rendererGeneration = snapshot.rendererGeneration;
         const generation = snapshot.rendererGeneration;
         const effect = this._shaderEffect;
@@ -434,7 +434,7 @@ export default class AuraExtension extends Extension {
     _failShader(generation, detail) {
         if (this._rendererGeneration !== generation || !this._shaderActor)
             return;
-        console.error(`Aura: ${detail}`);
+        console.error(`Nvdesk: ${detail}`);
         this._report(generation, 'error', detail);
         this._destroyShader();
     }
@@ -443,7 +443,7 @@ export default class AuraExtension extends Extension {
         if (this._rendererGeneration !== generation || !this._shaderActor ||
             this._shaderFailureSource)
             return;
-        console.error(`Aura: ${detail}`);
+        console.error(`Nvdesk: ${detail}`);
         this._report(generation, 'error', detail);
         if (this._frameSource)
             GLib.source_remove(this._frameSource);

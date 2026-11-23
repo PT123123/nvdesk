@@ -34,11 +34,11 @@ fi
 case "$desktop" in
     gnome)
         source_dir="$repo_root/integrations/linux/gnome"
-        target_dir="$HOME/.local/share/gnome-shell/extensions/aura@hmerritt.github.io"
+        target_dir="$HOME/.local/share/gnome-shell/extensions/nvdesk@hmerritt.github.io"
         ;;
     plasma)
         source_dir="$repo_root/integrations/linux/plasma"
-        target_dir="$HOME/.local/share/plasma/wallpapers/io.github.hmerritt.Aura"
+        target_dir="$HOME/.local/share/plasma/wallpapers/io.github.hmerritt.Nvdesk"
         ;;
 esac
 

@@ -5,7 +5,7 @@
 //
 // Use your mouse to move the camera around.
 
-// Shadertoy-style inputs, fed from AuraUniforms in aura_main below.
+// Shadertoy-style inputs, fed from NvdeskUniforms in aura_main below.
 vec2 iResolution = vec2(1.0);
 float iTime = 0.0;
 vec4 iMouse = vec4(0.0);
@@ -219,7 +219,7 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord) {
   fragColor = vec4(aces_tonemap(C * 2.0), 1.0);
 }
 
-vec4 aura_main(vec2 fragCoord, AuraUniforms uniforms) {
+vec4 aura_main(vec2 fragCoord, NvdeskUniforms uniforms) {
   iResolution = max(uniforms.resolution.xy, vec2(1.0));
   iTime = uniforms.time_seconds;
   iMouse = uniforms.mouse;

@@ -1,13 +1,13 @@
 # Verifies the wallpaper-backed keep-awake overlay on Windows.
 #
-# Starts `aura-ui --ambient-screen`, checks that the overlay takes the
+# Starts `nvdesk-ui --ambient-screen`, checks that the overlay takes the
 # foreground, that the input box receives keystrokes, and that Escape closes
 # it again. It captures the entire virtual desktop so taskbar coverage can be
 # inspected. Run it from the repository root with a release build in place:
 #
 #   powershell -ExecutionPolicy Bypass -File scripts\windows\verify-ambient-screen.ps1
 #
-# It leaves a screenshot of the desktop in %TEMP%\aura-verify-desktop.png.
+# It leaves a screenshot of the desktop in %TEMP%\nvdesk-verify-desktop.png.
 
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
@@ -27,12 +27,12 @@ public static class AuraVerifyWindow {
 $root = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $PSCommandPath))
 $binary = Join-Path $root 'target\release\nvdesk-ui.exe'
 if (-not (Test-Path $binary)) {
-    Write-Error "build the release binaries first: cargo build --release -p aura-ui"
+    Write-Error "build the release binaries first: cargo build --release -p nvdesk-ui"
     exit 1
 }
 
-$log = Join-Path $env:TEMP 'aura-verify.log'
-$desktop = Join-Path $env:TEMP 'aura-verify-desktop.png'
+$log = Join-Path $env:TEMP 'nvdesk-verify.log'
+$desktop = Join-Path $env:TEMP 'nvdesk-verify-desktop.png'
 
 function Take-Shot([string]$path, [int]$x, [int]$y, [int]$w, [int]$h) {
     $bmp = New-Object System.Drawing.Bitmap($w, $h)
@@ -71,7 +71,7 @@ try {
     } else {
         throw "could not read the overlay window bounds (HWND $($overlay.MainWindowHandle))"
     }
-    $wshell.SendKeys('hello-aura')
+    $wshell.SendKeys('hello-nvdesk')
     Start-Sleep -Seconds 1
 
     $bounds = [System.Windows.Forms.SystemInformation]::VirtualScreen

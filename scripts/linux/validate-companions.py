@@ -37,7 +37,7 @@ def forbid_text(path: Path, fragments: tuple[str, ...]) -> None:
 
 def main() -> None:
     gnome = load_json(GNOME / "metadata.json")
-    if gnome.get("uuid") != "aura@hmerritt.github.io":
+    if gnome.get("uuid") != "nvdesk@hmerritt.github.io":
         raise ValueError("GNOME metadata has the wrong extension UUID")
     versions = {int(version) for version in gnome.get("shell-version", [])}
     if 45 not in versions:
@@ -46,7 +46,7 @@ def main() -> None:
     plasma = load_json(PLASMA / "metadata.json")
     if plasma.get("KPackageStructure") != "Plasma/Wallpaper":
         raise ValueError("Plasma companion must be a wallpaper package")
-    if plasma.get("KPlugin", {}).get("Id") != "io.github.hmerritt.Aura":
+    if plasma.get("KPlugin", {}).get("Id") != "io.github.hmerritt.Nvdesk":
         raise ValueError("Plasma metadata has the wrong plugin ID")
 
     config_path = PLASMA / "contents" / "config" / "main.xml"

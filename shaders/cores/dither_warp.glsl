@@ -31,7 +31,7 @@ vec2 aura_rotate(vec2 uv, float angle) {
     return vec2(c * uv.x - s * uv.y, s * uv.x + c * uv.y);
 }
 
-vec4 aura_main(vec2 fragCoord, AuraUniforms uniforms) {
+vec4 aura_main(vec2 fragCoord, NvdeskUniforms uniforms) {
     const vec3 color_back = vec3(0.0);
     const vec3 color_front = vec3(19.0 / 255.0, 201.0 / 255.0, 49.0 / 255.0);
     vec2 resolution = max(uniforms.resolution.xy, vec2(1.0));

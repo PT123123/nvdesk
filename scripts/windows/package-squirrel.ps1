@@ -400,7 +400,7 @@ $workRoot = Join-Path $repoRoot "dist\squirrel-work"
 $inputDir = Join-Path $workRoot "input"
 $pkgDir = Join-Path $workRoot "pkg"
 $toolsDir = Join-Path $workRoot "tools"
-$nuspecPath = Join-Path $repoRoot "packaging\windows\squirrel\aura.nuspec"
+$nuspecPath = Join-Path $repoRoot "packaging\windows\squirrel\nvdesk.nuspec"
 $packageIconSourcePath = Join-Path $repoRoot "assets\tray.png"
 
 if (-not (Test-Path -LiteralPath $binaryFullPath)) {
@@ -450,7 +450,7 @@ if ($LASTEXITCODE -ne 0) {
     throw "NuGet pack failed."
 }
 
-$nupkgPath = Join-Path $pkgDir ("aura.{0}.nupkg" -f $Version)
+$nupkgPath = Join-Path $pkgDir ("nvdesk.{0}.nupkg" -f $Version)
 if (-not (Test-Path -LiteralPath $nupkgPath)) {
     $candidatePackage = Get-ChildItem -LiteralPath $pkgDir -Filter "*.nupkg" | Select-Object -First 1
     if ($candidatePackage) {
@@ -528,13 +528,13 @@ else {
     Write-Host "Update.exe was not emitted to release root; skipping marker scan for Update.exe."
 }
 
-$versionedSetup = Join-Path $outputFullPath ("aura-{0}-windows-installer.exe" -f $Version)
+$versionedSetup = Join-Path $outputFullPath ("nvdesk-{0}-windows-installer.exe" -f $Version)
 Copy-Item -LiteralPath $setupPath -Destination $versionedSetup -Force
 $versionedSetupHash = (Get-FileHash -LiteralPath $versionedSetup -Algorithm SHA256).Hash
 if ($versionedSetupHash -ne $setupHash) {
     throw "Versioned installer hash mismatch; copied installer does not match Setup.exe."
 }
-$versionedInstallerZip = Join-Path $outputFullPath ("aura-{0}-windows-installer.zip" -f $Version)
+$versionedInstallerZip = Join-Path $outputFullPath ("nvdesk-{0}-windows-installer.zip" -f $Version)
 Compress-Archive -Path $versionedSetup -DestinationPath $versionedInstallerZip -Force
 
 Write-Host "Squirrel packaging complete."

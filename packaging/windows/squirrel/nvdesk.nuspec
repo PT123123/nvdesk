@@ -1,0 +1,21 @@
+<?xml version="1.0"?>
+<package>
+  <metadata>
+    <id>nvdesk</id>
+    <version>$version$</version>
+    <title>nvdesk</title>
+    <authors>Harry Merritt</authors>
+    <owners>Harry Merritt</owners>
+    <description>A simple, lightweight, wallpaper manager with enhanced features.</description>
+    <projectUrl>https://github.com/hmerritt/nvdesk</projectUrl>
+    <icon>tray.png</icon>
+    <iconUrl>https://github.com/hmerritt/nvdesk/raw/master/assets/tray.png</iconUrl>
+    <requireLicenseAcceptance>false</requireLicenseAcceptance>
+    <language>en-US</language>
+  </metadata>
+  <files>
+    <file src="nvdesk.exe" target="lib\net45\nvdesk.exe" />
+    <file src="app.ico" target="lib\net45\app.ico" />
+    <file src="tray.png" target="tray.png" />
+  </files>
+</package>

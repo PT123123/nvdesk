@@ -1,0 +1,31 @@
+cask "nvdesk" do
+  version "@VERSION@"
+  sha256 "@DMG_SHA256@"
+
+  url "@DMG_URL@",
+      verified: "github.com/hmerritt/nvdesk/"
+  name "Nvdesk"
+  desc "Wallpaper manager with image rotation and live Metal shaders"
+  homepage "https://github.com/hmerritt/nvdesk"
+
+  depends_on arch: :arm64
+  depends_on macos: :sonoma
+
+  app "Nvdesk.app"
+
+  uninstall quit: "io.github.hmerritt.Nvdesk"
+
+  zap trash: [
+    "~/.cache/nvdesk",
+    "~/.config/nvdesk.hcl",
+    "~/.local/share/nvdesk",
+    "~/.local/state/nvdesk",
+    "~/Library/Application Support/nvdesk",
+  ]
+
+  caveats <<~EOS
+    Nvdesk is ad-hoc signed, not notarized. On first launch, macOS may require
+    approval in System Settings > Privacy & Security. Updates are managed by
+    Homebrew; use `brew upgrade --cask nvdesk`.
+  EOS
+end

@@ -33,12 +33,12 @@ esac
 
 repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 output="$(mkdir -p -- "$output" && cd -- "$output" && pwd)"
-stage="$(mktemp -d "${TMPDIR:-/tmp}/aura-package.XXXXXX")"
+stage="$(mktemp -d "${TMPDIR:-/tmp}/nvdesk-package.XXXXXX")"
 trap 'rm -rf -- "$stage"' EXIT
 
-root="$stage/aura"
-desktop_id="io.github.hmerritt.Aura"
-gnome_uuid="aura@hmerritt.github.io"
+root="$stage/nvdesk"
+desktop_id="io.github.hmerritt.Nvdesk"
+gnome_uuid="nvdesk@hmerritt.github.io"
 
 mkdir -p \
     "$root/bin" \
@@ -48,7 +48,7 @@ mkdir -p \
     "$root/share/gnome-shell/extensions" \
     "$root/share/plasma/wallpapers"
 
-install -m 0755 "$binary" "$root/bin/aura"
+install -m 0755 "$binary" "$root/bin/nvdesk"
 install -m 0755 "$repo_root/install.sh" "$root/install.sh"
 install -m 0644 "$repo_root/LICENSE" "$root/LICENSE"
 install -m 0644 \
@@ -67,7 +67,7 @@ cp -a \
     "$repo_root/integrations/linux/plasma" \
     "$root/share/plasma/wallpapers/$desktop_id"
 
-archive="$output/aura-linux-$arch.tar.gz"
+archive="$output/nvdesk-linux-$arch.tar.gz"
 epoch="${SOURCE_DATE_EPOCH:-$(date +%s)}"
 tar \
     --sort=name \
@@ -76,6 +76,6 @@ tar \
     --group=0 \
     --numeric-owner \
     -C "$stage" \
-    -cf - aura | gzip -n -9 > "$archive"
+    -cf - nvdesk | gzip -n -9 > "$archive"
 
 printf '%s\n' "$archive"

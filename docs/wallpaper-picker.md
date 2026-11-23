@@ -1,13 +1,13 @@
 # Wallpaper picker
 
-Windows only. The picker is the grid of every wallpaper aura can currently show:
+Windows only. The picker is the grid of every wallpaper nvdesk can currently show:
 downloaded remote-cache images plus anything found in the user's local
-`File`/`Directory` sources. It shares one Slint window (`AuraWindow`) with the
+`File`/`Directory` sources. It shares one Slint window (`NvdeskWindow`) with the
 settings form, so opening it never starts a second event loop.
 
 Entry points: tray menu → `选择壁纸`, or the picker tab in the main window.
 Code lives in `src/wallpaper_picker.rs`, the UI in `ui/settings.slint`
-(`AuraWindow` → picker page).
+(`NvdeskWindow` → picker page).
 
 ## What it does
 
@@ -18,7 +18,7 @@ Code lives in `src/wallpaper_picker.rs`, the UI in `ui/settings.slint`
   monitors; with nothing ticked it applies to the whole desktop.
 - Right-click a card for the context menu: apply to a specific display, apply
   everywhere, favorite, reveal in folder, delete. A cache image deletes on one
-  click (aura can download it again); a wallpaper from a local source is the
+  click (nvdesk can download it again); a wallpaper from a local source is the
   user's own file and `RemoveWallpaper` calls `std::fs::remove_file`, so that
   one still confirms first. Deleting a cache image also adds its cache key to a
   persistent blocklist, so the next refresh does not hand it straight back — see
@@ -146,7 +146,7 @@ progressively:
    remote → warm local → warm remote → cold. *Indexed* means the persisted scan
    index (`index.json` next to the thumbnails) still matches the file's mtime
    and size, so the source file is never opened; *warm* means the thumbnail PNG
-   already exists in `%TEMP%\aura-wallpaper-thumbs`; *cold* means the source
+   already exists in `%TEMP%\nvdesk-wallpaper-thumbs`; *cold* means the source
    must be decoded to produce one. Thumbnails are named `<blake3>.w<edge>.png`
    so a change of size regenerates them and `prune_stale_thumbs` clears the
    old ones.
@@ -208,8 +208,8 @@ baseline to compare against:
 
 | step | cost | where it runs |
 | --- | --- | --- |
-| `AuraWindow::new()`, first window on a thread | 248ms | UI thread |
-| `AuraWindow::new()`, later windows on the same thread | 22-23ms | UI thread |
+| `NvdeskWindow::new()`, first window on a thread | 248ms | UI thread |
+| `NvdeskWindow::new()`, later windows on the same thread | 22-23ms | UI thread |
 | `backend.monitor_names()` | 11ms cold, 1.1-1.4ms after | main loop |
 | a whole 3-display wallpaper switch | ~30ms | main loop |
 
@@ -217,18 +217,18 @@ Conclusions that shaped the code:
 
 - The 248ms was being paid on **every** open, because each open used to spawn a
   fresh thread and the render backend initializes with the first window of a
-  thread. `open_main_window` now posts to one long-lived `aura-ui` thread and
+  thread. `open_main_window` now posts to one long-lived `nvdesk-ui` thread and
   re-runs the Slint event loop on it (`event_loop_can_be_rerun_on_the_same_thread`
   proves Slint allows that).
 - Display enumeration is 1ms, and a switch blocks the main loop for 30ms, so
   neither is worth moving off the main loop. Both stay synchronous.
 - `run_main_window` logs `window_build_ms` / `config_ms` / `wiring_ms` at INFO.
-  Logs only reach `%LOCALAPPDATA%\aura\aura-debug.log` when the app runs with
+  Logs only reach `%LOCALAPPDATA%\nvdesk\nvdesk-debug.log` when the app runs with
   `--debug`, so that is what to ask for when an open feels slow.
 
 ## Verification
 
-`cargo test --bin aura` covers the picker:
+`cargo test --bin nvdesk` covers the picker:
 
 - `picker_window_filters_entries` — every filter and the counters.
 - `picker_streamed_rows_match_full_rebuild` — for each of the six sort orders,
@@ -245,7 +245,7 @@ deliberately, and note `event_loop_can_be_rerun_on_the_same_thread` briefly
 flashes a real window per round:
 
 ```
-cargo test --bin aura -- --ignored --nocapture \
+cargo test --bin nvdesk -- --ignored --nocapture \
   times_window_construction times_monitor_enumeration event_loop_can_be_rerun
 ```
 

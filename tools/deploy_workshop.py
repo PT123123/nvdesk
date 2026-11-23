@@ -1,33 +1,33 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-deploy_workshop.py —— 把 release 构建发布到本地 workshop 目录 C:\\workshop\\aura-<版本>。
+deploy_workshop.py —— 把 release 构建发布到本地 workshop 目录 C:\\workshop\\nvdesk-<版本>。
 
 逻辑（与 aw-qtui / flowtary 的 deploy_workshop 保持一致）：
 
     0. 【构建前】justfile 先调 `--bump-only`：读 Cargo.toml 里 [package] 段的 version，
        把 patch 位 +1（如 1.2.0 -> 1.2.1）并写回，让接下来的 cargo build 带上新版本号；
-    1. `--no-bump` 模式把 target\\release\\aura.exe 拷进 C:\\workshop\\aura-<ver>\\；
+    1. `--no-bump` 模式把 target\\release\\nvdesk.exe 拷进 C:\\workshop\\nvdesk-<ver>\\；
     2. 自检「目录名 == exe 自报的 CARGO_PKG_VERSION」，不一致就报警。
 
 为什么版本号必须在构建**之前**推进：
 
     exe 里的版本号来自 env!("CARGO_PKG_VERSION")（见 src/version.rs），是编译期常量。
-    如果「先构建、再 bump、再拷贝」，那么 aura-<ver> 目录里的 exe 其实带着 <ver-1> 的号
+    如果「先构建、再 bump、再拷贝」，那么 nvdesk-<ver> 目录里的 exe 其实带着 <ver-1> 的号
     —— 目录名与二进制内部版本对不上，回过头压根分不清哪个目录是哪个构建。
     （aw-qtui 那边同一个坑还额外引发了单实例交接无声失败，见其 deploy_workshop.py 顶部。）
 
 为什么 bump 之后不能再加 --locked：
 
-    Cargo.lock 里记着根包自己的版本号（`name = "aura"` 那一条）。改了 Cargo.toml 的
+    Cargo.lock 里记着根包自己的版本号（`name = "nvdesk"` 那一条）。改了 Cargo.toml 的
     version 而 lock 没跟着变时，`cargo build --locked` 会直接报
     「the lock file ... needs to be updated but --locked was passed」。
     这里只是版本号变动、不涉及依赖解析，让 cargo 自己更新 lock 即可。
 
 数据与环境分离：
 
-    二进制放 C:\\workshop\\aura-<ver>\\；用户数据（cache/、state.json、aura-debug.log）
-    仍然由程序自己写在 %LOCALAPPDATA%\\aura\\（src/config.rs 里硬编码 app_dir = data_local_dir/aura）。
+    二进制放 C:\\workshop\\nvdesk-<ver>\\；用户数据（cache/、state.json、nvdesk-debug.log）
+    仍然由程序自己写在 %LOCALAPPDATA%\\nvdesk\\（src/config.rs 里硬编码 app_dir = data_local_dir/nvdesk）。
     两者互不影响，替换构建不会动到数据。
 
 用法（由 justfile 的 deploy-workshop 按此顺序调用）：
@@ -46,13 +46,13 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 
-CARGO_TOML = os.path.join(ROOT, "crates", "aura-core", "Cargo.toml")
+CARGO_TOML = os.path.join(ROOT, "crates", "nvdesk-core", "Cargo.toml")
 BINARY = os.path.join(ROOT, "target", "release", "nvdesk.exe")
 UI_BINARY = os.path.join(ROOT, "target", "release", "nvdesk-ui.exe")
 ENGINE_BINARY = os.path.join(ROOT, "build", "Release", "wallpaper-engine.exe")
 
 WORKSHOP = r"C:\workshop"
-APP_NAME = "aura"
+APP_NAME = "nvdesk"
 EXE_NAME = "nvdesk.exe"
 
 
@@ -130,12 +130,12 @@ def exe_reports_version(exe_path, version):
 
 
 def running_instances():
-    """正在运行的 aura.exe 的 pid 列表（只读探测，不打扰目标进程）。
+    """正在运行的 nvdesk.exe 的 pid 列表（只读探测，不打扰目标进程）。
 
     直接对 tasklist 的**原始字节**做匹配，不做文本解码：中文系统上 tasklist 输出是 GBK，
     而 subprocess 的 text=True 会按 UTF-8 去解（本机 python 开了 UTF-8 模式）——
     读线程当场抛 UnicodeDecodeError、stdout 变成 None。这里要提取的
-    `"aura.exe","1234"` 本来就是纯 ASCII，扫字节最稳。
+    `"nvdesk.exe","1234"` 本来就是纯 ASCII，扫字节最稳。
 
     探测失败一律返回空表：它只是个提示，绝不该因为探测不到就让整个部署报错。
     """
@@ -159,7 +159,7 @@ def running_instances():
 
 def main() -> None:
     ap = argparse.ArgumentParser(
-        description="把 aura 的 release 构建发布到 C:\\workshop\\aura-<版本>")
+        description="把 nvdesk 的 release 构建发布到 C:\\workshop\\nvdesk-<版本>")
     ap.add_argument("--bump-only", action="store_true",
                     help="只把 Cargo.toml 的 patch +1 并写回（构建前调用），不做拷贝")
     ap.add_argument("--no-bump", action="store_true",

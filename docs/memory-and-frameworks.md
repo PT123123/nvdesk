@@ -15,9 +15,9 @@
 
 残留的构成（可对账）：
 
-1. **缩略图位图缓存永不释放（主因，实测 69MB）**。`%TEMP%\aura-wallpaper-thumbs` 里 284 张
+1. **缩略图位图缓存永不释放（主因，实测 69MB）**。`%TEMP%\nvdesk-wallpaper-thumbs` 里 284 张
    320px 缩略图解码成 RGBA 共 69MB，全部被 UI 线程的 `THUMB_CACHE`（thread_local）和
-   `GRID_MODEL` 持有。aura-ui 线程为加快二次打开而常驻，关窗后这些位图一个都不还，
+   `GRID_MODEL` 持有。nvdesk-ui 线程为加快二次打开而常驻，关窗后这些位图一个都不还，
    直到进程退出。RSS 预览图的 `PREVIEW_MODEL` 同理。
 2. **开窗期间的 UI 运行时**（winit + GL 上下文 + 窗口缓冲 + 扫描 worker 线程栈，约 10-30MB）。
    窗口销毁后大部分归还，但线程还在。
@@ -29,13 +29,13 @@
 1. **关窗即还内存**：`wallpaper_picker::release_window_memory()` 在 关闭 / 应用并关闭 时清空
    `THUMB_CACHE`、网格模型、RSS 预览模型和 entries。下次打开从磁盘（或扫描索引）重建，
    只付一次重新解码的代价。
-2. **前后端分离（1.2.22 起，Windows）**：workspace 拆成 `aura-core`（库）+ `aura`
-   （托盘守护进程，**不链接任何 UI 代码**）+ `aura-ui`（窗口进程）。打开主窗口时守护进程
+2. **前后端分离（1.2.22 起，Windows）**：workspace 拆成 `nvdesk-core`（库）+ `nvdesk`
+   （托盘守护进程，**不链接任何 UI 代码**）+ `nvdesk-ui`（窗口进程）。打开主窗口时守护进程
    spawn `nvdesk-ui.exe`，用户操作经 127.0.0.1 上带 token 的 socket 回传，**关窗即进程退出**
    ——winit/GL/字体栈这 ~15MB 的窗口运行时随之全部归还。关窗后的常驻占用回到守护进程
    基线（tokio/rustls/二进制页，与 UI 无关）。窗口进程连不上守护进程时静默退出，不会弹窗；
    右键「下一张」等操作完全在守护进程内完成（先切换、后补扫描），不经过任何 UI 步骤。
-3. **缩略图持久化扫描索引**：`%TEMP%\aura-wallpaper-thumbs\index.json` 记录
+3. **缩略图持久化扫描索引**：`%TEMP%\nvdesk-wallpaper-thumbs\index.json` 记录
    `path → (mtime, len, w, h)`。重开窗口时 mtime+size 没变的文件**完全不再打开源图**
    （以前每个文件要读一次原图头 + 一次 stat），worker 只解码小缩略图 PNG；只有新增/被改动的
    文件走全量探测。分层：索引命中 → 暖 → 冷，多线程（上限 8，低于正常优先级）。
@@ -61,7 +61,7 @@
 GL 上下文、字体栈）是编译进二进制的原生库，开窗必然初始化，关窗后随窗口销毁——
 现在它们随 `--ui-worker` 子进程整体退出，不再留在守护进程里。
 
-各选项对比（针对 aura 这种"托盘常驻 + 偶尔开窗"的形态）：
+各选项对比（针对 nvdesk 这种"托盘常驻 + 偶尔开窗"的形态）：
 
 | 方案 | 关窗常驻 | 开窗 | 重写代价 | 判断 |
 | --- | --- | --- | --- | --- |

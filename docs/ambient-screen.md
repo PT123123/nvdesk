@@ -13,8 +13,8 @@ overlay can be dismissed with `Esc` or from the tray menu.
 
 Entry points: tray menu → `锁屏（仿真保活）`, or the global hotkey
 `Ctrl + Alt + L`. Both toggle: the second press closes the overlay again.
-Code lives in `crates/aura-ui/src/ambient_screen.rs`, the UI in
-`crates/aura-ui/ui/ambient_screen.slint`.
+Code lives in `crates/nvdesk-ui/src/ambient_screen.rs`, the UI in
+`crates/nvdesk-ui/ui/ambient_screen.slint`.
 
 ## What it does
 
@@ -51,7 +51,7 @@ screen, so a stray keystroke cannot leak on a screen somebody else can see.
 Nothing typed into it is stored:
 
 - It never reaches the config, the state file, the log or the daemon's socket.
-  The overlay runs in its own `aura-ui` process and is not even connected to
+  The overlay runs in its own `nvdesk-ui` process and is not even connected to
   the daemon's IPC socket.
 - It lives in the Slint component only, and is wiped when the overlay closes.
 
@@ -60,7 +60,7 @@ simulation states plainly what it is instead of looking like it authenticates.
 
 ## Process layout
 
-The overlay runs in its own `aura-ui --ambient-screen` process, so the daemon
+The overlay runs in its own `nvdesk-ui --ambient-screen` process, so the daemon
 keeps running the wallpaper engine and the overlay can be closed at any time.
 The daemon keeps the child's handle, so a second request closes the overlay
 instead of stacking a second full-screen window; the close is a `WM_CLOSE` to
@@ -75,7 +75,7 @@ tray logs a warning, and the overlay stays reachable through the tray menu.
 ## Verifying it by hand
 
 ```powershell
-cargo build --release -p aura-ui
+cargo build --release -p nvdesk-ui
 powershell -ExecutionPolicy Bypass -File scripts\windows\verify-ambient-screen.ps1
 ```
 

@@ -1,8 +1,8 @@
 {
-  "uuid": "aura@hmerritt.github.io",
-  "name": "Aura Desktop",
-  "description": "GNOME Shell renderer and controls for Aura",
+  "uuid": "nvdesk@hmerritt.github.io",
+  "name": "Nvdesk Desktop",
+  "description": "GNOME Shell renderer and controls for Nvdesk",
   "shell-version": ["45", "46", "47", "48", "49", "50"],
-  "url": "https://github.com/hmerritt/aura",
+  "url": "https://github.com/hmerritt/nvdesk",
   "version": 1
 }

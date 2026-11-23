@@ -43,7 +43,7 @@ Item {
                 frameIndex = 0
             updateRendererStatus()
         } catch (error) {
-            setRendererStatus("error", "invalid Aura snapshot: " + error)
+            setRendererStatus("error", "invalid Nvdesk snapshot: " + error)
         }
     }
 
@@ -64,11 +64,11 @@ Item {
             return
         }
         if (!leaseValid) {
-            setRendererStatus("error", "Aura renderer lease expired; showing the last image")
+            setRendererStatus("error", "Nvdesk renderer lease expired; showing the last image")
             return
         }
         if (!shaderState.plasmaVertexUri || !shaderState.plasmaFragmentUri) {
-            setRendererStatus("error", "Aura snapshot does not contain Plasma shader assets")
+            setRendererStatus("error", "Nvdesk snapshot does not contain Plasma shader assets")
             return
         }
         if (shaderEffect.status === ShaderEffect.Error)
@@ -103,20 +103,20 @@ Item {
             && root.leaseValid
             && (root.shaderState.scope !== "primary" || root.primaryScreen)
 
-        property real aura_time_seconds: {
+        property real nvdesk_time_seconds: {
             var now = Date.now() + root.frameIndex * 0
             return Math.max(0, now - Number(root.shaderState.phaseStartUnixMs || now)) / 1000
         }
-        property real aura_frame_index: root.frameIndex
-        property real aura_mouse_enabled: root.shaderState.mouseEnabled ? 1 : 0
-        property real aura_padding: 0
-        property real aura_color_space_srgb: root.shaderState.colorSpace === "srgb" ? 1 : 0
-        property vector4d aura_resolution: {
+        property real nvdesk_frame_index: root.frameIndex
+        property real nvdesk_mouse_enabled: root.shaderState.mouseEnabled ? 1 : 0
+        property real nvdesk_padding: 0
+        property real nvdesk_color_space_srgb: root.shaderState.colorSpace === "srgb" ? 1 : 0
+        property vector4d nvdesk_resolution: {
             var bounds = root.shaderState.scope === "virtual" ? root.screensBounds() : {width: root.width, height: root.height}
             var scale = Math.max(1, Number(root.shaderState.resolutionPercentage || 100)) / 100
             return Qt.vector4d(Math.max(1, bounds.width * scale), Math.max(1, bounds.height * scale), 0, 0)
         }
-        property vector4d aura_origin: {
+        property vector4d nvdesk_origin: {
             var scale = Math.max(1, Number(root.shaderState.resolutionPercentage || 100)) / 100
             if (root.shaderState.scope !== "virtual")
                 return Qt.vector4d(0, 0, root.width * scale, root.height * scale)
@@ -128,9 +128,9 @@ Item {
                 root.height * scale
             )
         }
-        property vector4d aura_mouse: root.shaderState.mouseEnabled ? Qt.vector4d(
-            aura_origin.x + root.mousePosition.x * aura_origin.z / Math.max(1, root.width),
-            aura_origin.y + root.mousePosition.y * aura_origin.w / Math.max(1, root.height),
+        property vector4d nvdesk_mouse: root.shaderState.mouseEnabled ? Qt.vector4d(
+            nvdesk_origin.x + root.mousePosition.x * nvdesk_origin.z / Math.max(1, root.width),
+            nvdesk_origin.y + root.mousePosition.y * nvdesk_origin.w / Math.max(1, root.height),
             0,
             0
         ) : Qt.vector4d(0, 0, 0, 0)

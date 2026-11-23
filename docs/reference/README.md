@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="./assets/tray.png" alt="Aura app icon" width="96" height="96">
+  <img src="./assets/tray.png" alt="Nvdesk app icon" width="96" height="96">
 </p>
 
-<h1 align="center">aura</h1>
+<h1 align="center">nvdesk</h1>
 
 <p align="center">
   <strong>A simple, lightweight, wallpaper manager written in Rust.</strong>
@@ -12,8 +12,8 @@ Includes an optional <code>shader</code> mode, which engages a GPU-accelerated s
 </p>
 
 <p align="center">
-  <a href="https://github.com/hmerritt/aura/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/hmerritt/aura"></a>
-  <a href="https://github.com/hmerritt/aura/releases/latest"><img alt="Downloads" src="https://img.shields.io/github/downloads/hmerritt/aura/total"></a>
+  <a href="https://github.com/hmerritt/nvdesk/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/hmerritt/nvdesk"></a>
+  <a href="https://github.com/hmerritt/nvdesk/releases/latest"><img alt="Downloads" src="https://img.shields.io/github/downloads/hmerritt/nvdesk/total"></a>
   <a href="./LICENSE"><img alt="License" src="https://img.shields.io/badge/license-MIT-blue"></a>
 </p>
 
@@ -29,27 +29,27 @@ https://github.com/user-attachments/assets/500d83a2-5c5e-4722-8a4e-b544f1f27784
 
 ## 💾 Install
 
-[**➡️ Manually download the latest release here**](https://github.com/hmerritt/aura/releases/latest), or use the installer for your platform.
+[**➡️ Manually download the latest release here**](https://github.com/hmerritt/nvdesk/releases/latest), or use the installer for your platform.
 
 #### ➡️ macOS
 
 > First launch may need approval in **System Settings → Privacy & Security**
 
 ```sh
-brew install --cask hmerritt/tap/aura
+brew install --cask hmerritt/tap/nvdesk
 ```
 
 #### ➡️ Linux
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/hmerritt/aura/master/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/hmerritt/nvdesk/master/install.sh | sh
 ```
 
 #### ➡️ Windows via Scoop
 
 ```sh
 scoop bucket add hmerritt https://github.com/hmerritt/scoop-bucket
-scoop install hmerritt/aura
+scoop install hmerritt/nvdesk
 ```
 
 ## ⚡ Features
@@ -70,9 +70,9 @@ scoop install hmerritt/aura
 
 ## 📝 Config
 
-### Example `aura.hcl` config file
+### Example `nvdesk.hcl` config file
 
-Default location is `~/.config/aura.hcl`
+Default location is `~/.config/nvdesk.hcl`
 
 ```hcl
 # Runtime renderer mode: "image" | "shader"
@@ -114,7 +114,7 @@ shader = {
 updater = {
   enabled = true
   checkInterval = "6h"
-  feedUrl = "https://github.com/hmerritt/aura/releases/latest/download"
+  feedUrl = "https://github.com/hmerritt/nvdesk/releases/latest/download"
 }
 ```
 
