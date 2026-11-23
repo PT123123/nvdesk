@@ -2,13 +2,13 @@
 
 set -eu
 
-PROGRAM_NAME="Aura installer"
-REPOSITORY="hmerritt/aura"
+PROGRAM_NAME="Nvdesk installer"
+REPOSITORY="hmerritt/nvdesk"
 DEFAULT_FEED_URL="https://github.com/${REPOSITORY}/releases/latest/download"
-MANIFEST_NAME="aura-linux-manifest"
-GNOME_UUID="aura@hmerritt.github.io"
-PLASMA_PLUGIN_ID="io.github.hmerritt.Aura"
-DESKTOP_ID="io.github.hmerritt.Aura"
+MANIFEST_NAME="nvdesk-linux-manifest"
+GNOME_UUID="nvdesk@hmerritt.github.io"
+PLASMA_PLUGIN_ID="io.github.hmerritt.Nvdesk"
+DESKTOP_ID="io.github.hmerritt.Nvdesk"
 
 temp_dir=""
 
@@ -27,7 +27,7 @@ fail() {
 
 usage() {
     cat <<'EOF'
-Install Aura for the current Linux user.
+Install Nvdesk for the current Linux user.
 
 Usage:
   install.sh [--version VERSION] [--feed-url URL]
@@ -35,8 +35,8 @@ Usage:
   install.sh --help
 
 Environment:
-  AURA_VERSION       Install an exact numeric SemVer release.
-  AURA_FEED_URL      Override the release feed base URL.
+  NVDESK_VERSION       Install an exact numeric SemVer release.
+  NVDESK_FEED_URL      Override the release feed base URL.
 EOF
 }
 
@@ -69,10 +69,10 @@ is_http_url() {
 }
 
 resolve_platform() {
-    platform=${AURA_OS:-$(uname -s)}
-    [ "$platform" = "Linux" ] || fail "unsupported operating system '$platform'; Aura packages support Linux only"
+    platform=${NVDESK_OS:-$(uname -s)}
+    [ "$platform" = "Linux" ] || fail "unsupported operating system '$platform'; Nvdesk packages support Linux only"
 
-    machine=${AURA_ARCH:-$(uname -m)}
+    machine=${NVDESK_ARCH:-$(uname -m)}
     case "$machine" in
         x86_64|amd64) arch="x86_64" ;;
         aarch64|arm64) arch="aarch64" ;;
@@ -86,12 +86,12 @@ resolve_paths() {
     config_home=${XDG_CONFIG_HOME:-"$HOME/.config"}
     state_home=${XDG_STATE_HOME:-"$HOME/.local/state"}
     runtime_home=${XDG_RUNTIME_DIR:-}
-    app_data_root="$data_home/aura"
+    app_data_root="$data_home/nvdesk"
     app_root="$app_data_root/app"
     versions_root="$app_root/versions"
     current_link="$app_root/current"
     bin_dir="$HOME/.local/bin"
-    bin_link="$bin_dir/aura"
+    bin_link="$bin_dir/nvdesk"
     launcher="$data_home/applications/$DESKTOP_ID.desktop"
     autostart="$config_home/autostart/$DESKTOP_ID.desktop"
     icon="$data_home/icons/hicolor/512x512/apps/$DESKTOP_ID.png"
@@ -139,8 +139,8 @@ validate_archive_paths() {
     [ -s "$listing" ] || fail "release archive is empty"
     while IFS= read -r entry || [ -n "$entry" ]; do
         case "$entry" in
-            aura|aura/*) ;;
-            *) fail "release archive contains a path outside the aura root: '$entry'" ;;
+            nvdesk|nvdesk/*) ;;
+            *) fail "release archive contains a path outside the nvdesk root: '$entry'" ;;
         esac
         case "/$entry/" in
             */../*|*/./*) fail "release archive contains an unsafe path: '$entry'" ;;
@@ -165,8 +165,8 @@ render_desktop_file() {
     destination=$2
     escaped_bin=$(sed_replacement "$bin_link")
     mkdir -p -- "$(dirname -- "$destination")"
-    rendered="$destination.aura-new.$$"
-    sed "s|@AURA_BIN@|$escaped_bin|g" "$source_file" > "$rendered"
+    rendered="$destination.nvdesk-new.$$"
+    sed "s|@NVDESK_BIN@|$escaped_bin|g" "$source_file" > "$rendered"
     chmod 0644 "$rendered"
     mv -f -- "$rendered" "$destination"
 }
@@ -175,7 +175,7 @@ install_managed_link() {
     target=$1
     destination=$2
     mkdir -p -- "$(dirname -- "$destination")"
-    temporary="$destination.aura-new.$$"
+    temporary="$destination.nvdesk-new.$$"
     rm -rf -- "$temporary"
     ln -s -- "$target" "$temporary"
     rm -rf -- "$destination"
@@ -186,29 +186,29 @@ preflight_bin_link() {
     if [ -L "$bin_link" ]; then
         existing_target=$(readlink "$bin_link")
         case "$existing_target" in
-            "$app_root"/current/bin/aura|"$app_root"/versions/*/bin/aura) return 0 ;;
-            *) fail "$bin_link is an unrelated symbolic link; move it before installing Aura" ;;
+            "$app_root"/current/bin/nvdesk|"$app_root"/versions/*/bin/nvdesk) return 0 ;;
+            *) fail "$bin_link is an unrelated symbolic link; move it before installing Nvdesk" ;;
         esac
     fi
-    [ ! -e "$bin_link" ] || fail "$bin_link already exists and is not managed by Aura"
+    [ ! -e "$bin_link" ] || fail "$bin_link already exists and is not managed by Nvdesk"
 }
 
 stop_running_aura() {
     if command -v gdbus >/dev/null 2>&1; then
         if ! gdbus call --session \
-            --dest io.github.hmerritt.Aura \
-            --object-path /io/github/hmerritt/Aura \
+            --dest io.github.hmerritt.Nvdesk \
+            --object-path /io/github/hmerritt/Nvdesk \
             --method io.github.hmerritt.Aura1.PrepareForUninstall >/dev/null 2>&1; then
             gdbus call --session \
-                --dest io.github.hmerritt.Aura \
-                --object-path /io/github/hmerritt/Aura \
+                --dest io.github.hmerritt.Nvdesk \
+                --object-path /io/github/hmerritt/Nvdesk \
                 --method io.github.hmerritt.Aura1.Exit >/dev/null 2>&1 || true
         fi
     elif command -v busctl >/dev/null 2>&1; then
-        if ! busctl --user call io.github.hmerritt.Aura \
-            /io/github/hmerritt/Aura io.github.hmerritt.Aura1 PrepareForUninstall >/dev/null 2>&1; then
-            busctl --user call io.github.hmerritt.Aura \
-                /io/github/hmerritt/Aura io.github.hmerritt.Aura1 Exit >/dev/null 2>&1 || true
+        if ! busctl --user call io.github.hmerritt.Nvdesk \
+            /io/github/hmerritt/Nvdesk io.github.hmerritt.Aura1 PrepareForUninstall >/dev/null 2>&1; then
+            busctl --user call io.github.hmerritt.Nvdesk \
+                /io/github/hmerritt/Nvdesk io.github.hmerritt.Aura1 Exit >/dev/null 2>&1 || true
         fi
     fi
 
@@ -217,7 +217,7 @@ stop_running_aura() {
         [ -L "$executable" ] || continue
         resolved=$(readlink "$executable" 2>/dev/null || true)
         case "$resolved" in
-            "$app_root"/versions/*/bin/aura)
+            "$app_root"/versions/*/bin/nvdesk)
                 pid=${executable#/proc/}
                 pid=${pid%/exe}
                 kill "$pid" 2>/dev/null || true
@@ -228,7 +228,7 @@ stop_running_aura() {
 
 uninstall_aura() {
     resolve_paths
-    printf 'Uninstalling Aura for the current user...\n'
+    printf 'Uninstalling Nvdesk for the current user...\n'
     stop_running_aura
 
     if command -v gnome-extensions >/dev/null 2>&1; then
@@ -252,16 +252,16 @@ uninstall_aura() {
         "$autostart" \
         "$icon" \
         "$app_data_root" \
-        "$HOME/.config/aura.hcl" \
-        "$state_home/aura"
+        "$HOME/.config/nvdesk.hcl" \
+        "$state_home/nvdesk"
     if [ -n "$runtime_home" ]; then
-        rm -rf -- "$runtime_home/aura"
+        rm -rf -- "$runtime_home/nvdesk"
     fi
 
     if command -v update-desktop-database >/dev/null 2>&1; then
         update-desktop-database "$data_home/applications" >/dev/null 2>&1 || true
     fi
-    printf 'Aura and its default user data have been removed.\n'
+    printf 'Nvdesk and its default user data have been removed.\n'
 }
 
 install_aura() {
@@ -285,8 +285,8 @@ install_aura() {
 
     preflight_bin_link
 
-    requested_version=${requested_version:-${AURA_VERSION:-}}
-    feed_url=${feed_url:-${AURA_FEED_URL:-}}
+    requested_version=${requested_version:-${NVDESK_VERSION:-}}
+    feed_url=${feed_url:-${NVDESK_FEED_URL:-}}
     if [ -z "$feed_url" ]; then
         if [ -n "$requested_version" ]; then
             is_semver "$requested_version" || fail "requested version is not numeric SemVer: '$requested_version'"
@@ -307,16 +307,16 @@ install_aura() {
 
     temp_base=${TMPDIR:-/tmp}
     [ -d "$temp_base" ] || fail "temporary directory does not exist: $temp_base"
-    temp_dir=$(mktemp -d "$temp_base/aura-install.XXXXXX")
+    temp_dir=$(mktemp -d "$temp_base/nvdesk-install.XXXXXX")
     manifest_file="$temp_dir/$MANIFEST_NAME"
-    archive="$temp_dir/aura-linux-$arch.tar.gz"
+    archive="$temp_dir/nvdesk-linux-$arch.tar.gz"
 
-    printf 'Downloading Aura release manifest...\n'
+    printf 'Downloading Nvdesk release manifest...\n'
     download "$feed_url/$MANIFEST_NAME" "$manifest_file"
     parse_manifest "$manifest_file"
 
     if [ -n "$requested_version" ] && [ "$manifest_version" != "$requested_version" ]; then
-        fail "feed returned Aura $manifest_version, expected requested version $requested_version"
+        fail "feed returned Nvdesk $manifest_version, expected requested version $requested_version"
     fi
     if [ -n "${expected_version:-}" ] && [ "$manifest_version" != "$expected_version" ]; then
         fail "feed changed during update: returned $manifest_version, expected $expected_version"
@@ -328,16 +328,16 @@ install_aura() {
     esac
     archive_sha256=$(printf '%s' "$archive_sha256" | tr 'A-F' 'a-f')
 
-    printf 'Downloading Aura %s for %s...\n' "$manifest_version" "$arch"
+    printf 'Downloading Nvdesk %s for %s...\n' "$manifest_version" "$arch"
     download "$archive_url" "$archive"
     printf '%s  %s\n' "$archive_sha256" "$archive" | sha256sum -c - >/dev/null \
         || fail "release archive SHA-256 verification failed"
     validate_archive_paths "$archive" "$temp_dir/archive.list"
     tar -xzf "$archive" -C "$temp_dir" || fail "release archive extraction failed"
 
-    payload="$temp_dir/aura"
+    payload="$temp_dir/nvdesk"
     for required in \
-        bin/aura \
+        bin/nvdesk \
         install.sh \
         LICENSE \
         share/applications/$DESKTOP_ID.desktop.in \
@@ -350,9 +350,9 @@ install_aura() {
         share/plasma/wallpapers/$PLASMA_PLUGIN_ID/metadata.json; do
         [ -f "$payload/$required" ] || fail "release payload is missing $required"
     done
-    [ -x "$payload/bin/aura" ] || fail "release payload binary is not executable"
+    [ -x "$payload/bin/nvdesk" ] || fail "release payload binary is not executable"
     [ -x "$payload/install.sh" ] || fail "release payload installer is not executable"
-    version_output=$("$payload/bin/aura" --version 2>&1) || fail "packaged Aura binary did not run"
+    version_output=$("$payload/bin/nvdesk" --version 2>&1) || fail "packaged Nvdesk binary did not run"
     case "$version_output" in
         *"Version $manifest_version"*) ;;
         *) fail "packaged binary version does not match manifest: $version_output" ;;
@@ -362,7 +362,7 @@ install_aura() {
     release_dir="$versions_root/$release_id"
     mkdir -p -- "$versions_root"
     if [ ! -d "$release_dir" ]; then
-        staged_release="$versions_root/.aura-$release_id.$$"
+        staged_release="$versions_root/.nvdesk-$release_id.$$"
         rm -rf -- "$staged_release"
         mv -- "$payload" "$staged_release"
         mv -- "$staged_release" "$release_dir"
@@ -395,7 +395,7 @@ install_aura() {
 
     mkdir -p -- "$bin_dir"
     rm -f -- "$bin_link"
-    ln -s -- "$app_root/current/bin/aura" "$bin_link"
+    ln -s -- "$app_root/current/bin/nvdesk" "$bin_link"
 
     for old_release in "$versions_root"/*; do
         [ -d "$old_release" ] || continue
@@ -418,12 +418,12 @@ install_aura() {
         update-desktop-database "$data_home/applications" >/dev/null 2>&1 || true
     fi
 
-    printf 'Aura %s has been installed.\n' "$manifest_version"
-    printf 'Aura will start automatically the next time you log in.\n'
-    if command -v aura >/dev/null 2>&1; then
-        printf "Run 'aura' to start it manually.\n"
+    printf 'Nvdesk %s has been installed.\n' "$manifest_version"
+    printf 'Nvdesk will start automatically the next time you log in.\n'
+    if command -v nvdesk >/dev/null 2>&1; then
+        printf "Run 'nvdesk' to start it manually.\n"
     else
-        printf 'Add %s to PATH to run Aura from a terminal, or run %s directly.\n' "$bin_dir" "$bin_link"
+        printf 'Add %s to PATH to run Nvdesk from a terminal, or run %s directly.\n' "$bin_dir" "$bin_link"
     fi
 }
 
@@ -462,7 +462,7 @@ while [ "$#" -gt 0 ]; do
 done
 
 command -v id >/dev/null 2>&1 || fail "required command 'id' was not found"
-if [ "$(id -u)" -eq 0 ] && [ "${AURA_ALLOW_ROOT:-0}" != "1" ]; then
+if [ "$(id -u)" -eq 0 ] && [ "${NVDESK_ALLOW_ROOT:-0}" != "1" ]; then
     fail "$PROGRAM_NAME must not be run as root or through sudo"
 fi
 

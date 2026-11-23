@@ -70,7 +70,7 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord) {
   fragColor = vec4(v * 0.01, 1.0);
 }
 
-vec4 aura_main(vec2 fragCoord, AuraUniforms uniforms) {
+vec4 aura_main(vec2 fragCoord, NvdeskUniforms uniforms) {
   iResolution = max(uniforms.resolution.xy, vec2(1.0));
   iTime = uniforms.time_seconds;
   iMouse = uniforms.mouse;

@@ -1,4 +1,4 @@
-vec4 aura_main(vec2 fragCoord, AuraUniforms uniforms) {
+vec4 aura_main(vec2 fragCoord, NvdeskUniforms uniforms) {
     vec2 resolution = max(uniforms.resolution.xy, vec2(1.0));
     float minimum_resolution = min(resolution.x, resolution.y);
     vec2 uv = (fragCoord * 2.0 - resolution) / minimum_resolution;

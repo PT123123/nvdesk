@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Nvdesk
+Comment=Start Nvdesk wallpaper manager
+Exec="@NVDESK_BIN@"
+Icon=io.github.hmerritt.Nvdesk
+Terminal=false
+NoDisplay=true
+StartupNotify=false
+X-GNOME-Autostart-enabled=true

@@ -1,0 +1,364 @@
+//! IPC between the tray daemon and the `nvdesk-ui` window process (Windows).
+//!
+//! The daemon is the long-lived backend; the window is a short-lived frontend
+//! process the daemon spawns when the user asks for it. The window ships user
+//! actions back as one JSON command per line over a token-authenticated
+//! localhost socket; when the window closes, the process exits and every byte
+//! of the UI runtime goes back to the OS.
+
+use crate::errors::Result;
+use crate::tray::TrayEvent;
+use anyhow::Context;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpListener;
+use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+use tracing::{info, warn};
+
+/// The subset of [`TrayEvent`] the main window can send, serialized as one
+/// JSON object per line over the localhost socket.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+pub enum IpcCommand {
+    NextWallpaper,
+    ReloadSettings,
+    ApplyWallpaper { path: String },
+    ApplyWallpaperToMonitor { path: String, monitor_key: String },
+    AddFavorite { path: String },
+    RemoveWallpaper { path: String },
+    ClearBlocklist,
+    ForgetMonitorCollections { monitor_key: String },
+    ClearMonitorHistory { monitor_key: String },
+    ReorderMonitors { order: Vec<String> },
+    ReorderWallpapers { order: Vec<String> },
+}
+
+impl IpcCommand {
+    /// The window events that make sense across the process boundary; the
+    /// rest (exit, tray-only plumbing) are dropped.
+    pub fn from_tray_event(event: &TrayEvent) -> Option<Self> {
+        Some(match event {
+            TrayEvent::NextWallpaper => IpcCommand::NextWallpaper,
+            TrayEvent::ReloadSettings => IpcCommand::ReloadSettings,
+            TrayEvent::ApplyWallpaper(path) => IpcCommand::ApplyWallpaper {
+                path: path.to_string_lossy().into_owned(),
+            },
+            TrayEvent::ApplyWallpaperToMonitor(path, monitor_key) => {
+                IpcCommand::ApplyWallpaperToMonitor {
+                    path: path.to_string_lossy().into_owned(),
+                    monitor_key: monitor_key.clone(),
+                }
+            }
+            TrayEvent::AddFavorite(path) => IpcCommand::AddFavorite {
+                path: path.to_string_lossy().into_owned(),
+            },
+            TrayEvent::RemoveWallpaper(path) => IpcCommand::RemoveWallpaper {
+                path: path.to_string_lossy().into_owned(),
+            },
+            TrayEvent::ClearBlocklist => IpcCommand::ClearBlocklist,
+            TrayEvent::ForgetMonitorCollections(monitor_key) => {
+                IpcCommand::ForgetMonitorCollections {
+                    monitor_key: monitor_key.clone(),
+                }
+            }
+            TrayEvent::ClearMonitorHistory(monitor_key) => IpcCommand::ClearMonitorHistory {
+                monitor_key: monitor_key.clone(),
+            },
+            TrayEvent::ReorderMonitors(order) => IpcCommand::ReorderMonitors {
+                order: order.clone(),
+            },
+            TrayEvent::ReorderWallpapers(order) => IpcCommand::ReorderWallpapers {
+                order: order.clone(),
+            },
+            _ => return None,
+        })
+    }
+
+    pub fn to_tray_event(self) -> TrayEvent {
+        match self {
+            IpcCommand::NextWallpaper => TrayEvent::NextWallpaper,
+            IpcCommand::ReloadSettings => TrayEvent::ReloadSettings,
+            IpcCommand::ApplyWallpaper { path } => TrayEvent::ApplyWallpaper(path.into()),
+            IpcCommand::ApplyWallpaperToMonitor { path, monitor_key } => {
+                TrayEvent::ApplyWallpaperToMonitor(path.into(), monitor_key)
+            }
+            IpcCommand::AddFavorite { path } => TrayEvent::AddFavorite(path.into()),
+            IpcCommand::RemoveWallpaper { path } => TrayEvent::RemoveWallpaper(path.into()),
+            IpcCommand::ClearBlocklist => TrayEvent::ClearBlocklist,
+            IpcCommand::ForgetMonitorCollections { monitor_key } => {
+                TrayEvent::ForgetMonitorCollections(monitor_key)
+            }
+            IpcCommand::ClearMonitorHistory { monitor_key } => {
+                TrayEvent::ClearMonitorHistory(monitor_key)
+            }
+            IpcCommand::ReorderMonitors { order } => TrayEvent::ReorderMonitors(order),
+            IpcCommand::ReorderWallpapers { order } => TrayEvent::ReorderWallpapers(order),
+        }
+    }
+}
+
+/// Where the daemon's IPC server listens, handed to the window process on its
+/// command line.
+#[derive(Debug, Clone)]
+pub struct IpcEndpoint {
+    pub port: u16,
+    pub token: String,
+}
+
+/// The `nvdesk-ui` executable that sits next to the daemon.
+pub fn ui_executable() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let ui = exe.parent()?.join("nvdesk-ui.exe");
+    ui.exists().then_some(ui)
+}
+
+/// Per-user file where the daemon advertises its UI endpoint. Lets the user
+/// open the picker/settings window directly (`nvdesk-ui.exe`) when the tray icon
+/// is inaccessible — e.g. hidden in the Windows 11 overflow, or temporarily
+/// gone after an Explorer restart.
+pub fn endpoint_path() -> PathBuf {
+    dirs::data_local_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("nvdesk")
+        .join("ui-endpoint.json")
+}
+
+/// Advertise the endpoint for direct window launches. Only this user can read
+/// the file (it lives under the user's local app data), matching the token's
+/// same-user, localhost-only threat model.
+pub fn publish_endpoint(endpoint: &IpcEndpoint) {
+    let path = endpoint_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let body = serde_json::json!({ "port": endpoint.port, "token": endpoint.token });
+    if let Err(error) = std::fs::write(&path, body.to_string()) {
+        warn!(error = %error, "could not publish the ui endpoint");
+    }
+}
+
+/// Endpoint published by a running daemon, if any.
+pub fn published_endpoint() -> Option<IpcEndpoint> {
+    let raw = std::fs::read_to_string(endpoint_path()).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    Some(IpcEndpoint {
+        port: value.get("port")?.as_u64()? as u16,
+        token: value.get("token")?.as_str()?.to_string(),
+    })
+}
+
+/// Remove the advertised endpoint (daemon shutdown / clean exit).
+pub fn clear_published_endpoint() {
+    let _ = std::fs::remove_file(endpoint_path());
+}
+
+/// Liveness of one spawned window process: `alive` flips false once the
+/// process exits for any reason, which is also the "the window is gone"
+/// signal for the dedup check in the main loop.
+pub struct WorkerHandle {
+    alive: Arc<AtomicBool>,
+}
+
+impl WorkerHandle {
+    pub fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::SeqCst)
+    }
+}
+
+/// A token good enough for a localhost, same-user handshake.
+fn generate_token() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let seed = format!("{nanos}-{}-nvdesk-ui", std::process::id());
+    blake3::hash(seed.as_bytes()).to_hex()[..32].to_string()
+}
+
+/// Start the daemon-side server on an ephemeral localhost port. Runs for the
+/// lifetime of the daemon; every accepted connection is one window process.
+pub async fn start_server(event_tx: UnboundedSender<TrayEvent>) -> Result<IpcEndpoint> {
+    let listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .context("failed to bind the ui IPC listener")?;
+    let port = listener.local_addr()?.port();
+    let token = generate_token();
+
+    let server_token = token.clone();
+    tokio::spawn(async move {
+        loop {
+            match listener.accept().await {
+                Ok((stream, _address)) => {
+                    let tx = event_tx.clone();
+                    let token = server_token.clone();
+                    tokio::spawn(async move {
+                        handle_connection(stream, &token, tx).await;
+                    });
+                }
+                Err(error) => {
+                    warn!(error = %error, "ui IPC listener failed");
+                    break;
+                }
+            }
+        }
+    });
+
+    info!(port, "ui IPC server listening");
+    Ok(IpcEndpoint { port, token })
+}
+
+/// One window connection: the first line must be the token, then one JSON
+/// command per line until the window hangs up (closed).
+async fn handle_connection(
+    stream: tokio::net::TcpStream,
+    token: &str,
+    event_tx: UnboundedSender<TrayEvent>,
+) {
+    let mut lines = tokio::io::BufReader::new(stream).lines();
+    let Ok(Some(first)) = lines.next_line().await else {
+        return;
+    };
+    if first != token {
+        warn!("rejected an unauthorized ui connection");
+        return;
+    }
+    while let Ok(Some(line)) = lines.next_line().await {
+        let Ok(command) = serde_json::from_str::<IpcCommand>(&line) else {
+            warn!(line = %line, "ignoring a malformed ui command");
+            continue;
+        };
+        let _ = event_tx.send(command.to_tray_event());
+    }
+}
+
+/// The two halves of an established window connection.
+pub struct IpcConnection {
+    /// Carries [`IpcCommand`] lines to the daemon.
+    pub write: tokio::net::tcp::OwnedWriteHalf,
+    /// The daemon sends nothing today, but this half is what lets the window
+    /// notice a dead daemon: an idle socket only reveals a lost peer through
+    /// reads (EOF after the daemon's FIN), never through writes.
+    pub read: tokio::net::tcp::OwnedReadHalf,
+}
+
+/// The window-side half of the handshake: connect to the daemon and present
+/// the token.
+pub async fn connect(port: u16, token: &str) -> Result<IpcConnection> {
+    let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .context("failed to connect to the daemon's ui socket")?;
+    let (read, mut write) = stream.into_split();
+    write
+        .write_all(token.as_bytes())
+        .await
+        .context("failed to send the ui token")?;
+    write
+        .write_all(b"\n")
+        .await
+        .context("failed to send the ui token")?;
+    Ok(IpcConnection { write, read })
+}
+
+/// Spawn the `nvdesk-ui` window process (sibling of this executable). Returns
+/// `None` when the executable is missing or spawning failed.
+pub fn spawn_ui_process(config_path: &Path, endpoint: &IpcEndpoint) -> Option<WorkerHandle> {
+    let ui_exe = ui_executable()?;
+    let mut command = tokio::process::Command::new(ui_exe);
+    command
+        .arg("--ipc-port")
+        .arg(endpoint.port.to_string())
+        .arg("--ipc-token")
+        .arg(&endpoint.token)
+        .arg(config_path);
+
+    let mut child = command.spawn().ok()?;
+    let alive = Arc::new(AtomicBool::new(true));
+    let alive_flag = alive.clone();
+    tokio::spawn(async move {
+        let _ = child.wait().await;
+        alive_flag.store(false, Ordering::SeqCst);
+    });
+    Some(WorkerHandle { alive })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The window's events survive the IPC round trip unchanged.
+    #[test]
+    fn tray_events_round_trip_through_ipc_commands() {
+        let events = vec![
+            TrayEvent::NextWallpaper,
+            TrayEvent::ReloadSettings,
+            TrayEvent::ApplyWallpaper(PathBuf::from("C:/a b.png")),
+            TrayEvent::ApplyWallpaperToMonitor(PathBuf::from("C:/a.png"), "key-1".into()),
+            TrayEvent::AddFavorite(PathBuf::from("C:/f.png")),
+            TrayEvent::RemoveWallpaper(PathBuf::from("C:/r.png")),
+            TrayEvent::ClearBlocklist,
+            TrayEvent::ForgetMonitorCollections("k".into()),
+            TrayEvent::ClearMonitorHistory("k".into()),
+            TrayEvent::ReorderMonitors(vec!["b".into(), "a".into()]),
+            TrayEvent::ReorderWallpapers(vec!["b".into(), "a".into()]),
+        ];
+        for event in events {
+            let command = IpcCommand::from_tray_event(&event).expect("should map");
+            let json = serde_json::to_string(&command).expect("serializable");
+            let parsed: IpcCommand = serde_json::from_str(&json).expect("parses back");
+            let round_tripped = parsed.to_tray_event();
+            assert_eq!(format!("{round_tripped:?}"), format!("{event:?}"));
+        }
+
+        // Tray-only plumbing never crosses the socket.
+        assert!(IpcCommand::from_tray_event(&TrayEvent::Exit).is_none());
+        assert!(IpcCommand::from_tray_event(&TrayEvent::OpenSettings).is_none());
+    }
+
+    /// A client presenting the right token gets its commands delivered as
+    /// tray events; a wrong token is silently ignored.
+    #[tokio::test]
+    async fn ipc_commands_reach_the_daemon_and_bad_tokens_are_rejected() {
+        let (tx, mut rx) = unbounded_channel::<TrayEvent>();
+        let endpoint = start_server(tx).await.unwrap();
+
+        let open_client = |token: String| {
+            let port = endpoint.port;
+            async move {
+                let stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+                let (_read, write) = stream.into_split();
+                let mut write = write;
+                write.write_all(token.as_bytes()).await.unwrap();
+                write.write_all(b"\n").await.unwrap();
+                write
+            }
+        };
+
+        let mut write = open_client(endpoint.token.clone()).await;
+        write
+            .write_all(b"{\"cmd\":\"apply_wallpaper\",\"path\":\"C:/x.png\"}\n")
+            .await
+            .unwrap();
+        write.write_all(b"{\"cmd\":\"next_wallpaper\"}\n").await.unwrap();
+        write.flush().await.unwrap();
+
+        let first = rx.recv().await.unwrap();
+        assert!(
+            matches!(first, TrayEvent::ApplyWallpaper(path) if path == PathBuf::from("C:/x.png"))
+        );
+        assert!(matches!(rx.recv().await.unwrap(), TrayEvent::NextWallpaper));
+
+        // An unauthorized client's commands must not produce events.
+        let mut intruder = open_client("wrong-token".to_string()).await;
+        intruder.write_all(b"{\"cmd\":\"next_wallpaper\"}\n").await.unwrap();
+        intruder.flush().await.unwrap();
+
+        // Prove it with a fresh authorized event: it must be the next one.
+        let mut write = open_client(endpoint.token.clone()).await;
+        write.write_all(b"{\"cmd\":\"reload_settings\"}\n").await.unwrap();
+        write.flush().await.unwrap();
+        assert!(matches!(rx.recv().await.unwrap(), TrayEvent::ReloadSettings));
+    }
+}

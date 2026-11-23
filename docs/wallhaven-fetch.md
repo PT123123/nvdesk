@@ -2,7 +2,7 @@
 
 Two things talk to wallhaven.cc:
 
-- **The source in `aura.hcl`** (`type = "wallhaven"`), refreshed on
+- **The source in `nvdesk.hcl`** (`type = "wallhaven"`), refreshed on
   `remoteUpdateTimer` by the scheduler and editable from the settings tab
   (`src/settings/mod.rs` writes the entry back).
 - **The picker's fetch panel** (`src/wallpaper_picker.rs` → `spawn_fetch`), which
@@ -14,13 +14,13 @@ Both end up in `src/sources/wallhaven.rs`, which calls
 cache pipeline (so cached files are named `blake3(image_url)`).
 
 The HTTP client is `rss::shared_client()`, so `proxy = "http://127.0.0.1:10809"`
-in `aura.hcl` (or `HTTPS_PROXY`) applies to the panel fetch, the scheduled
+in `nvdesk.hcl` (or `HTTPS_PROXY`) applies to the panel fetch, the scheduled
 refresh and the "在浏览器中打开" URL equally. Without a reachable wallhaven.cc
 nothing here works — the failures surface as the panel status text, not a crash.
 
 ## Parameters
 
-| key (`aura.hcl`) | values | notes |
+| key (`nvdesk.hcl`) | values | notes |
 | --- | --- | --- |
 | `query` | free text | wallhaven tags/search terms; Chinese labels such as 风景 must be written as English tags |
 | `categories` | `general`, `people`, `anime` (comma list) or `111` | general = landscapes / photography / digital art, people = real persons, anime = 2D |
@@ -28,7 +28,7 @@ nothing here works — the failures surface as the panel status text, not a cras
 | `sorting` | `date_added` \| `relevance` \| `random` \| `views` \| `favorites` \| `toplist` | |
 | `order` | `desc` (default) \| `asc` | the API only honours `asc`; anything else means newest-first |
 | `topRange` | `1d` `3d` `1w` `1M` `3M` `6M` `1y` | only with `sorting = "toplist"` |
-| `atleast` | `1920x1080` | minimum resolution (`atmost` exists on the site but aura does not expose it yet) |
+| `atleast` | `1920x1080` | minimum resolution (`atmost` exists on the site but nvdesk does not expose it yet) |
 | `ratios` | `16x9,32x9` | spelled with `x`, **not** a colon |
 | `formats` | `jpeg,png,webp` | `jpg` is not accepted |
 | `colors` | `0066cc` … or `random` | dominant colour, hex without `#` |
@@ -69,7 +69,7 @@ is the only way to express "no filter".
 
 `wallhaven_search_page` turns the same `FetchRequest` into a
 `https://wallhaven.cc/search?...` URL — same normalised flags, `page=1`, and
-`topRange` only for a toplist sort — so the website shows exactly what aura is
+`topRange` only for a toplist sort — so the website shows exactly what nvdesk is
 about to pull. It is opened with `rundll32 url.dll,FileProtocolHandler <url>`
 (macOS `open`, Linux `xdg-open`), passing the URL as one argv, so nothing ever
 reaches a shell.
@@ -104,7 +104,7 @@ Known limits worth stating up front:
 
 ## Verification
 
-`cargo test --bin aura` covers the plumbing:
+`cargo test --bin nvdesk` covers the plumbing:
 
 - `sources::wallhaven::tests::search_url_uses_normalised_flags`,
   `search_url_carries_ratios_formats_colors_and_order`,

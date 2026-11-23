@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="./assets/tray.png" alt="Aura app icon" width="96" height="96">
+  <img src="./assets/tray.png" alt="Nvdesk app icon" width="96" height="96">
 </p>
 
-<h1 align="center">aura</h1>
+<h1 align="center">nvdesk</h1>
 
 <p align="center">
   <strong>A simple, lightweight, wallpaper manager written in Rust.</strong>
@@ -12,14 +12,14 @@ Includes an optional <code>shader</code> mode, which engages a GPU-accelerated s
 </p>
 
 <p align="center">
-  <a href="https://github.com/hmerritt/aura/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/hmerritt/aura"></a>
-  <a href="https://github.com/hmerritt/aura/releases/latest"><img alt="Downloads" src="https://img.shields.io/github/downloads/hmerritt/aura/total"></a>
+  <a href="https://github.com/hmerritt/nvdesk/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/hmerritt/nvdesk"></a>
+  <a href="https://github.com/hmerritt/nvdesk/releases/latest"><img alt="Downloads" src="https://img.shields.io/github/downloads/hmerritt/nvdesk/total"></a>
   <a href="./LICENSE"><img alt="License" src="https://img.shields.io/badge/license-MIT-blue"></a>
 </p>
 
 ## Development
 
-`aura` can be developed and tested on Windows, Linux, and macOS. Full wallpaper and tray behavior are implemented for Windows, GNOME 45+, and KDE Plasma 6+.
+`nvdesk` can be developed and tested on Windows, Linux, and macOS. Full wallpaper and tray behavior are implemented for Windows, GNOME 45+, and KDE Plasma 6+.
 
 ### Prerequisites
 
@@ -55,14 +55,14 @@ cargo test --locked --all-targets
 # Build release binary
 cargo build --release --locked
 
-# Run with default config path (~/.config/aura.hcl)
+# Run with default config path (~/.config/nvdesk.hcl)
 cargo run --release
 
 # Run without tray mode
 cargo run --release -- --no-tray
 
 # Run with an explicit config path
-cargo run --release -- /path/to/aura.hcl
+cargo run --release -- /path/to/nvdesk.hcl
 
 # Run with debug logging enabled (`--debug`)
 cargo run --release -- --debug
@@ -83,11 +83,11 @@ python3 scripts/linux/validate-companions.py
 bash scripts/linux/test-installer.sh
 
 # Build a fixed-name Linux release package
-bash scripts/linux/check-glibc.sh target/release/aura
-bash scripts/linux/package-release.sh --version 1.2.3 --arch x86_64 --binary target/release/aura --output dist
+bash scripts/linux/check-glibc.sh target/release/nvdesk
+bash scripts/linux/package-release.sh --version 1.2.3 --arch x86_64 --binary target/release/nvdesk --output dist
 
 # Generate the release manifest after both architecture archives exist
-bash scripts/linux/generate-manifest.sh 1.2.3 dist dist/aura-linux-manifest
+bash scripts/linux/generate-manifest.sh 1.2.3 dist dist/nvdesk-linux-manifest
 ```
 
 ### Platform Notes
@@ -95,8 +95,8 @@ bash scripts/linux/generate-manifest.sh 1.2.3 dist dist/aura-linux-manifest
 - Windows: tray and wallpaper update flow are supported.
 - Windows launch behavior:
     - Default launch uses the GUI subsystem and does not open a terminal window.
-    - `--debug` writes and appends all runtime output to `%LOCALAPPDATA%\aura\aura-debug.log` (file-first diagnostics, no console required).
-    - On native crashes in `--debug`, Aura overwrites `%LOCALAPPDATA%\aura\aura-crash.dmp` and `%LOCALAPPDATA%\aura\aura-crash.txt` with the latest crash details.
+    - `--debug` writes and appends all runtime output to `%LOCALAPPDATA%\nvdesk\nvdesk-debug.log` (file-first diagnostics, no console required).
+    - On native crashes in `--debug`, Nvdesk overwrites `%LOCALAPPDATA%\nvdesk\nvdesk-crash.dmp` and `%LOCALAPPDATA%\nvdesk\nvdesk-crash.txt` with the latest crash details.
 - Windows installer packaging uses `Squirrel.Windows` in per-user scope (`%LOCALAPPDATA%`) and supports startup registration.
 - Windows Squirrel installs automatically check/download app updates in the background and expose `Check for Updates` in tray.
 - Installer details: `docs/windows-installer.md`
@@ -112,8 +112,8 @@ bash scripts/linux/generate-manifest.sh 1.2.3 dist dist/aura-linux-manifest
 
 ### Default Config Location
 
-- If no config path is provided, `aura` uses `~/.config/aura.hcl`.
-- On first run, if the file is missing, `aura` creates it with recommended defaults.
+- If no config path is provided, `nvdesk` uses `~/.config/nvdesk.hcl`.
+- On first run, if the file is missing, `nvdesk` creates it with recommended defaults.
 - The default source is your Pictures directory.
 
 ### Current Implementation
@@ -128,7 +128,7 @@ bash scripts/linux/generate-manifest.sh 1.2.3 dist dist/aura-linux-manifest
     - `Images` counts unique merged candidates across all sources, and `Shown` counts images applied in the current session
     - In image mode: `Next Background`, `Reload Settings`, `Settings`, `Exit`
     - In shader mode: `Reload Settings`, `Settings`, `Exit`
-    - `Next Background` switches immediately, `Reload Settings` reloads `aura.hcl` into the running process, `Settings` opens the active `aura.hcl`, and a separator appears above `Exit`
+    - `Next Background` switches immediately, `Reload Settings` reloads `nvdesk.hcl` into the running process, `Settings` opens the active `nvdesk.hcl`, and a separator appears above `Exit`
     - `Running` is minute-precision (`<1m` when under a minute) and shows days once runtime exceeds 72 hours (example: `3d 21h 49m`)
     - Uses embedded tray/menu icons generated from `assets/tray.png`, `assets/menu-next-background.png`, `assets/menu-refresh.png`, `assets/menu-settings.png`, and `assets/menu-exit.png` (menu icons fall back to embedded icon resources if bitmap loading fails)
 - No-repeat shuffle rotation cycle

@@ -1,7 +1,7 @@
 // wallpaper-engine.exe — the nvdesk C++ engine.
 //
 // Owns the desktop window and the single D3D11/DComp tree while *video mode*
-// is active. The Rust shell (aura daemon) drives it over the named pipe; when
+// is active. The Rust shell (nvdesk daemon) drives it over the named pipe; when
 // image/shader mode owns the desktop, the shell sends NV_SET_MEDIA{path=""}
 // and this process unhooks and idles (see docs/adr/0001-architecture.md).
 //

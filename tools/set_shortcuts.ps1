@@ -1,9 +1,9 @@
-# set_shortcuts.ps1 - point aura's Desktop / Start Menu / Startup shortcuts at the
-# deployed build under C:\workshop\aura-<version>.
+# set_shortcuts.ps1 - point nvdesk's Desktop / Start Menu / Startup shortcuts at the
+# deployed build under C:\workshop\nvdesk-<version>.
 #
-# Why this exists: aura only self-registers startup + creates shortcuts when it detects
+# Why this exists: nvdesk only self-registers startup + creates shortcuts when it detects
 # a Squirrel install (an Update.exe sibling, see src/installer/windows_squirrel.rs
-# ensure_startup_registered). Running from C:\workshop\aura-<ver> is not a Squirrel
+# ensure_startup_registered). Running from C:\workshop\nvdesk-<ver> is not a Squirrel
 # install, so the app reports SkippedNotInstalled and creates nothing. This script
 # fills that gap and is re-run on every deploy so the shortcuts follow the newest build.
 #
@@ -26,7 +26,7 @@ $ErrorActionPreference = 'Stop'
 if (-not $Root) { $Root = Split-Path -Parent $PSScriptRoot }   # .. from tools/ = project root
 
 if (-not $Target) {
-    $cargoToml = Join-Path $Root 'crates/aura-core/Cargo.toml'
+    $cargoToml = Join-Path $Root 'crates/nvdesk-core/Cargo.toml'
     if (-not (Test-Path $cargoToml)) { Write-Error "Cargo.toml not found: $cargoToml"; exit 1 }
 
     $text = [IO.File]::ReadAllText($cargoToml, [Text.Encoding]::UTF8)
@@ -38,7 +38,7 @@ if (-not $Target) {
     if (-not $m.Success) { Write-Error "version not found in [package] section of $cargoToml"; exit 1 }
 
     $version = $m.Groups[1].Value
-    $Target = Join-Path 'C:\workshop' "aura-$version\nvdesk.exe"
+    $Target = Join-Path 'C:\workshop' "nvdesk-$version\nvdesk.exe"
 }
 
 if (-not (Test-Path -LiteralPath $Target)) {
@@ -48,11 +48,11 @@ if (-not (Test-Path -LiteralPath $Target)) {
 
 $workingDir = Split-Path -Parent $Target
 $linkPaths = @(
-    (Join-Path ([Environment]::GetFolderPath('Desktop')) 'aura.lnk'),
-    (Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\aura.lnk')
+    (Join-Path ([Environment]::GetFolderPath('Desktop')) 'nvdesk.lnk'),
+    (Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\nvdesk.lnk')
 )
 if (-not $NoStartup) {
-    $linkPaths += (Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Startup\aura.lnk')
+    $linkPaths += (Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Startup\nvdesk.lnk')
 }
 
 $shell = New-Object -ComObject WScript.Shell
@@ -67,7 +67,7 @@ foreach ($linkPath in $linkPaths) {
     $shortcut.TargetPath = $Target
     $shortcut.WorkingDirectory = $workingDir
     $shortcut.IconLocation = "$Target,0"
-    $shortcut.Description = 'aura wallpaper manager'
+    $shortcut.Description = 'nvdesk wallpaper manager'
     $shortcut.Save()
 
     Write-Output "[shortcut] $linkPath"

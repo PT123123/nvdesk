@@ -487,97 +487,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "aura"
-version = "1.2.28"
-dependencies = [
- "anyhow",
- "aura-core",
- "blake3",
- "dirs",
- "embed-resource",
- "ico",
- "image",
- "nvdesk-bridge",
- "tempfile",
- "tokio",
- "tracing",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "aura-core"
-version = "1.2.55"
-dependencies = [
- "anyhow",
- "async-trait",
- "blake3",
- "bytemuck",
- "dirs",
- "encoding_rs",
- "feed-rs",
- "futures-util",
- "gag",
- "hcl-rs",
- "image",
- "ksni",
- "libc",
- "naga",
- "notify-rust",
- "nvdesk-bridge",
- "objc2 0.6.4",
- "objc2-app-kit 0.3.2",
- "objc2-foundation 0.3.2",
- "objc2-service-management",
- "pollster",
- "rand",
- "raw-window-handle",
- "regex",
- "reqwest",
- "rustls",
- "semver",
- "serde",
- "serde_json",
- "tempfile",
- "time",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "tray-icon",
- "url",
- "walkdir",
- "wgpu",
- "windows-sys 0.61.2",
- "winit",
- "zbus",
-]
-
-[[package]]
-name = "aura-ui"
-version = "1.2.28"
-dependencies = [
- "anyhow",
- "aura-core",
- "blake3",
- "dirs",
- "embed-resource",
- "hcl-rs",
- "ico",
- "image",
- "raw-window-handle",
- "serde",
- "serde_json",
- "slint",
- "slint-build",
- "tempfile",
- "tokio",
- "tracing",
- "url",
- "walkdir",
- "windows 0.62.2",
- "windows-sys 0.61.2",
-]
-
-[[package]]
 name = "autocfg"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3685,6 +3594,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "nvdesk"
+version = "1.3.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "dirs",
+ "embed-resource",
+ "ico",
+ "image",
+ "nvdesk-bridge",
+ "nvdesk-core",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "nvdesk-bridge"
 version = "0.1.0"
 dependencies = [
@@ -3697,6 +3624,79 @@ dependencies = [
  "tracing-subscriber",
  "windows 0.62.2",
  "windows-future 0.3.2",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "nvdesk-core"
+version = "1.3.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "blake3",
+ "bytemuck",
+ "dirs",
+ "encoding_rs",
+ "feed-rs",
+ "futures-util",
+ "gag",
+ "hcl-rs",
+ "image",
+ "ksni",
+ "libc",
+ "naga",
+ "notify-rust",
+ "nvdesk-bridge",
+ "objc2 0.6.4",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
+ "objc2-service-management",
+ "pollster",
+ "rand",
+ "raw-window-handle",
+ "regex",
+ "reqwest",
+ "rustls",
+ "semver",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "time",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "tray-icon",
+ "url",
+ "walkdir",
+ "wgpu",
+ "windows-sys 0.61.2",
+ "winit",
+ "zbus",
+]
+
+[[package]]
+name = "nvdesk-ui"
+version = "1.3.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "dirs",
+ "embed-resource",
+ "hcl-rs",
+ "ico",
+ "image",
+ "nvdesk-core",
+ "raw-window-handle",
+ "serde",
+ "serde_json",
+ "slint",
+ "slint-build",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "url",
+ "walkdir",
+ "windows 0.62.2",
  "windows-sys 0.61.2",
 ]
 

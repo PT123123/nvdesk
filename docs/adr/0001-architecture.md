@@ -1,4 +1,4 @@
-# ADR 0001 — nvdesk 架构：C++ 引擎 + aura（Rust）壳的混合方案
+# ADR 0001 — nvdesk 架构：C++ 引擎 + nvdesk（Rust）壳的混合方案
 
 日期：2026-11-21
 状态：已采纳（v0.1）
@@ -9,7 +9,7 @@
 nvdesk 的目标：动态壁纸压在图标之下 + 桌面歌词/时钟组件 + 图标显隐，硬指标是
 "无运行时"（无 CLR/浏览器内核/解释器/JIT/GC）与"内存与 CPU 第一"。
 
-本地已有的 `aura`（hmerritt/aura，Rust）提供了 image 模式（`IDesktopWallpaper`）、
+本地已有的 `nvdesk`（hmerritt/nvdesk，Rust）提供了 image 模式（`IDesktopWallpaper`）、
 shader 模式（wgpu + WorkerW 挂载）、六个图源、托盘与 Slint 设置窗，但缺视频壁纸、
 Win11 24H2+ raised-desktop 分层挂载、Explorer 自愈、歌词/时钟与图标显隐。
 
@@ -31,7 +31,7 @@ Win11 24H2+ raised-desktop 分层挂载、Explorer 自愈、歌词/时钟与图�
    * IPC：`\\.\pipe\nvdesk-engine`，560B `NvCmd` / 176B `NvStats` 定长消息。
 2. `crates/nvdesk-bridge`（Rust）：ABI 镜像（编译期尺寸断言）、管道客户端、
    SMTC→LRCLIB 歌词服务（QPC 校准逐行下发，非每帧）、图标显隐（0x7402 + FolderView）。
-3. aura daemon 融合：`renderer = "image" | "shader" | "video"`。**模式互斥仲裁**：
+3. nvdesk daemon 融合：`renderer = "image" | "shader" | "video"`。**模式互斥仲裁**：
    任何时刻只有一个进程持有桌面窗口；video→其它模式时发 `NV_SET_MEDIA("")`
    引擎解挂但保持常驻，daemon 退出时发 `NV_EXIT`。
 
@@ -39,12 +39,12 @@ Win11 24H2+ raised-desktop 分层挂载、Explorer 自愈、歌词/时钟与图�
 
 * fork Lively/FeatherWall：.NET/WebView2，违反硬指标，排除（仅作数据对照）。
 * 全 Rust（路线C）：MF 的 COM 样板需手写，工期 +5~8 人日，且窗口外壳已有
-  大量成熟 Rust 代码（aura），C++ 只补引擎缺口是最小改动路径。
+  大量成熟 Rust 代码（nvdesk），C++ 只补引擎缺口是最小改动路径。
 * 单进程（路线A）：歌词/图库/下载等"字符串与网络重活"全压进 C++，长期可维护性差。
 
 ## AURA 信息架构的取舍
 
-本地 aura 与报告点名评审的 C# AURA 无关；其**图源适配层 + 虚拟化列表 + 轮换状态机**
+本地 nvdesk 与报告点名评审的 C# AURA 无关；其**图源适配层 + 虚拟化列表 + 轮换状态机**
 原本就是本项目复用的资产，无需"借鉴迁移"。MVVM 层不引入任何新依赖。
 
 ## 规避项（写进 CI）
@@ -57,7 +57,7 @@ Win11 24H2+ raised-desktop 分层挂载、Explorer 自愈、歌词/时钟与图�
 
 ## 已知偏离（记录在案）
 
-* 多屏：v0.1 用单窗覆盖虚拟桌面（与 aura shader 的 `desktop_scope = virtual` 同
+* 多屏：v0.1 用单窗覆盖虚拟桌面（与 nvdesk shader 的 `desktop_scope = virtual` 同
   语义），报告要求的"逐屏独立交换链/逐屏冻结"留到 v0.7。
 * UPX：报告禁用，本项目遵循（体积 205KB 已足够小）。
 * 歌词跨进程带宽：逐行（约每次切行 1KB）而非每帧，满足 <1KB/s 上限。
@@ -66,7 +66,7 @@ Win11 24H2+ raised-desktop 分层挂载、Explorer 自愈、歌词/时钟与图�
 
 * 引擎 `--demo` 渐变 + `scripts/verify-desktop.ps1`（PrintWindow + NvStats）。
 * `cargo test -p nvdesk-bridge`（ABI 尺寸、LRC 解析、截断、描述格式）。
-* aura 原有测试套件保持绿色（TestServer 类测试偶发端口竞争为上游已知问题）。
+* nvdesk 原有测试套件保持绿色（TestServer 类测试偶发端口竞争为上游已知问题）。
 
 ## 增量决策（v0.2，2026-11-21）
 
@@ -195,7 +195,7 @@ shell 在壁纸运行期间隐藏桌面图标、停止时恢复（nvdesk-bridge 
 3. **桌面右键**：壁纸窗口覆盖桌面，右键被吞。wnd_proc 将 WM_CONTEXTMENU
    转发给 SHELLDLL_DefView（跨 Progman/WorkerW 两种宿主查找），桌面菜单照常弹出。
 4. **演示渐变更醒目**（橙/青/紫，12s 轨道）——原配色太接近用户深色壁纸。
-5. dev 实例托盘 tooltip 标注 "nvdesk 桌面引擎 (dev)"，与正式版 Aura 并存可辨。
+5. dev 实例托盘 tooltip 标注 "nvdesk 桌面引擎 (dev)"，与正式版 Nvdesk 并存可辨。
 
 ### v0.3.1（2026-11-21 用户反馈后——鼠标卡顿根因与产品决策）
 
@@ -240,7 +240,7 @@ battery 六种 upsert 全被丢弃——组件配置写对了、daemon 也推了
   `f1,f2,f3,f4,f12,f13,f14`，返回 UTF-8 JSON，**无需 API key**。
 - 市场号：1 = 沪、0 = 深、116 = 港、105 = NASDAQ、106 = NYSE。
 - 价格是定点数：`f1` 是小数位数，`f2 / 10^f1` 才是价格，`f3` 是百分比×100。
-- 代码归一化在 `aura-core/src/stocks.rs`：`sh/sz/hk/us` 前缀、6 位裸代码按首位
+- 代码归一化在 `nvdesk-core/src/stocks.rs`：`sh/sz/hk/us` 前缀、6 位裸代码按首位
   猜沪深（6/5/9 → 沪，其余 → 深）、`市场.代码` 直通；美股同时探测 105 与 106，
   先命中者保留（同代码去重）。
 - 联网方仍然只有 daemon（与天气/歌词同一条纪律）：引擎只收字符串。
@@ -261,7 +261,7 @@ battery 六种 upsert 全被丢弃——组件配置写对了、daemon 也推了
   手写行扫描——手写扫描会与 daemon 实际生效的配置漂移，而且配置被注释掉时
   恒读成"关"。
 - **开关写回 HCL**：daemon 收到 `TrayEvent::ToggleWidget` 后改写
-  `~/.config/aura.hcl` 里对应段的 `enabled`，再走 `ReloadSettings` 热重载，
+  `~/.config/nvdesk.hcl` 里对应段的 `enabled`，再走 `ReloadSettings` 热重载，
   菜单勾选 / 组件服务 / 引擎渲染三边始终一致。
   改写器（`set_hcl_section_enabled`）处理三种形态：单行内联对象、多行对象、
   以及配置生成器写下的**注释模板**（就地取消注释并翻转 `enabled`）；

@@ -116,7 +116,7 @@ jobs:
         run: cargo test --locked --all-targets
 
       - name: Test private session bus integration
-        run: dbus-run-session -- env AURA_TEST_PRIVATE_BUS=1 cargo test --locked linux_desktop::tests::private_session_bus_roundtrip_and_single_instance_rejection -- --exact
+        run: dbus-run-session -- env NVDESK_TEST_PRIVATE_BUS=1 cargo test --locked linux_desktop::tests::private_session_bus_roundtrip_and_single_instance_rejection -- --exact
 
       - name: Build release and all shader targets
         run: cargo build --release --locked
@@ -144,23 +144,23 @@ jobs:
         run: |
           bash -n scripts/macos/package-release.sh
           plutil -lint packaging/macos/Info.plist.in
-          ruby -c brew/Casks/aura.rb.in
-          ruby -c brew/Formula/aura.rb.in
+          ruby -c brew/Casks/nvdesk.rb.in
+          ruby -c brew/Formula/nvdesk.rb.in
           template_dir=$(mktemp -d)
           mkdir -p "$template_dir/Casks" "$template_dir/Formula"
           sed \
             -e 's/@VERSION@/1.2.3/g' \
             -e 's/@DMG_SHA256@/0000000000000000000000000000000000000000000000000000000000000000/g' \
-            -e 's|@DMG_URL@|https://github.com/hmerritt/aura/releases/download/1.2.3/aura-macos-arm64.dmg|g' \
-            brew/Casks/aura.rb.in > "$template_dir/Casks/aura.rb"
+            -e 's|@DMG_URL@|https://github.com/hmerritt/nvdesk/releases/download/1.2.3/nvdesk-macos-arm64.dmg|g' \
+            brew/Casks/nvdesk.rb.in > "$template_dir/Casks/nvdesk.rb"
           sed \
             -e 's/@VERSION@/1.2.3/g' \
             -e 's/@TARBALL_SHA256@/0000000000000000000000000000000000000000000000000000000000000000/g' \
-            -e 's|@TARBALL_URL@|https://github.com/hmerritt/aura/releases/download/1.2.3/aura-macos-arm64.tar.gz|g' \
-            brew/Formula/aura.rb.in > "$template_dir/Formula/aura.rb"
-          ruby -c "$template_dir/Casks/aura.rb"
-          ruby -c "$template_dir/Formula/aura.rb"
-          brew style "$template_dir/Casks/aura.rb" "$template_dir/Formula/aura.rb"
+            -e 's|@TARBALL_URL@|https://github.com/hmerritt/nvdesk/releases/download/1.2.3/nvdesk-macos-arm64.tar.gz|g' \
+            brew/Formula/nvdesk.rb.in > "$template_dir/Formula/nvdesk.rb"
+          ruby -c "$template_dir/Casks/nvdesk.rb"
+          ruby -c "$template_dir/Formula/nvdesk.rb"
+          brew style "$template_dir/Casks/nvdesk.rb" "$template_dir/Formula/nvdesk.rb"
 
       - name: Check
         run: cargo check --locked --all-targets --target aarch64-apple-darwin
@@ -171,10 +171,10 @@ jobs:
       - name: Build and validate release package
         run: |
           cargo build --release --locked --target aarch64-apple-darwin
-          test "$(lipo -archs target/aarch64-apple-darwin/release/aura)" = arm64
+          test "$(lipo -archs target/aarch64-apple-darwin/release/nvdesk)" = arm64
           version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)
-          target/aarch64-apple-darwin/release/aura --version | grep -F "Version $version"
+          target/aarch64-apple-darwin/release/nvdesk --version | grep -F "Version $version"
           bash scripts/macos/package-release.sh \
             --version "$version" \
-            --binary target/aarch64-apple-darwin/release/aura \
+            --binary target/aarch64-apple-darwin/release/nvdesk \
             --output release-assets

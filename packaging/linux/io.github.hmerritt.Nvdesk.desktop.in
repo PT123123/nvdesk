@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Nvdesk
+Comment=Lightweight wallpaper manager with live shader support
+Exec="@NVDESK_BIN@"
+Icon=io.github.hmerritt.Nvdesk
+Terminal=false
+Categories=Utility;Graphics;
+StartupNotify=false
+X-GNOME-UsesNotifications=true

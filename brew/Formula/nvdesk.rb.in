@@ -1,0 +1,27 @@
+class Nvdesk < Formula
+  desc "Wallpaper manager with image rotation and live Metal shaders"
+  homepage "https://github.com/hmerritt/nvdesk"
+  url "@TARBALL_URL@"
+  version "@VERSION@"
+  sha256 "@TARBALL_SHA256@"
+  license "MIT"
+
+  depends_on arch: :arm64
+  depends_on macos: :sonoma
+
+  def install
+    bin.install "Nvdesk.app/Contents/MacOS/nvdesk"
+  end
+
+  service do
+    run [opt_bin/"nvdesk"]
+    keep_alive true
+    process_type :interactive
+    log_path var/"log/nvdesk.log"
+    error_log_path var/"log/nvdesk.log"
+  end
+
+  test do
+    assert_match "Version #{version}", shell_output("#{bin}/nvdesk --version")
+  end
+end

@@ -1,14 +1,14 @@
 {
   "KPackageStructure": "Plasma/Wallpaper",
   "KPlugin": {
-    "Id": "io.github.hmerritt.Aura",
-    "Name": "Aura",
-    "Description": "Image and live shader wallpaper companion for Aura",
+    "Id": "io.github.hmerritt.Nvdesk",
+    "Name": "Nvdesk",
+    "Description": "Image and live shader wallpaper companion for Nvdesk",
     "Icon": "preferences-desktop-wallpaper",
     "Version": "1.0.0",
     "License": "MIT",
     "Authors": [
-      {"Name": "Aura contributors"}
+      {"Name": "Nvdesk contributors"}
     ]
   }
 }

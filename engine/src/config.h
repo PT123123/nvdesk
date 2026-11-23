@@ -2,7 +2,7 @@
 #include <string>
 
 // The engine's INI is a *state cache*, not the source of truth.
-// The Rust shell (aura daemon) owns the HCL config and pushes everything over the
+// The Rust shell (nvdesk daemon) owns the HCL config and pushes everything over the
 // pipe; the INI only lets the engine boot standalone (e.g. launched by hand) with
 // its last-known media and widget settings.
 struct EngineConfig {

@@ -1,11 +1,11 @@
 # Auxiliary RSS feeds
 
-RSS in aura is a **browsing surface, not a source**. The main window has its own
+RSS in nvdesk is a **browsing surface, not a source**. The main window has its own
 `RSS` tab (`current-tab == 1`) where you pull a feed, look at the pictures, and
 only then decide whether it is worth rotating. Wallhaven and local directories
 stay the real sources; a feed you never promote changes nothing about rotation.
 
-Code: config parsing in `src/config.rs` (`rssFeeds` → `AuraConfig::rss_feeds`),
+Code: config parsing in `src/config.rs` (`rssFeeds` → `NvdeskConfig::rss_feeds`),
 the tab in `ui/settings.slint`, the wiring and the preview worker in
 `src/rss_browser.rs`, the HCL editing helpers in `src/settings/mod.rs`
 (`edit_config`, `append_rss_feed`, `promote_rss_source`, `fill_source_rows`).
@@ -36,7 +36,7 @@ commented out in the generated default config.
 「获取」 downloads the feed's images so thumbnails can be drawn, and that is the
 end of it:
 
-- Files go to `%TEMP%\aura-rss-preview` (`std::env::temp_dir()`), named
+- Files go to `%TEMP%\nvdesk-rss-preview` (`std::env::temp_dir()`), named
   `blake3(image_url)` like every remote file, but in a directory **nothing else
   scans** — not the rotation pool, not the remote cache index, not the picker.
 - Opening the main window prunes that folder (`prune_preview_dir`, wired into
@@ -93,7 +93,7 @@ One caveat on the wallhaven row: it carries `q` **only**. The settings rows are
 built from raw HCL keys, so they cannot reuse the picker's `FetchRequest`, and
 re-implementing `normalize_categories` / `normalize_purity` a second time would
 be its own widening trap. Use the picker panel's 在浏览器中打开 when you want the
-browser to show exactly what aura is about to pull — that one passes every
+browser to show exactly what nvdesk is about to pull — that one passes every
 normalised filter.
 
 ## `maxItems` and `max_items`
@@ -115,7 +115,7 @@ live file.
 
 ## Verification
 
-`cargo test --bin aura`:
+`cargo test --bin nvdesk`:
 
 - `config::tests::parses_the_auxiliary_rss_feed_block` — title/maxItems defaults
   and clamping, non-http url, unknown key, and a non-object element each warn
@@ -136,4 +136,4 @@ cannot reach `mrrtt.me` or `wallhaven.cc` without the proxy, so this is the
 manual checklist — on the RSS tab, 加入清单 a feed with `maxItems = 8`, press
 获取 and watch the progress line, right-click a card and 把这个订阅源加入主要来源,
 then confirm the new row in 设置 → 图片来源, that the wallpaper actually rotated
-to it, and that `%TEMP%\aura-rss-preview` never showed up in the picker grid.
+to it, and that `%TEMP%\nvdesk-rss-preview` never showed up in the picker grid.

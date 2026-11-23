@@ -45,7 +45,7 @@ float aura_bayer_4x4(vec2 cell) {
     return 5.0 / 16.0;
 }
 
-vec4 aura_main(vec2 fragCoord, AuraUniforms uniforms) {
+vec4 aura_main(vec2 fragCoord, NvdeskUniforms uniforms) {
     vec2 resolution = max(uniforms.resolution.xy, vec2(1.0));
     float grid_size = 10.0;
     vec2 grid_pos = fragCoord / grid_size;

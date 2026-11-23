@@ -46,7 +46,7 @@ float aura_cave_ao(vec3 p, vec3 normal, float time) {
     return max(1.0 - 3.0 * occlusion, 0.0);
 }
 
-vec4 aura_main(vec2 fragCoord, AuraUniforms uniforms) {
+vec4 aura_main(vec2 fragCoord, NvdeskUniforms uniforms) {
     float time = uniforms.time_seconds;
     vec2 resolution = max(uniforms.resolution.xy, vec2(1.0));
     vec3 ray_dir = normalize(vec3(fragCoord - 0.5 * resolution, resolution.y));

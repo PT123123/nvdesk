@@ -8,13 +8,13 @@
 
 ---
 
-nvdesk = **报告路线B** 的实现 + **aura**（壁纸管理器）的完整融合。
+nvdesk = **报告路线B** 的实现 + 上游 **Aura**（壁纸管理器）的完整融合，现已统一以 nvdesk 品牌发布。
 
 | 进程 | 语言 | 职责 |
 |---|---|---|
 | `wallpaper-engine.exe` | C++20（`/MT` 静态，约 205KB） | 双拓扑挂载（Win10 Classic / Win11 24H2+ raised）、D3D11+DComp 渲染、MF 视频帧服务器、WIC 图片/GIF、歌词/时钟文字层、暂停策略、命名管道服务 |
-| `nvdesk.exe`（daemon，Rust） | 融合自 aura | 托盘、调度/轮换、六个图源、模式仲裁（image/shader/video）、歌词服务（SMTC→LRCLIB）、天气服务（Open-Meteo）、图标显隐/网格整理、引擎生命周期 |
-| `nvdesk-ui.exe`（Rust+Slint） | 融合自 aura | 设置窗（壁纸/RSS/设置/**视频** 四标签页）、壁纸选择器 |
+| `nvdesk.exe`（daemon，Rust） | 融合自上游 Aura | 托盘、调度/轮换、六个图源、模式仲裁（image/shader/video）、歌词服务（SMTC→LRCLIB）、天气服务（Open-Meteo）、图标显隐/网格整理、引擎生命周期 |
+| `nvdesk-ui.exe`（Rust+Slint） | 融合自上游 Aura | 设置窗（壁纸/RSS/设置/**视频** 四标签页）、壁纸选择器 |
 
 ## ⚡ 功能
 
@@ -63,12 +63,12 @@ nvdesk = **报告路线B** 的实现 + **aura**（壁纸管理器）的完整融
   引擎窗口）上的右键，关掉 Explorer 的原生菜单后弹出 nvdesk 菜单：下一张壁纸 / 打开设置 /
   桌面组件（时钟·歌词·天气·便签·系统监控·日历·网速·磁盘·运行时长·倒计时·电量·股票，
   每项带勾选） / 桌面格子开关 / 重新整理格子 / 图标整理 / 恢复图标位置 / 退出。
-  勾选状态用真实配置解析器读出，改动直接写回 `~/.config/aura.hcl` 并热重载，
+  勾选状态用真实配置解析器读出，改动直接写回 `~/.config/nvdesk.hcl` 并热重载，
   菜单、组件服务与引擎渲染始终一致；图标上的右键仍留给 Explorer
 - **图标显隐**：托盘一键（`WM_COMMAND 0x7402` + FolderView 兜底）
 - **图标网格整理**：托盘一键吸附回 Explorer 原生网格（自动推导格点原点，幂等），
   整理前自动快照原布局，可一键恢复
-- **aura 原有能力全保留**：image 模式（`IDesktopWallpaper`）、shader 模式（wgpu）、
+- **nvdesk 原有能力全保留**：image 模式（`IDesktopWallpaper`）、shader 模式（wgpu）、
   wallhaven/bing/pixabay/RSS/目录图源、缓存/预取、收藏/屏蔽、Squirrel 安装
 - **暂停策略**：全屏 / 锁屏 / 熄屏 / 电池（可选）/ 远程会话，暂停 30s 后释放交换链
 - **无运行时证明**：`scripts/check-imports.ps1` 导入表白名单，出现
@@ -93,7 +93,7 @@ scripts\build-release.ps1            # 引擎 → cargo → 导入表合规检�
 build\Release\wallpaper-engine.exe --demo
 scripts\verify-desktop.ps1           # PrintWindow 截图 + 管道 NvStats
 
-# 2) daemon：编辑 ~/.config/aura.hcl
+# 2) daemon：编辑 ~/.config/nvdesk.hcl
 #      renderer = "video"
 #      video = { path = "C:/wallpapers/loop.mp4", muted = true }
 #      lyrics = { enabled = true, offset_ms = 0 }
@@ -102,9 +102,9 @@ target\release\nvdesk.exe
 ```
 
 模式互斥：`video` 时引擎持有桌面窗口；切回 `image`/`shader` 时引擎自动解挂保持常驻，
-aura 接管。托盘菜单新增「桌面图标」「歌词」两个即时开关。
+nvdesk 接管。托盘菜单新增「桌面图标」「歌词」两个即时开关。
 
-## 📝 配置（aura.hcl 新增段）
+## 📝 配置（nvdesk.hcl 新增段）
 
 ```hcl
 renderer = "image" | "shader" | "video"
@@ -164,11 +164,11 @@ stocks    = { enabled = true, align = "top_right",   monitor = 0, refresh_sec = 
 ```
 engine/src/     C++ 引擎（desktop_host / dcomp_tree / media_player / image_player /
                 scene_layers / power_policy / pipe_server / config / log / nvdesk_abi.h）
-crates/         aura-core（融合）· aura（daemon，含 VideoRenderer）·
-                aura-ui（融合）· nvdesk-bridge（abi/engine_client/lyrics/icons）
-shaders/ assets/ packaging/   aura 原有资产（build.rs 路径依赖，原样保留）
+crates/         nvdesk-core（融合）· nvdesk（daemon，含 VideoRenderer）·
+                nvdesk-ui（融合）· nvdesk-bridge（abi/engine_client/lyrics/icons）
+shaders/ assets/ packaging/   nvdesk 原有资产（build.rs 路径依赖，原样保留）
 scripts/        build-release / check-imports / verify-desktop
 docs/adr/       架构决策记录
 ```
 
-<small>License: MIT（沿袭 aura；engine 为本项目原创 MIT）</small>
+<small>License: MIT（沿袭 nvdesk；engine 为本项目原创 MIT）</small>
