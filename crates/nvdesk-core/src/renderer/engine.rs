@@ -586,14 +586,22 @@ impl ApplicationHandler<UserEvent> for RendererApp {
 
         if let Some(window) = self.window.as_ref().cloned() {
             let now = Instant::now();
+            let idle_secs = user_idle_secs();
             if now >= self.next_geometry_poll_at {
                 self.sync_desktop_geometry(false);
                 self.next_geometry_poll_at = now + self.geometry_poll_interval;
             }
+            // Long idle: freeze. equest_redraw\ stops being called, so the
+            // GPU sits at ~0 while DWM keeps showing the last frame; a 1s
+            // wake keeps the resume latency under a second.
+            if presentation_frozen(idle_secs, self.idle_frame_interval.is_some()) {
+                event_loop.set_control_flow(ControlFlow::WaitUntil(now + SHADER_PAUSE_POLL));
+                return;
+            }
             if now >= self.next_frame_at {
                 window.request_redraw();
                 self.next_frame_at =
-                    now + effective_frame_interval(user_idle_secs(), self.frame_interval, self.idle_frame_interval);
+                    now + effective_frame_interval(idle_secs, self.frame_interval, self.idle_frame_interval);
             }
             let next_wake = self.next_frame_at.min(self.next_geometry_poll_at);
             event_loop.set_control_flow(ControlFlow::WaitUntil(next_wake));
@@ -620,6 +628,15 @@ fn frame_interval_for_target_fps(target_fps: u16) -> Duration {
 /// desktop without touching anything still gets the idle rate, which is the
 /// point — nobody is looking frame-by-frame.
 const SHADER_IDLE_AFTER_SECS: u32 = 60;
+/// No input for this long ⇒ stop presenting entirely: the last frame stays on
+/// screen (DWM keeps compositing it) and the daemon wakes once a second just
+/// to re-check the input clock. On the first keypress or mouse move the
+/// animation resumes within the poll interval. Disabled together with
+/// \idle_fps = 0\ (the opt-out means “always render at full rate”).
+const SHADER_PAUSE_AFTER_SECS: u32 = 300;
+/// How often the frozen renderer wakes up to look for new input.
+const SHADER_PAUSE_POLL: Duration = Duration::from_secs(1);
+
 
 /// Seconds since the last user input, best effort. A probe failure counts as
 /// "user active" so a broken query never idles the wallpaper by mistake.
@@ -646,6 +663,12 @@ fn effective_frame_interval(idle_secs: u32, active: Duration, idle: Option<Durat
     }
 }
 
+/// True when presentation should freeze completely (long idle, idle machinery
+/// enabled). The last frame keeps compositing; the renderer just stops
+/// drawing new ones until input returns.
+fn presentation_frozen(idle_secs: u32, idle_enabled: bool) -> bool {
+    idle_enabled && idle_secs >= SHADER_PAUSE_AFTER_SECS
+}
 fn resolve_shader_assets(config: &ShaderConfig) -> Result<&'static precompiled::ShaderAssets> {
     let shader_name = config.name.clone();
     precompiled::shader_assets(&shader_name)
@@ -776,5 +799,15 @@ mod tests {
             effective_frame_interval(SHADER_IDLE_AFTER_SECS, active, None),
             active
         );
+        // The freeze is part of the same opt-out.
+        assert!(!presentation_frozen(SHADER_PAUSE_AFTER_SECS, false));
+    }
+
+    #[test]
+    fn presentation_freezes_only_after_long_idle() {
+        assert!(!presentation_frozen(0, true));
+        assert!(!presentation_frozen(SHADER_PAUSE_AFTER_SECS - 1, true));
+        assert!(presentation_frozen(SHADER_PAUSE_AFTER_SECS, true));
+        assert!(presentation_frozen(SHADER_PAUSE_AFTER_SECS + 3600, true));
     }
 }
