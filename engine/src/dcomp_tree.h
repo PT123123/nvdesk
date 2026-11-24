@@ -53,6 +53,7 @@ public:
     // `anchor` (client-area rect, nullptr = whole window) confines the align
     // math to one monitor's region for multi-display anchor (NvCmd.monitor).
     void draw_clock(const wchar_t* text, int align, double scale, const RECT* anchor);
+    void clear_clock();   // blank the layer (widget hidden) + drop the hit rect
     void draw_lyric_current(const wchar_t* text, float alpha, int align, double scale,
                             const RECT* anchor);
     void draw_lyric_next(const wchar_t* text, int align, double scale, const RECT* anchor);
@@ -63,12 +64,31 @@ public:
     void draw_text_widget(int slot, const wchar_t* text, int align, double scale,
                           const RECT* anchor);
     void clear_text_widget(int slot);
-    // Proctop history series (0 = CPU, 1 = memory, 2 = GPU, 3 = disk I/O).
+
+    // --- widget interaction (drag offsets + hit rects) ---------------------
+    // Per-widget drag offset in physical pixels relative to the anchor corner.
+    // The invisible input overlay writes it from the main thread while the
+    // user drags; the render thread reads it when the widget repaints. The
+    // offset is persisted by the overlay in engine.ini [widgets] and restored
+    // at boot. `kind` is an NvWidgetKind (0..NV_WIDGET_LAST_GENERIC).
+    void set_widget_offset(int kind, int dx, int dy);
+    void widget_offset(int kind, int* dx, int* dy) const;
+    // Last-painted interactive rect of a widget, window-local, sized to the
+    // measured text instead of the whole surface so the invisible padding of
+    // the (much larger) text layer never intercepts desktop clicks. The
+    // proctop kind reports its whole glass card. Returns false while the
+    // widget has never painted or was cleared — callers hide the overlay then.
+    bool widget_hit_rect(int kind, RECT* out) const;
+    // Proctop history series (0 = CPU, 1 = memory, 2 = GPU, 3 = disk I/O,
+    // 4 = GPU dedicated memory).
     // Values are 0..1 fractions of the chart height, oldest first; `level` is
     // the daemon's severity (0 normal, 1 warn, 2 critical) and only recolours
-    // the chart, so thresholds stay in one place. The card painter draws them
+    // the chart, so thresholds stay in one place. `value` is the current
+    // absolute number in series units (series 4: dedicated MB) shown next to
+    // the label. The card painter draws them
     // as vector area charts under the table.
-    void set_proctop_graph(int series, const float* points, int count, int level);
+    void set_proctop_graph(int series, const float* points, int count, int level,
+                           float value = 0.f);
     int proctop_graph_rows() const;
 
     // Live-tweakable display options, reloaded from engine.ini [proctop] once
@@ -82,7 +102,7 @@ public:
         bool rings = true;     // CPU / memory / GPU ring gauges
         bool io_chips = true;  // disk rate chip + network in/out rates
         bool table = true;     // process ranking table
-        bool graphs = true;    // CPU / MEM / GPU / disk history charts
+        bool graphs = true;    // CPU / MEM / GPU / disk / VRAM history charts
         bool verdict = true;   // "整体判断" footer line
         bool hotspots = true;  // top CPU / memory / disk accent cards
         bool cores = true;     // per-core CPU load strip
@@ -92,12 +112,13 @@ public:
         bool cpu = true;
         bool mem = true;
         bool disk = true;
+        bool gpu = true;       // per-process GPU utilisation + dedicated memory column
         bool threads = true;
         bool handles = true;
         int row_h = 30;        // table row height in px (22..48)
         // Click-to-sort state: 1 score, 2 CPU, 3 memory, 4 disk, 5 threads,
-        // 6 handles; sort_dir 0 = descending, 1 = ascending. Persisted by the
-        // input overlay into engine.ini [proctop] sort / sort_dir.
+        // 6 handles, 7 GPU; sort_dir 0 = descending, 1 = ascending. Persisted by
+        // the input overlay into engine.ini [proctop] sort / sort_dir.
         int sort_col = 1;
         int sort_dir = 0;
         bool operator==(const ProcTopView& o) const {
@@ -105,7 +126,7 @@ public:
                    rings == o.rings && io_chips == o.io_chips && table == o.table &&
                    graphs == o.graphs && verdict == o.verdict && category == o.category &&
                    score == o.score && cpu == o.cpu && mem == o.mem && disk == o.disk &&
-                   threads == o.threads && handles == o.handles && row_h == o.row_h &&
+                   gpu == o.gpu && threads == o.threads && handles == o.handles && row_h == o.row_h &&
                    hotspots == o.hotspots && table_rows == o.table_rows &&
                    cores == o.cores && sort_col == o.sort_col && sort_dir == o.sort_dir;
         }
@@ -129,6 +150,8 @@ public:
         float cpu = 0.f;    // percent
         float mem_mb = 0.f;
         float disk_kbps = 0.f;
+        float gpu_pct = -1.f;          // percent, -1 = unavailable on this process
+        float gpu_dedicated_mb = -1.f; // dedicated GPU memory MB, -1 = unavailable
         float score = 0.f;
         int threads = 0;    // OS thread count of that image
         int handles = 0;    // handle count of that image
@@ -139,7 +162,8 @@ public:
     void set_proctop_row_full(int index, int count, const wchar_t* name, int pid,
                               const wchar_t* image_path, int category, bool hot, float cpu,
                               float mem_mb, float disk_kbps, float score, int threads,
-                              int handles);
+                              int handles, float gpu_pct = -1.f,
+                              float gpu_dedicated_mb = -1.f);
     int proctop_row_count() const { return int(proctop_rows_.size()); }
 
     // Pointer interaction state (driven by the invisible input overlay).
@@ -302,9 +326,28 @@ private:
     TextLayer lyric_;
     TextLayer lyric_next_;
     TextLayer text_slots_[NVDESK_TEXT_SLOT_COUNT];  // kind 2..N → slot index
+
+    // Widget interaction state (see the drag-offset API above). Offsets are
+    // written by the input overlay (main thread) and read by the draw paths
+    // (render thread); hit rects are written by the draw paths and read by
+    // the overlay sync (main thread). One small mutex keeps both directions
+    // consistent — the same discipline as the proctop pointer state.
+    static const int kWidCount = NV_WIDGET_LAST_GENERIC + 1;
+    struct WidgetXy { int x = 0; int y = 0; };
+    WidgetXy widget_off_[kWidCount];
+    RECT widget_rect_pub_[kWidCount] = {};
+    mutable std::mutex widget_ui_mutex_;
+    void publish_widget_rect(int kind, const RECT& r);
+    void invalidate_widget_rect(int kind);
+    // Measure the painted extent of a widget text (the layout the painter
+    // will draw, centred in its layer) so the hit rect hugs the visible text.
+    bool measure_text(const wchar_t* text, float px, DWRITE_FONT_WEIGHT weight,
+                      const wchar_t* family, float max_w, float max_h,
+                      float* out_w, float* out_h) const;
     // proctop chart history (0..1 fractions), filled by NV_GRAPH_FEED
-    std::vector<float> proctop_graph_[4];
-    int proctop_level_[4] = {0, 0, 0, 0};
+    std::vector<float> proctop_graph_[5];
+    int proctop_level_[5] = {0, 0, 0, 0, 0};
+    float proctop_value_[5] = {0.f, 0.f, 0.f, 0.f, 0.f};
     std::vector<ProcTopRow> proctop_rows_;
     ProcTopStat proctop_stat_;
     std::vector<unsigned> proctop_cores_;

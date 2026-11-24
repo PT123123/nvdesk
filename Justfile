@@ -29,10 +29,13 @@ bump-version:
 shortcuts:
     powershell -NoProfile -ExecutionPolicy Bypass -File tools/set_shortcuts.ps1
 
-# 构建 release 并部署到 C:\workshop\nvdesk-<版本>（每次 PATCH +1）
+# 构建 release 并部署到 C:\workshop\nvdesk-<版本>（每次 PATCH +1）。
+# 引擎（C++）必须先于部署构建：部署脚本会拷贝 build/Release/wallpaper-engine.exe。
+# --launch 触发交接：旧实例优雅退出（持久化状态）→ 新版启动接管。
 deploy-workshop: bump-version
     cargo build --release
-    py tools/deploy_workshop.py --no-bump
+    cmake --build build --config Release --target wallpaper-engine
+    py tools/deploy_workshop.py --no-bump --launch
     just shortcuts
 
 # 清理构建产物

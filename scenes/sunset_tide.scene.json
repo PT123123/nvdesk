@@ -1,0 +1,30 @@
+{
+  "preset": "sunset_tide",
+  "title": "Sunset Tide",
+  "base": "moon_ocean",
+  "credit": "NeoWall examples/shaders/moon_ocean.glsl, (c) NeoWall contributors, MIT",
+  "layers": [
+    {
+      "effect": "gradient",
+      "opacity": 0.45,
+      "params": {
+        "top": [0.32, 0.11, 0.05],
+        "bottom": [0.09, 0.02, 0.07]
+      }
+    },
+    {
+      "effect": "grain",
+      "opacity": 0.35,
+      "params": {
+        "amount": 0.012
+      }
+    },
+    {
+      "effect": "vignette",
+      "opacity": 0.5,
+      "params": {
+        "strength": 0.4
+      }
+    }
+  ]
+}

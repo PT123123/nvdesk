@@ -55,6 +55,15 @@ nvdesk = **报告路线B** 的实现 + 上游 **Aura**（壁纸管理器）的�
   - **电量**：`GetSystemPowerStatus` 百分比 + 充放电状态与剩余时间（台式机无电池自动隐藏）
   - 六个组件共用引擎通用文字槽（slot 3..8），daemon 仅在文本变化时推送，空闲零开销；
     设置窗「视频」页可逐个开关、设对齐/字号/显示器/刷新间隔
+- **桌面组件直接交互**：每个组件按实测文字盒生成一个不可见的输入 overlay
+  （`nvdesk_widget_input`，`WS_EX_NOACTIVATE | WS_EX_LAYERED`，不挡周围桌面点击）：
+  悬停渐显玻璃提示（`LWA_ALPHA` 1→26→40）、拖拽移动（拖动中 overlay 跟手，
+  偏移写入引擎 INI `[widgets] <name>_offset_x/y`，重启后恢复；daemon 重推 upsert 不含偏移，
+  位置不会被覆盖）、双击打开设置 UI、右键弹出组件菜单
+  （隐藏「xx」/重置位置/打开设置）。引擎窗口为 Per-Monitor V2 DPI aware（见
+  ADR 0001：混合 DPI 多屏下必须全物理坐标，否则 overlay 的 hit-test 与视觉区域错开）。
+  菜单「隐藏」经 `WM_APP+4` 即时通知托盘事件循环，走既有 HCL 写回 + 热重载路径，
+  引擎侧同时清屏即时反馈，不再需要等 daemon 轮询
 - **桌面股票行情**：东方财富 push2 行情（免 API key）→ 通用文字 widget（ABI v7
   `NV_WIDGET_STOCKS`，slot 9）。自选列表写在 `stocks.value`（`1.000001,600519,hk00700,usAAPL`，
   沪深/港/美代码自动识别），daemon 每 `refresh_sec` 秒拉一次并格式化
@@ -70,6 +79,15 @@ nvdesk = **报告路线B** 的实现 + 上游 **Aura**（壁纸管理器）的�
   整理前自动快照原布局，可一键恢复
 - **nvdesk 原有能力全保留**：image 模式（`IDesktopWallpaper`）、shader 模式（wgpu）、
   wallhaven/bing/pixabay/RSS/目录图源、缓存/预取、收藏/屏蔽、Squirrel 安装
+- **有主题的动态场景**（shader 模式，`scenes/*.scene.json` = 核心动效 + 调色层，
+  每个都能一眼说出是什么，拒绝“为了动而动”的抽象噪声）：
+  **黑洞**（Black Hole：专用核心——事件视界暗影 + 光子环 + 多普勒增亮的
+  吸积盘 + 引力透镜星场）、**极光夜 / 极光玻璃**（Aurora Night / Glass）、**月下海浪**（Moon Tide）、
+  **深海**（Deep Ocean）、**落日潮汐**（Sunset Tide）、**雨夜窗**（Storm Night）/
+  **雨滴玻璃**（Rain Glass）、**萤火黄昏 / 琥珀萤林**（Firefly Dusk / Amber Grove）、
+  **昼夜天空循环**（Sky Cycle）、**黎明天空**（Dawn Sky）、**洞穴辉光**（Cave Glow）、
+  **星场漂流**（Star Drift）、**星巢**（Star Nest）、**深空**（Deep Space）。
+  场景 = `scene-cores/*.glsl` 核心 + 渐变/胶片颗粒/暗角调色层，新增主题只需一个 JSON
 - **暂停策略**：全屏 / 锁屏 / 熄屏 / 电池（可选）/ 远程会话，暂停 30s 后释放交换链
 - **无运行时证明**：`scripts/check-imports.ps1` 导入表白名单，出现
   `webview2/coreclr/python*/node/cef` 即构建失败

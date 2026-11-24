@@ -311,7 +311,14 @@ fn system_now_ms() -> i64 {
 // --- LRC persistence ---------------------------------------------------------
 
 fn lyrics_cache_dir() -> std::path::PathBuf {
+    // LOCALAPPDATA 优先；拿不到时退回 USERPROFILE 拼出相同路径，而不是当前
+    // 工作目录 —— 部署脚本在精简环境（CI/服务/无 APPDATA 的 shell）里启动时，
+    // 缓存曾落到 exe 旁边的 nvdesk\lyrics。
     let base = std::env::var("LOCALAPPDATA")
+        .or_else(|_| {
+            std::env::var("USERPROFILE")
+                .map(|home| format!("{}\\AppData\\Local", home))
+        })
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|_| std::path::PathBuf::from("."));
     let dir = base.join("nvdesk").join("lyrics");

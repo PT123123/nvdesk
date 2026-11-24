@@ -1,0 +1,30 @@
+{
+  "preset": "black_hole",
+  "title": "Black Hole",
+  "base": "black_hole",
+  "credit": "NeoWall examples/shaders/starfield_warp.glsl, (c) NeoWall contributors, MIT",
+  "layers": [
+    {
+      "effect": "gradient",
+      "opacity": 0.38,
+      "params": {
+        "top": [0.34, 0.17, 0.04],
+        "bottom": [0.04, 0.01, 0.0]
+      }
+    },
+    {
+      "effect": "grain",
+      "opacity": 0.4,
+      "params": {
+        "amount": 0.02
+      }
+    },
+    {
+      "effect": "vignette",
+      "opacity": 0.7,
+      "params": {
+        "strength": 0.55
+      }
+    }
+  ]
+}

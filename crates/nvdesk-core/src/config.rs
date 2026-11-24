@@ -16,6 +16,7 @@ const DEFAULT_JPEG_QUALITY: u8 = 90;
 const DEFAULT_RSS_FEED_ITEMS: usize = 24;
 const MAX_RSS_FEED_ITEMS: usize = 200;
 const DEFAULT_SHADER_TARGET_FPS: u16 = 60;
+const DEFAULT_SHADER_IDLE_FPS: u16 = 15;
 const DEFAULT_SHADER_RESOLUTION_PERCENT: u8 = 100;
 const DEFAULT_SHADER_NAME: &str = "gradient_glossy";
 const LEGACY_SHADER_NAME: &str = "gradient_shader";
@@ -106,6 +107,7 @@ pub enum ShaderColorSpace {
 struct RawShaderConfig {
     name: Option<Lenient<String>>,
     target_fps: Option<Lenient<u16>>,
+    idle_fps: Option<Lenient<u16>>,
     resolution: Option<Lenient<u8>>,
     mouse_enabled: Option<Lenient<bool>>,
     desktop_scope: Option<Lenient<ShaderDesktopScope>>,
@@ -548,6 +550,10 @@ pub struct UpdaterConfig {
 pub struct ShaderConfig {
     pub name: String,
     pub target_fps: u16,
+    /// Frame rate to fall back to when the desktop has been idle for a
+    /// while; `0` disables the fallback and always renders at `target_fps`.
+    /// A wallpaper only needs to look alive while someone is watching it.
+    pub idle_fps: u16,
     pub resolution: u8,
     pub mouse_enabled: bool,
     pub desktop_scope: ShaderDesktopScope,
@@ -1014,8 +1020,9 @@ image = {{
 # Shader mode options (used when renderer = "shader")
 shader = {{
 	name = "gradient_glossy"         # shader core: "gradient_glossy" | "limestone_cave" | "dither_asci_1" | "dither_asci_2" | "dither_warp" | "silk"
-	                                 # scene preset: "aurora_glass" | "aurora_night" | "cave_glow" | "deep_space" | "firefly_dusk" | "moon_tide" | "mono_dither" | "plasma_flow" | "rain_glass" | "sky_cycle" | "star_drift" | "star_nest"
-	target_fps = 60                  # 1-999
+	                                 # scene preset (themed): "alpine_dawn" | "amber_grove" | "aurora_glass" | "aurora_night" | "black_hole" | "cave_glow" | "deep_ocean" | "deep_space" | "firefly_dusk" | "moon_tide" | "mono_dither" | "plasma_flow" | "rain_glass" | "sky_cycle" | "star_drift" | "star_nest" | "storm_night" | "sunset_tide"
+	target_fps = 60                  # 1-240
+	idle_fps = 15                    # 0-240: drop to this fps after 60s of no input (0 = always target_fps)
 	resolution = 100                 # 1-100 (% internal shader render resolution; output stays full-screen)
 	mouse_enabled = false            # false | true
 	desktop_scope = "virtual"        # "virtual" | "primary"
@@ -2132,6 +2139,23 @@ fn parse_shader_config(
         target_fps = DEFAULT_SHADER_TARGET_FPS;
     }
 
+    let mut idle_fps = take_lenient(
+        "shader.idle_fps",
+        raw.idle_fps,
+        warnings,
+        "using default idle FPS",
+    )
+    .unwrap_or(DEFAULT_SHADER_IDLE_FPS);
+    if idle_fps > 240 {
+        warnings.push(ConfigWarning::invalid_value(
+            "shader.idle_fps",
+            format!("must be between 0 and 240, got {idle_fps}"),
+            format!("using default {DEFAULT_SHADER_IDLE_FPS}"),
+            None,
+        ));
+        idle_fps = DEFAULT_SHADER_IDLE_FPS;
+    }
+
     let mut resolution = take_lenient(
         "shader.resolution",
         raw.resolution,
@@ -2198,6 +2222,7 @@ fn parse_shader_config(
     Ok(Some(ShaderConfig {
         name,
         target_fps,
+        idle_fps,
         resolution,
         mouse_enabled,
         desktop_scope,
@@ -2209,6 +2234,7 @@ fn default_shader_config() -> ShaderConfig {
     ShaderConfig {
         name: DEFAULT_SHADER_NAME.to_string(),
         target_fps: DEFAULT_SHADER_TARGET_FPS,
+        idle_fps: DEFAULT_SHADER_IDLE_FPS,
         resolution: DEFAULT_SHADER_RESOLUTION_PERCENT,
         mouse_enabled: false,
         desktop_scope: ShaderDesktopScope::Virtual,

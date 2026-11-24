@@ -42,6 +42,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -54,6 +55,16 @@ ENGINE_BINARY = os.path.join(ROOT, "build", "Release", "wallpaper-engine.exe")
 WORKSHOP = r"C:\workshop"
 APP_NAME = "nvdesk"
 EXE_NAME = "nvdesk.exe"
+ENGINE_NAME = "wallpaper-engine.exe"
+
+# —— 交接参数（与 crates/nvdesk-core/src/tray/windows.rs 保持一致）——
+# 旧实例的托盘窗口类名 + 它处理的“请求退出”消息（WM_APP + 2）。
+TRAY_WINDOW_CLASS = "aura_tray_window"
+WM_NVDESK_REQUEST_EXIT = 0x8002
+OLD_EXIT_TIMEOUT_S = 25
+NEW_START_TIMEOUT_S = 20
+DETACHED_PROCESS = 0x00000008
+CREATE_NEW_PROCESS_GROUP = 0x00000200
 
 
 # ---------------- 版本号读写（只动 [package] 段，且逐字节保留其余内容） ----------------
@@ -62,9 +73,10 @@ def package_version_span(text):
     """定位 [package] 段里 version 的值区间，返回 (version, start, end)。
 
     必须限定在 [package] 段内：Cargo.toml 的依赖项（如 anyhow = "1.0"、hcl = {...}）
-    也带 version 字段，全局搜会抓错地方。
+    也带 version 字段，全局搜会抓错地方。$ 前必须容忍 \r —— 本机 autocrlf=true，
+    检出的文件是 CRLF，[package]\r\n 会让 [ \t]*$ 匹配失败。
     """
-    section = re.search(r"(?ms)^\[package\][ \t]*$(.*?)(?=^\[|\Z)", text)
+    section = re.search(r"(?ms)^\[package\][ \t]*\r?$(.*?)(?=^\[|\Z)", text)
     if not section:
         raise SystemExit("Cargo.toml 里找不到 [package] 段")
 
@@ -129,8 +141,8 @@ def exe_reports_version(exe_path, version):
     ) is not None
 
 
-def running_instances():
-    """正在运行的 nvdesk.exe 的 pid 列表（只读探测，不打扰目标进程）。
+def running_instances(image_name=EXE_NAME):
+    """正在运行的指定 exe 的 pid 列表（只读探测，不打扰目标进程）。
 
     直接对 tasklist 的**原始字节**做匹配，不做文本解码：中文系统上 tasklist 输出是 GBK，
     而 subprocess 的 text=True 会按 UTF-8 去解（本机 python 开了 UTF-8 模式）——
@@ -141,18 +153,125 @@ def running_instances():
     """
     try:
         proc = subprocess.run(
-            ["tasklist", "/FI", "IMAGENAME eq " + EXE_NAME, "/FO", "CSV", "/NH"],
+            ["tasklist", "/FI", "IMAGENAME eq " + image_name, "/FO", "CSV", "/NH"],
             capture_output=True, timeout=20,
         )
         return sorted(
             int(pid)
             for pid in re.findall(
-                rb'"' + re.escape(EXE_NAME.encode("ascii")) + rb'","(\d+)"',
+                rb'"' + re.escape(image_name.encode("ascii")) + rb'","(\d+)"',
                 proc.stdout,
             )
         )
     except Exception:
         return []
+
+
+# ---------------- 交接：旧版优雅退出，新版接管 ----------------
+
+def post_graceful_exit_request():
+    """向运行中实例的托盘窗口投递 WM_NVDESK_REQUEST_EXIT。
+
+    这是应用自己的“请求退出”通道：旧实例收到后走与托盘退出完全相同的
+    优雅关闭路径（持久化状态 → 停渲染 → 停引擎 → join 线程）。
+    找不到窗口不算失败——旧实例可能根本没在跑。
+    """
+    import ctypes
+
+    user32 = ctypes.windll.user32
+    hwnd = user32.FindWindowW(TRAY_WINDOW_CLASS, None)
+    if not hwnd:
+        return False
+    user32.PostMessageW(hwnd, WM_NVDESK_REQUEST_EXIT, 0, 0)
+    return True
+
+
+def wait_pids_gone(pids, timeout_s, image_name=EXE_NAME):
+    deadline = time.time() + timeout_s
+    wanted = set(pids)
+    while time.time() < deadline:
+        if not (set(running_instances(image_name)) & wanted):
+            return True
+        time.sleep(0.5)
+    return not (set(running_instances(image_name)) & wanted)
+
+
+def sanitize_child_env():
+    """给子进程补齐用户环境变量。
+
+    部署可能从精简 shell（CI、计划任务、无 APPDATA 的会话）里跑：nvdesk 及其
+    依赖会读 APPDATA/LOCALAPPDATA（dirs crate 走 Known-Folder API 不受影响，
+    但个别手写 std::env::var 的路径会回退到当前目录）。缺什么就按 USERPROFILE
+    补标准位置，保证新版永远带着健康的环境启动。
+    """
+    env = dict(os.environ)
+    profile = env.get("USERPROFILE") or os.path.expanduser("~")
+    local = os.path.join(profile, "AppData", "Local")
+    env.setdefault("APPDATA", os.path.join(profile, "AppData", "Roaming"))
+    env.setdefault("LOCALAPPDATA", local)
+    env.setdefault("TEMP", os.path.join(local, "Temp"))
+    env.setdefault("TMP", os.path.join(local, "Temp"))
+    return env
+
+
+def launch_detached(exe):
+    subprocess.Popen(
+        [exe],
+        cwd=os.path.dirname(exe),
+        creationflags=DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
+        close_fds=True,
+        env=sanitize_child_env(),
+    )
+
+
+def take_over(dest_exe):
+    """让旧版本优雅退出，然后启动刚部署的新版本接管桌面。
+
+    顺序刻意是“先退后启”：旧实例的关闭路径会持久化状态、干净地停掉
+    渲染器和引擎；新实例随后从全新的锁和干净状态启动，避免双实例窗口。
+    启动器自己也有内置仲裁（严格更新版会再次请求退出并等锁），这里只是
+    把它之前的那一步自动化，顺带覆盖旧实例持 dev 锁的边角情况。
+    """
+    old_pids = running_instances()
+    old_engine_pids = running_instances(ENGINE_NAME)
+
+    if old_pids:
+        print(f"[takeover] 检测到旧实例 pid {', '.join(map(str, old_pids))}，请求优雅退出 …")
+        if not post_graceful_exit_request():
+            print("[takeover][warn] 未找到托盘窗口（aura_tray_window）；继续等它自行退出")
+        if not wait_pids_gone(old_pids, OLD_EXIT_TIMEOUT_S):
+            print("[takeover][error] 旧实例未在限时内退出；不启动新版，避免双实例。")
+            print("             请从托盘手动退出后再启动新版：" + dest_exe)
+            return False
+        print("[takeover] 旧实例已优雅退出（状态已随关闭持久化）")
+
+    if old_engine_pids and not wait_pids_gone(old_engine_pids, 8, ENGINE_NAME):
+        # 旧实例自己的关闭路径本应停掉引擎；仍在运行的就是父进程已死的孤儿。
+        # 不清理的话，新版可能透过管道悄悄接管这个旧引擎（本次实测出现过：
+        # 新版静默收编了旧 debug 引擎），所以这里硬杀收尾。
+        leftover = set(running_instances(ENGINE_NAME)) & set(old_engine_pids)
+        for pid in sorted(leftover):
+            print(f"[takeover][warn] 旧引擎孤儿 pid {pid} 仍在运行，强制结束")
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(pid)],
+                capture_output=True,
+            )
+
+    launch_detached(dest_exe)
+    new_pids = []
+    deadline = time.time() + NEW_START_TIMEOUT_S
+    old = set(old_pids)
+    while time.time() < deadline:
+        fresh = [pid for pid in running_instances() if pid not in old]
+        if fresh:
+            new_pids = fresh
+            break
+        time.sleep(0.5)
+    if not new_pids:
+        print("[takeover][error] 新实例未在限时内出现；请手动启动：" + dest_exe)
+        return False
+    print(f"[takeover] 新实例已启动（pid {', '.join(map(str, new_pids))}），交接完成")
+    return True
 
 
 # ---------------- 主流程 ----------------
@@ -164,6 +283,8 @@ def main() -> None:
                     help="只把 Cargo.toml 的 patch +1 并写回（构建前调用），不做拷贝")
     ap.add_argument("--no-bump", action="store_true",
                     help="按 Cargo.toml 当前版本部署、不再 +1（版本号已由 --bump-only 推进）")
+    ap.add_argument("--launch", action="store_true",
+                    help="部署后交接：请求旧实例优雅退出，再启动刚部署的新版本")
     args = ap.parse_args()
 
     if args.bump_only and args.no_bump:
@@ -216,10 +337,15 @@ def main() -> None:
         print("       大概率是「先构建后 bump」留下的旧产物，回头分不清哪个目录是哪个构建。")
 
     pids = running_instances()
-    if pids:
+    if pids and not args.launch:
         print(f"[note] 检测到 {len(pids)} 个 nvdesk.exe 还在运行（pid {', '.join(map(str, pids))}）——")
-        print("       它跑的是旧目录里的那份。先从托盘退出，再启动新版：")
-        print(f"       {dest_exe}")
+        print("       加 --launch 可自动交接：旧版优雅退出、新版接管。")
+
+    if args.launch:
+        if not take_over(dest_exe):
+            return 1
+
+    return 0
 
 
 if __name__ == "__main__":

@@ -1,0 +1,30 @@
+{
+  "preset": "alpine_dawn",
+  "title": "Dawn Sky",
+  "base": "circadian_sky",
+  "credit": "NeoWall examples/shaders/circadian_sky.glsl, (c) NeoWall contributors, MIT",
+  "layers": [
+    {
+      "effect": "gradient",
+      "opacity": 0.32,
+      "params": {
+        "top": [0.26, 0.13, 0.07],
+        "bottom": [0.05, 0.03, 0.09]
+      }
+    },
+    {
+      "effect": "grain",
+      "opacity": 0.3,
+      "params": {
+        "amount": 0.012
+      }
+    },
+    {
+      "effect": "vignette",
+      "opacity": 0.35,
+      "params": {
+        "strength": 0.3
+      }
+    }
+  ]
+}

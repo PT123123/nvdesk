@@ -11,8 +11,12 @@
   </trustInfo>
   <application xmlns="urn:schemas-microsoft-com:asm.v3">
     <windowsSettings>
-      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
-      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness>
+      <!-- 2016 label only: pairing it with the legacy 2005 dpiAware tag made
+           SMI drop the whole windowsSettings block on this machine, leaving
+           the engine DPI-unaware (96-dpi virtualized coordinates, overlays
+           and menus landing on the wrong physical region).
+           PerMonitorV2,permonitor,fallback = degrade gracefully on old hosts. -->
+      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2,permonitor,fallback</dpiAwareness>
     </windowsSettings>
   </application>
   <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">

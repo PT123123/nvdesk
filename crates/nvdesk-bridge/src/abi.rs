@@ -1,7 +1,7 @@
 //! Byte-exact mirror of engine/src/nvdesk_abi.h — keep the two files in sync
 //! (CI should diff them; the const asserts below catch drift at compile time).
 
-pub const NVDESK_ABI_VERSION: u32 = 10;
+pub const NVDESK_ABI_VERSION: u32 = 11;
 
 pub const NV_SET_MEDIA: u32 = 1;
 pub const NV_PAUSE: u32 = 2;
@@ -20,12 +20,18 @@ pub const NV_BOX_META: u32 = 14;
 pub const NV_BOX_ITEM: u32 = 15;
 pub const NV_BOX_COMMIT: u32 = 16;
 pub const NV_BOX_HOVER: u32 = 17;
+/// Proctop history series. `a[0]` = series (0 = CPU, 1 = memory, 2 = GPU,
+/// 3 = disk I/O, 4 = GPU dedicated memory, auto-scaled), a[1] = point count,
+/// a[2] = severity, a[3] = current absolute value (series 4: dedicated MB).
 pub const NV_GRAPH_FEED: u32 = 18;
 /// One row of the proctop ranking table (engine paints it, Taskinformer style).
 /// a[0] = row index | (row count << 8); a[1] = category | (flags << 8);
 /// a[2] = CPU permille; a[3] = working set MB; rgba = disk KB/s;
 /// reserved = score ×10; monitor = thread count; flags = handle count;
-/// path = "name\tpid\timage_path" (tab separated, image_path may be empty).
+/// path = "name\tpid\timage_path\tgpu_permille\tgpu_dedicated_kb" (tab
+/// separated, image_path may be empty; gpu_permille = GPU% ×10 and
+/// gpu_dedicated_kb = dedicated GPU memory KB, both 0xFFFF = unavailable,
+/// trailing fields may be absent for older daemons).
 /// A count of 0 clears the table.
 pub const NV_PROCTOP_ROW: u32 = 19;
 pub const NV_PROCTOP_ROW_MAX: usize = 64;
@@ -53,8 +59,12 @@ pub const NV_WIDGET_COUNTDOWN: i32 = 9;
 pub const NV_WIDGET_BATTERY: i32 = 10;
 pub const NV_WIDGET_STOCKS: i32 = 11;
 pub const NV_WIDGET_PROCTOP: i32 = 12;
-/// Number of generic text slots (NV_WIDGET_TEXT .. NV_WIDGET_PROCTOP).
-pub const NVDESK_TEXT_SLOT_COUNT: usize = 11;
+/// Dedicated weather slot (previously aliased onto NV_WIDGET_TEXT, which left
+/// no free slot for an RSS headline feed). Contiguous with the other generic
+/// kinds so `kind - NV_WIDGET_TEXT` still maps straight to the engine's slot.
+pub const NV_WIDGET_WEATHER: i32 = 13;
+/// Number of generic text slots (NV_WIDGET_TEXT .. NV_WIDGET_WEATHER).
+pub const NVDESK_TEXT_SLOT_COUNT: usize = 12;
 /// Highest generic text-widget kind (see NVDESK_TEXT_SLOT_COUNT).
 pub const NV_WIDGET_LAST_GENERIC: i32 = NV_WIDGET_TEXT + NVDESK_TEXT_SLOT_COUNT as i32 - 1;
 
@@ -297,7 +307,8 @@ mod tests {
         assert_eq!(NV_WIDGET_BATTERY, NV_WIDGET_TEXT + 8);
         assert_eq!(NV_WIDGET_STOCKS, NV_WIDGET_TEXT + 9);
         assert_eq!(NV_WIDGET_PROCTOP, NV_WIDGET_TEXT + 10);
-        assert_eq!(NV_WIDGET_LAST_GENERIC, NV_WIDGET_STOCKS + 1);
+        assert_eq!(NV_WIDGET_WEATHER, NV_WIDGET_TEXT + 11);
+        assert_eq!(NV_WIDGET_LAST_GENERIC, NV_WIDGET_WEATHER);
         assert_eq!(NV_WIDGET_LAST_GENERIC - NV_WIDGET_TEXT + 1, NVDESK_TEXT_SLOT_COUNT as i32);
     }
 

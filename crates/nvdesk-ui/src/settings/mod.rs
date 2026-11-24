@@ -69,8 +69,13 @@ pub(crate) fn run_slint_test(test: impl FnOnce() + Send + 'static) {
 pub struct MainContext {
     pub config_path: PathBuf,
     pub reload_tx: UnboundedSender<TrayEvent>,
-    /// 0 = 壁纸 (picker), 1 = RSS, 2 = 设置 (settings). Which tab is shown on open.
+    /// 0 = 壁纸 (picker), 1 = RSS, 2 = 设置, 3 = 视频/组件. Shown on open,
+    /// unless `focus_widget` points at the widget page.
     pub default_tab: i32,
+    /// Engine widget ini key (clock / calendar / note / ...) whose card the
+    /// window should reveal on open — set when the engine opens the UI from a
+    /// widget double-click / right-click menu. `None` = plain open.
+    pub focus_widget: Option<String>,
     /// Present when the picker tab has live content; `None` leaves that tab
     /// unwired, so the settings form and the RSS tab still work on their own.
     pub picker: Option<crate::wallpaper_picker::PickerContext>,
@@ -125,6 +130,7 @@ fn run_main_window(context: MainContext) -> Result<()> {
         config_path,
         reload_tx,
         default_tab,
+        focus_widget,
         picker,
     } = context;
 
@@ -133,7 +139,9 @@ fn run_main_window(context: MainContext) -> Result<()> {
     let ui = NvdeskWindow::new().context("failed to create main window")?;
     apply_window_icon(&ui);
     let window_built = opened.elapsed();
-    ui.set_current_tab(default_tab);
+    // A widget-triggered open lands on the widget page (tab 3) regardless of
+    // the configured default; a plain open keeps the stored default.
+    ui.set_current_tab(if focus_widget.is_some() { 3 } else { default_tab });
     ui.set_app_version(nvdesk_core::version::get_version().version_number().into());
 
     let config_text = std::fs::read_to_string(&config_path)

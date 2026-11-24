@@ -1,0 +1,30 @@
+{
+  "preset": "amber_grove",
+  "title": "Amber Grove",
+  "base": "fireflies",
+  "credit": "NeoWall examples/shaders/fireflies.glsl, (c) NeoWall contributors, MIT",
+  "layers": [
+    {
+      "effect": "gradient",
+      "opacity": 0.32,
+      "params": {
+        "top": [0.17, 0.09, 0.02],
+        "bottom": [0.01, 0.0, 0.0]
+      }
+    },
+    {
+      "effect": "grain",
+      "opacity": 0.35,
+      "params": {
+        "amount": 0.014
+      }
+    },
+    {
+      "effect": "vignette",
+      "opacity": 0.5,
+      "params": {
+        "strength": 0.4
+      }
+    }
+  ]
+}

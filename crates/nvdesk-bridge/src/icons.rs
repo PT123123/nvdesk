@@ -8,7 +8,7 @@ use anyhow::{Context, Result};
 use std::ffi::c_void;
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, HANDLE, HWND, LPARAM, POINT, RECT, WPARAM,
+    CloseHandle, GetLastError, HANDLE, HWND, LPARAM, RECT, WPARAM,
 };
 use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
 use windows_sys::Win32::System::Diagnostics::Debug::{ReadProcessMemory, WriteProcessMemory};
@@ -577,6 +577,12 @@ pub fn peek_style() -> Result<i32> {
     Ok(unsafe { GetWindowLongPtrW(list, GWL_STYLE) } as i32)
 }
 
+/// Every spacing candidate the grid planner will consider (raw API values +
+/// halves) — diagnostics for "why did it pick this cell".
+pub fn peek_spacing_candidates() -> Result<Vec<(i32, i32)>> {
+    spacing_candidates()
+}
+
 /// Icon spacing (cx, cy) and the list-view client rect — diagnostics.
 pub fn peek_metrics() -> Result<(i32, i32, i32, i32)> {
     let list = icon_list().context("no desktop icon list view found")?;
@@ -639,6 +645,63 @@ fn derive_lattice(positions: &[IconPosition], cell_w: i32, cell_h: i32) -> (i32,
     (x0, y0)
 }
 
+/// Raw spacing candidates from LVM_GETITEMSPACING (wParam 0 = small, 1 =
+/// normal) plus their HALF cells.
+///
+/// Measured on this machine (2026-11, Win11 25H2): the desktop icons sit on a
+/// 75x122 grid while both API candidates report 150x244 / 75x103 — the label-
+/// aware flow layout runs at half the reported cell in both axes, and neither
+/// raw candidate explains the real positions. Every candidate gets a fair shot
+/// in [`select_grid`] (best on-lattice hit count wins), so the planner derives
+/// slots on the SAME grid Explorer actually uses instead of one twice as sparse
+/// (which is what made panels and icons drift apart).
+fn spacing_candidates() -> Result<Vec<(i32, i32)>> {
+    let list = icon_list().context("no desktop icon list view found")?;
+    let mut out: Vec<(i32, i32)> = Vec::new();
+    for wparam in [0usize, 1usize] {
+        let raw = list_message(list, LVM_GETITEMSPACING, wparam, 0);
+        let w = (raw & 0xFFFF) as i32;
+        let h = ((raw >> 16) & 0xFFFF) as i32;
+        for (cw, ch) in [(w, h), (w / 2, h / 2)] {
+            if (8..=512).contains(&cw) && (8..=512).contains(&ch) && !out.contains(&(cw, ch)) {
+                out.push((cw, ch));
+            }
+        }
+    }
+    if out.is_empty() {
+        anyhow::bail!("implausible icon spacing from LVM_GETITEMSPACING");
+    }
+    Ok(out)
+}
+
+/// Pick the (spacing, lattice) pair that explains the most measured positions.
+fn select_grid(positions: &[IconPosition]) -> Option<((i32, i32), (i32, i32), usize)> {
+    select_grid_from(positions, &spacing_candidates().ok()?)
+}
+
+/// Pure core of [`select_grid`]: best on-lattice hit count over the candidates.
+fn select_grid_from(
+    positions: &[IconPosition],
+    candidates: &[(i32, i32)],
+) -> Option<((i32, i32), (i32, i32), usize)> {
+    let mut best: Option<((i32, i32), (i32, i32), usize)> = None;
+    for &(w, h) in candidates {
+        let lattice = derive_lattice(positions, w, h);
+        let hits = positions
+            .iter()
+            .filter(|p| (p.x - lattice.0) % w == 0 && (p.y - lattice.1) % h == 0)
+            .count();
+        let better = match &best {
+            Some((_, _, best_hits)) => hits > *best_hits,
+            None => true,
+        };
+        if better {
+            best = Some(((w, h), lattice, hits));
+        }
+    }
+    best
+}
+
 /// Snap every desktop icon onto the spacing grid (column-major, preserving
 /// the current visual order). The pre-tidy layout is saved for
 /// `restore_icons`. Icons stay on the primary desktop area — no drag
@@ -653,19 +716,16 @@ pub fn tidy_icons() -> Result<TidyReport> {
     if count <= 0 {
         anyhow::bail!("desktop icon list reports {count} items");
     }
-    let spacing = list_message(list, LVM_GETITEMSPACING, 0, 0);
-    let cell_w = (spacing & 0xFFFF) as i32;
-    let cell_h = ((spacing >> 16) & 0xFFFF) as i32;
-    if !(8..=512).contains(&cell_w) || !(8..=512).contains(&cell_h) {
-        anyhow::bail!("implausible icon spacing {cell_w}x{cell_h}");
-    }
-
     let remote = RemoteProcess::for_window(list)?;
     let mut positions = Vec::with_capacity(count as usize);
     for i in 0..count {
         let (x, y) = remote.get_position(list, i as i32)?;
         positions.push(IconPosition { index: i as i32, x, y });
     }
+    let Some((spacing, lattice, _hits)) = select_grid(&positions) else {
+        anyhow::bail!("no usable icon spacing candidate");
+    };
+    let (cell_w, cell_h) = spacing;
     save_snapshot(&positions)?;
 
     // Visual order: top-to-bottom, left-to-right; the grid is filled
@@ -691,7 +751,7 @@ pub fn tidy_icons() -> Result<TidyReport> {
     }
     let client_w = (client.right - client.left).max(cell_w);
     let client_h = (client.bottom - client.top).max(cell_h);
-    let (origin_x, origin_y) = derive_lattice(&positions, cell_w, cell_h);
+    let (origin_x, origin_y) = lattice;
     let cols = (((client_w - origin_x) / cell_w).max(0) + 1) as usize;
     let rows = (((client_h - origin_y) / cell_h).max(0) + 1) as usize;
     if cols.saturating_mul(rows) < positions.len() {
@@ -808,20 +868,6 @@ pub fn snapshot_icons() -> Result<IconSnapshot> {
         anyhow::bail!("desktop icon list reports {count} items");
     }
 
-    let raw_small = list_message(list, LVM_GETITEMSPACING, 0, 0);
-    let raw_normal = list_message(list, LVM_GETITEMSPACING, 1, 0);
-    let mut deduped: Vec<(i32, i32)> = Vec::new();
-    for raw in [raw_small, raw_normal] {
-        let w = (raw & 0xFFFF) as i32;
-        let h = ((raw >> 16) & 0xFFFF) as i32;
-        if (8..=512).contains(&w) && (8..=512).contains(&h) && !deduped.contains(&(w, h)) {
-            deduped.push((w, h));
-        }
-    }
-    if deduped.is_empty() {
-        anyhow::bail!("implausible icon spacing from LVM_GETITEMSPACING");
-    }
-
     let remote = RemoteProcess::for_window(list)?;
     let mut icons = Vec::with_capacity(count as usize);
     let mut positions = Vec::with_capacity(count as usize);
@@ -832,23 +878,9 @@ pub fn snapshot_icons() -> Result<IconSnapshot> {
         icons.push(DesktopIcon { index: i, x, y, label });
     }
 
-    // spacing + lattice by best on-lattice hit count across candidates
-    let mut best: Option<((i32, i32), (i32, i32), usize)> = None;
-    for &(w, h) in &deduped {
-        let lattice = derive_lattice(&positions, w, h);
-        let hits = positions
-            .iter()
-            .filter(|p| (p.x - lattice.0) % w == 0 && (p.y - lattice.1) % h == 0)
-            .count();
-        let better = match &best {
-            Some((_, _, best_hits)) => hits > *best_hits,
-            None => true,
-        };
-        if better {
-            best = Some(((w, h), lattice, hits));
-        }
-    }
-    let Some((spacing, lattice, _hits)) = best else {
+    // spacing + lattice by best on-lattice hit count across candidates (raw
+    // API values and their halves — see spacing_candidates).
+    let Some((spacing, lattice, _hits)) = select_grid(&positions) else {
         anyhow::bail!("no usable icon spacing candidate");
     };
 
@@ -902,12 +934,48 @@ impl IconMover {
     }
 }
 
-#[allow(dead_code)]
-fn _unused(_: *mut c_void) {}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Measured on this machine (2026-11): the desktop runs on a 75x122 grid
+    /// while the API reports 150x244 / 75x103. The half-cell candidate must
+    /// win, or every planned slot lands two cells away from where Explorer
+    /// actually puts the icon (the "panels drift from icons" bug).
+    #[test]
+    fn half_cell_candidate_wins_on_the_real_grid() {
+        let mut positions = Vec::new();
+        let mut index = 0;
+        for col in 0..6 {
+            for row in 0..11 {
+                positions.push(IconPosition {
+                    index,
+                    x: 4411 + col * 75,
+                    y: 171 + row * 122,
+                });
+                index += 1;
+            }
+        }
+        let candidates = vec![(150, 244), (75, 103), (75, 122)];
+        let (spacing, lattice, hits) =
+            select_grid_from(&positions, &candidates).expect("a candidate must fit");
+        assert_eq!(spacing, (75, 122), "half-cell spacing must beat both raw values");
+        assert_eq!((lattice.0, lattice.1), (4411 % 75, 171 % 122));
+        assert_eq!(hits, positions.len(), "every measured icon sits on the grid");
+    }
+
+    #[test]
+    fn full_cell_grid_still_wins_when_that_is_what_is_measured() {
+        // A classic desktop on the raw spacing must keep selecting it.
+        let positions: Vec<IconPosition> = (0..30)
+            .map(|k| IconPosition { index: k, x: 22 + (k / 5) * 150, y: 171 + (k % 5) * 244 })
+            .collect();
+        let candidates = vec![(150, 244), (75, 122)];
+        let (spacing, _, hits) =
+            select_grid_from(&positions, &candidates).expect("a candidate must fit");
+        assert_eq!(spacing, (150, 244));
+        assert_eq!(hits, positions.len());
+    }
 
     // These touch the real desktop; run with `cargo test -- --ignored`.
     #[test]

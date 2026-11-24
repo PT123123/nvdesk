@@ -18,6 +18,12 @@ pub enum TrayEvent {
     /// `<section>.enabled` in the config and reloads so the menu checkmarks,
     /// the services and the engine stay in sync.
     ToggleWidget(DesktopWidget),
+    /// Hide one desktop widget from the widget's own right-click menu (the
+    /// engine pops that menu, so the request arrives as a window message).
+    /// The main loop rewrites `<section>.enabled = false` in the config and
+    /// reloads, exactly like `ToggleWidget` — the tray checkmarks, the widget
+    /// services and the engine stay in sync, and the widget stays hidden.
+    WidgetHideFromDesktop(DesktopWidget),
     /// Toggle the organizer boxes (桌面格子); rewrites `organizer.enabled` in
     /// the config and reloads through the normal settings path.
     ToggleOrganizer,
@@ -115,6 +121,28 @@ impl DesktopWidget {
     }
 
     /// The Chinese label the menu shows.
+    /// The engine's widget kind (NvWidgetKind) behind this variant, for the
+    /// engine→tray window message. Generic text slot 0 (kind 2) is legacy —
+    /// nothing feeds it any more, so it has no config section and no mapping.
+    pub fn from_engine_kind(kind: i32) -> Option<DesktopWidget> {
+        Some(match kind {
+            nvdesk_bridge::abi::NV_WIDGET_CLOCK => DesktopWidget::Clock,
+            nvdesk_bridge::abi::NV_WIDGET_LYRICS => DesktopWidget::Lyrics,
+            nvdesk_bridge::abi::NV_WIDGET_SYSMON => DesktopWidget::Sysmon,
+            nvdesk_bridge::abi::NV_WIDGET_NOTE => DesktopWidget::Note,
+            nvdesk_bridge::abi::NV_WIDGET_CALENDAR => DesktopWidget::Calendar,
+            nvdesk_bridge::abi::NV_WIDGET_NETWORK => DesktopWidget::Network,
+            nvdesk_bridge::abi::NV_WIDGET_DISK => DesktopWidget::Disk,
+            nvdesk_bridge::abi::NV_WIDGET_UPTIME => DesktopWidget::Uptime,
+            nvdesk_bridge::abi::NV_WIDGET_COUNTDOWN => DesktopWidget::Countdown,
+            nvdesk_bridge::abi::NV_WIDGET_BATTERY => DesktopWidget::Battery,
+            nvdesk_bridge::abi::NV_WIDGET_STOCKS => DesktopWidget::Stocks,
+            nvdesk_bridge::abi::NV_WIDGET_PROCTOP => DesktopWidget::Proctop,
+            nvdesk_bridge::abi::NV_WIDGET_WEATHER => DesktopWidget::Weather,
+            _ => return None,
+        })
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             DesktopWidget::Clock => "时钟",
@@ -257,6 +285,9 @@ impl SessionStats {
     }
 }
 
+/// Used by the Linux/macOS tray menus; on Windows the tray shows its own
+/// labels, so this is dead code there.
+#[cfg_attr(windows, allow(dead_code))]
 pub(crate) fn format_running_duration(duration: Duration) -> String {
     if duration < Duration::from_secs(60) {
         return "<1m".to_string();
@@ -502,5 +533,59 @@ mod tests {
             format_config_duration(Duration::from_secs(24 * 60 * 60 + 61)),
             "1d 1m 1s"
         );
+    }
+
+    /// The engine's widget-menu hide message carries an NvWidgetKind; every
+    /// kind with a config section must map to its DesktopWidget, and the
+    /// legacy generic text slot (kind 2, no section) must stay unmapped so
+    /// the tray ignores it.
+    #[test]
+    fn desktop_widget_maps_engine_kinds() {
+        use nvdesk_bridge::abi;
+        assert_eq!(
+            DesktopWidget::from_engine_kind(abi::NV_WIDGET_CLOCK),
+            Some(DesktopWidget::Clock)
+        );
+        assert_eq!(
+            DesktopWidget::from_engine_kind(abi::NV_WIDGET_LYRICS),
+            Some(DesktopWidget::Lyrics)
+        );
+        assert_eq!(
+            DesktopWidget::from_engine_kind(abi::NV_WIDGET_WEATHER),
+            Some(DesktopWidget::Weather)
+        );
+        assert_eq!(
+            DesktopWidget::from_engine_kind(abi::NV_WIDGET_PROCTOP),
+            Some(DesktopWidget::Proctop)
+        );
+        assert_eq!(
+            DesktopWidget::from_engine_kind(abi::NV_WIDGET_STOCKS),
+            Some(DesktopWidget::Stocks)
+        );
+        // Legacy generic text slot: nothing feeds it, no config section.
+        assert_eq!(DesktopWidget::from_engine_kind(abi::NV_WIDGET_TEXT), None);
+        // Out-of-range kinds must never panic the tray window proc.
+        assert_eq!(DesktopWidget::from_engine_kind(-1), None);
+        assert_eq!(DesktopWidget::from_engine_kind(9999), None);
+        // Every mapped widget's section matches the one the tray menu writes.
+        for kind in [
+            abi::NV_WIDGET_CLOCK,
+            abi::NV_WIDGET_LYRICS,
+            abi::NV_WIDGET_SYSMON,
+            abi::NV_WIDGET_NOTE,
+            abi::NV_WIDGET_CALENDAR,
+            abi::NV_WIDGET_NETWORK,
+            abi::NV_WIDGET_DISK,
+            abi::NV_WIDGET_UPTIME,
+            abi::NV_WIDGET_COUNTDOWN,
+            abi::NV_WIDGET_BATTERY,
+            abi::NV_WIDGET_STOCKS,
+            abi::NV_WIDGET_PROCTOP,
+            abi::NV_WIDGET_WEATHER,
+        ] {
+            let widget = DesktopWidget::from_engine_kind(kind)
+                .unwrap_or_else(|| panic!("kind {kind} must map to a DesktopWidget"));
+            assert!(!widget.section().is_empty());
+        }
     }
 }

@@ -73,6 +73,11 @@ const TRAY_COMMAND_WIDGET_BASE: u32 = 1020;
 /// Posted by the desktop right-click poller: opens the desktop menu (not the
 /// tray menu) at the click position carried in the lParam.
 const WM_DESKTOP_MENU: u32 = WM_APP + 3;
+/// Engine → tray: the user picked「隐藏」in a widget's own right-click menu
+/// (the engine pops that menu on its input overlay). wParam = engine widget
+/// kind (NvWidgetKind); the main loop disables the widget's config section
+/// and reloads, so the hide survives restarts.
+const WM_NVDESK_WIDGET_HIDE: u32 = WM_APP + 4;
 /// The id the system-wide keep-awake hotkey is registered under.
 const AMBIENT_HOTKEY_ID: i32 = 1;
 /// The virtual key the hotkey uses: `L`.
@@ -603,6 +608,20 @@ unsafe extern "system" fn wnd_proc(
             }
             return 0;
         }
+        WM_NVDESK_WIDGET_HIDE => {
+            // One arm per desktop widget: route the engine's widget-menu hide
+            // request into the same config-rewrite path the tray menu uses.
+            if let Some(data) = get_window_data(hwnd) {
+                let kind = wparam as i32;
+                match DesktopWidget::from_engine_kind(kind) {
+                    Some(widget) => {
+                        let _ = data.event_tx.send(TrayEvent::WidgetHideFromDesktop(widget));
+                    }
+                    None => tracing::debug!(kind, "widget hide request for a kind without a config section"),
+                }
+            }
+            return 0;
+        }
         WM_DESKTOP_MENU => {
             // The desktop right-click menu: a richer menu than the tray one,
             // with the widget switches the user expects on the desktop.
@@ -765,7 +784,6 @@ fn spawn_desktop_menu_poller() {
         .name("nvdesk-desktop-menu-poll".into())
         .spawn(|| unsafe {
             const VK_RBUTTON: i32 = 0x02;
-            const WM_CLOSE: u32 = 0x0010;
             loop {
                 // 10ms cadence is plenty for a context menu; the thread is a
                 // normal worker, off the input path entirely.
