@@ -15,7 +15,7 @@ const DEFAULT_JPEG_QUALITY: u8 = 90;
 /// How many images one auxiliary RSS feed surfaces in the preview tab.
 const DEFAULT_RSS_FEED_ITEMS: usize = 24;
 const MAX_RSS_FEED_ITEMS: usize = 200;
-const DEFAULT_SHADER_TARGET_FPS: u16 = 60;
+const DEFAULT_SHADER_TARGET_FPS: u16 = 30;
 const DEFAULT_SHADER_IDLE_FPS: u16 = 15;
 const DEFAULT_SHADER_RESOLUTION_PERCENT: u8 = 100;
 const DEFAULT_SHADER_NAME: &str = "gradient_glossy";
@@ -1021,7 +1021,7 @@ image = {{
 shader = {{
 	name = "gradient_glossy"         # shader core: "gradient_glossy" | "limestone_cave" | "dither_asci_1" | "dither_asci_2" | "dither_warp" | "silk"
 	                                 # scene preset (themed): "alpine_dawn" | "amber_grove" | "aurora_glass" | "aurora_night" | "black_hole" | "cave_glow" | "deep_ocean" | "deep_space" | "firefly_dusk" | "moon_tide" | "mono_dither" | "plasma_flow" | "rain_glass" | "sky_cycle" | "star_drift" | "star_nest" | "storm_night" | "sunset_tide"
-	target_fps = 60                  # 1-240
+	target_fps = 30                  # 1-240 (30fps looks identical for ambient scenes; 60 doubles GPU)
 	idle_fps = 15                    # 0-240: drop to this fps after 60s of no input (0 = always target_fps)
 	resolution = 100                 # 1-100 (% internal shader render resolution; output stays full-screen)
 	mouse_enabled = false            # false | true

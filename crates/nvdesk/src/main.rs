@@ -1395,7 +1395,7 @@ struct CliOptions {
 }
 
 #[cfg(not(target_os = "macos"))]
-#[tokio::main]
+#[tokio::main(flavor = "multi_thread", worker_threads = 4)]
 async fn main() {
     // Per-monitor DPI awareness BEFORE any window/monitor query: the daemon
     // computes organizer-box layouts and hit-tests with GetCursorPos in the
