@@ -1,0 +1,30 @@
+{
+  "preset": "storm_night",
+  "title": "Storm Night",
+  "base": "rain_window",
+  "credit": "NeoWall examples/shaders/rain_window.glsl, (c) NeoWall contributors, MIT",
+  "layers": [
+    {
+      "effect": "gradient",
+      "opacity": 0.4,
+      "params": {
+        "top": [0.02, 0.03, 0.06],
+        "bottom": [0.0, 0.0, 0.01]
+      }
+    },
+    {
+      "effect": "grain",
+      "opacity": 0.45,
+      "params": {
+        "amount": 0.02
+      }
+    },
+    {
+      "effect": "vignette",
+      "opacity": 0.6,
+      "params": {
+        "strength": 0.5
+      }
+    }
+  ]
+}

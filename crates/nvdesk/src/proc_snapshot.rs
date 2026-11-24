@@ -94,6 +94,11 @@ pub struct ProcTopRow {
     pub cpu: f64,
     pub mem_mb: f64,
     pub disk_kbps: f64,
+    /// Per-process GPU utilisation (percent) / GPU memory (MB, dedicated +
+    /// shared); `None` when the machine has no WDDM counters or the process
+    /// shows no GPU activity this tick.
+    pub gpu_pct: Option<f64>,
+    pub gpu_mem_mb: Option<f64>,
     pub score: f64,
     pub threads: u32,
     pub handles: u32,
@@ -117,8 +122,14 @@ pub struct ProcTopGraphs {
     pub mem: Vec<u16>,
     pub gpu: Vec<u16>,
     pub disk: Vec<u16>,
-    /// Indexed like the series above: CPU, MEM, GPU, DSK.
-    pub levels: [i32; 4],
+    /// GPU memory in use (dedicated + shared, MB), auto-scaled to the window
+    /// peak.
+    pub vram: Vec<u16>,
+    /// Current GPU memory in MB (rides in NV_GRAPH_FEED a[3] for the
+    /// chart's value label).
+    pub vram_mb: f64,
+    /// Indexed like the series above: CPU, MEM, GPU, DSK, VRAM.
+    pub levels: [i32; 5],
     /// Ranking rows, hot row first (the engine paints the table).
     pub rows: Vec<ProcTopRow>,
     /// Header strip: everything the engine paints as icons + gauges instead
@@ -198,6 +209,8 @@ pub struct ProcTopSampler {
     mem_hist: Vec<f64>,
     gpu_hist: Vec<f64>,
     disk_hist: Vec<f64>,
+    /// GPU memory in use (dedicated + shared, MB), for the VRAM chart series.
+    vram_hist: Vec<f64>,
     /// (PID, process name) → full image path. `NtQuerySystemInformation` only
     /// exposes the file NAME, so the card's detail line and "打开文件位置"
     /// need the full path — resolved once per process and cached. The name is
@@ -218,6 +231,7 @@ impl ProcTopSampler {
             mem_hist: Vec::new(),
             gpu_hist: Vec::new(),
             disk_hist: Vec::new(),
+            vram_hist: Vec::new(),
             image_paths: HashMap::new(),
         }
     }
@@ -233,6 +247,7 @@ impl ProcTopSampler {
         self.mem_hist.clear();
         self.gpu_hist.clear();
         self.disk_hist.clear();
+        self.vram_hist.clear();
     }
 
     /// Full image path of a process, cached per (PID, name).
@@ -321,7 +336,7 @@ impl ProcTopSampler {
 
     /// Sample and render at most `max_rows` processes. First call only builds
     /// the baseline and returns a warm-up line (CPU delta needs two snapshots).
-    pub fn sample(&mut self, max_rows: usize, refresh_sec: u64) -> Option<(String, ProcTopGraphs)> {
+    pub fn sample(&mut self, max_rows: usize) -> Option<(String, ProcTopGraphs)> {
         let now = Instant::now();
         let curr = query_process_counters()?;
         if curr.is_empty() {
@@ -431,35 +446,22 @@ impl ProcTopSampler {
         push_history(&mut self.disk_hist, disk_bps);
         // PDH samples are their own baseline/delta; `None` only when the
         // machine has no WDDM GPU counters at all (the series is hidden then).
-        let gpu_pct = self.gpu.as_mut().map(|g| g.sample());
+        let gpu_sample = self.gpu.as_mut().map(|g| g.sample());
+        let gpu_pct = gpu_sample.as_ref().map(|s| s.gpu_pct);
         if let Some(v) = gpu_pct {
             push_history(&mut self.gpu_hist, v);
         }
+        let vram_mb = gpu_sample.as_ref().and_then(|s| s.gpu_mem_used_mb);
+        let mut vram_hist = std::mem::take(&mut self.vram_hist);
+        if let Some(v) = vram_mb {
+            push_history(&mut vram_hist, v);
+        }
+        self.vram_hist = vram_hist;
 
         let cpu_level = severity(sys_cpu, CPU_WARN, CPU_CRIT);
         let mem_level = severity(mem_pct, MEM_WARN, MEM_CRIT);
         let gpu_level = gpu_pct.map(|v| severity(v, GPU_WARN, GPU_CRIT)).unwrap_or(0);
 
-        let snapshot = ProcTopSnapshot {
-            rows: &rows,
-            total,
-            sys_cpu,
-            mem_used,
-            mem_total,
-            gpu_pct,
-            threads: threads_total,
-            handles: handles_total,
-            disk_bps,
-            disk_total_mb: disk_total / (1024 * 1024),
-            disk_free_mb: disk_free / (1024 * 1024),
-            commit_used_mb: commit_used / (1024 * 1024),
-            commit_total_mb: commit_total / (1024 * 1024),
-            uptime_sec: system_uptime_sec(),
-            net_in_bps: net_in,
-            net_out_bps: net_out,
-            refresh_sec,
-            levels: [cpu_level, mem_level, gpu_level, 0],
-        };
         let graphs = ProcTopGraphs {
             cpu: graph_values(&self.cpu_hist, Some(100.0)),
             mem: graph_values(&self.mem_hist, Some(100.0)),
@@ -469,23 +471,39 @@ impl ProcTopSampler {
                 Vec::new()
             },
             disk: graph_values(&self.disk_hist, None),
-            levels: [cpu_level, mem_level, gpu_level, 0],
+            vram: if vram_mb.is_some() {
+                graph_values(&self.vram_hist, None)
+            } else {
+                Vec::new()
+            },
+            vram_mb: vram_mb.unwrap_or(0.0),
+            levels: [cpu_level, mem_level, gpu_level, 0, 0],
             core_load,
             rows: rows
                 .iter()
                 .enumerate()
-                .map(|(i, r)| ProcTopRow {
-                    name: r.name.clone(),
-                    category: r.category as i32,
-                    hot: i == 0,
-                    cpu: r.cpu,
-                    mem_mb: r.ws as f64 / (1024.0 * 1024.0),
-                    disk_kbps: r.io / 1024.0,
-                    score: r.score,
-                    threads: r.threads,
-                    handles: r.handles,
-                    pid: r.pid,
-                    image_path: r.image_path.clone(),
+                .map(|(i, r)| {
+                    let gpu_pct = gpu_sample
+                        .as_ref()
+                        .and_then(|s| s.per_pid_pct.get(&r.pid).copied());
+                    let gpu_mem_mb = gpu_sample
+                        .as_ref()
+                        .and_then(|s| s.per_pid_gpu_mem_mb.get(&r.pid).copied());
+                    ProcTopRow {
+                        name: r.name.clone(),
+                        category: r.category as i32,
+                        hot: i == 0,
+                        cpu: r.cpu,
+                        mem_mb: r.ws as f64 / (1024.0 * 1024.0),
+                        disk_kbps: r.io / 1024.0,
+                        gpu_pct,
+                        gpu_mem_mb,
+                        score: r.score,
+                        threads: r.threads,
+                        handles: r.handles,
+                        pid: r.pid,
+                        image_path: r.image_path.clone(),
+                    }
                 })
                 .collect(),
             stat: ProcTopStat {
@@ -507,7 +525,7 @@ impl ProcTopSampler {
                 uptime_sec: system_uptime_sec(),
             },
         };
-        Some((format_proctop(&snapshot), graphs))
+        Some((format_proctop(), graphs))
     }
 }
 
@@ -542,10 +560,10 @@ fn query_image_path(pid: u32) -> Option<String> {
     }
 }
 
-/// Network counters live at the crate root (shared with the network widget).
+/// Network counters live in `widget_formatters` (shared with the network widget).
 #[cfg(windows)]
 fn network_counters() -> Option<(u64, u64)> {
-    crate::network_counters()
+    crate::widget_formatters::network_counters()
 }
 
 #[cfg(not(windows))]
@@ -559,80 +577,9 @@ impl Default for ProcTopSampler {
     }
 }
 
-/// Everything one panel update needs: rows, system totals and chart history.
-pub struct ProcTopSnapshot<'a> {
-    pub rows: &'a [ProcRow],
-    pub total: usize,
-    pub sys_cpu: f64,
-    pub mem_used: u64,
-    pub mem_total: u64,
-    /// `None` when the machine has no WDDM GPU counters.
-    pub gpu_pct: Option<f64>,
-    pub threads: u64,
-    pub handles: u64,
-    pub disk_bps: f64,
-    /// System-drive capacity in MB: (total, free). 0 when unavailable.
-    pub disk_total_mb: u64,
-    pub disk_free_mb: u64,
-    /// Commit charge in MB: (used, limit). 0 when unavailable.
-    pub commit_used_mb: u64,
-    pub commit_total_mb: u64,
-    /// System uptime in seconds.
-    pub uptime_sec: u64,
-    pub net_in_bps: f64,
-    pub net_out_bps: f64,
-    pub refresh_sec: u64,
-    /// Severity per series (CPU, MEM, GPU, DSK): 0 normal, 1 warn, 2 critical.
-    pub levels: [i32; 4],
-}
-
-/// Bytes/s → `1.2G/s` / `830K/s`, for compact log/format helpers.
-pub fn format_rate(bytes_per_sec: f64) -> String {
-    format_rate_bare(bytes_per_sec) + "/s"
-}
-
-/// Bytes/s → compact cell-friendly `1.2G` / `830K`, for table columns.
-fn format_rate_bare(bytes_per_sec: f64) -> String {
-    const K: f64 = 1024.0;
-    const M: f64 = K * 1024.0;
-    const G: f64 = M * 1024.0;
-    let b = bytes_per_sec.max(0.0);
-    if b >= G {
-        format!("{:.1}G", b / G)
-    } else if b >= M {
-        format!("{:.1}M", b / M)
-    } else if b >= K {
-        let k = b / K;
-        // Keep one decimal for sub-10K rates so 1536 B/s reads 1.5K, not 2K.
-        if k >= 10.0 {
-            format!("{k:.0}K")
-        } else {
-            format!("{k:.1}K")
-        }
-    } else if b >= 1.0 {
-        format!("{b:.0}B")
-    } else {
-        "0".to_string()
-    }
-}
-
-/// `4812` → `4,812`; thread/handle totals are large enough to be unreadable
-/// without grouping.
-fn thousands(n: u64) -> String {
-    let digits = n.to_string();
-    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
-    for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i) % 3 == 0 {
-            out.push(',');
-        }
-        out.push(c);
-    }
-    out
-}
-
 /// The engine paints the whole panel from `ProcTopGraphs`: only the title
 /// stays text, everything else is icons, gauges, the ranking table and charts.
-pub fn format_proctop(_s: &ProcTopSnapshot<'_>) -> String {
+pub fn format_proctop() -> String {
     "资源热点".to_string()
 }
 
@@ -684,19 +631,6 @@ fn commit_charge() -> (u64, u64) {
 #[cfg(windows)]
 fn system_uptime_sec() -> u64 {
     unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() / 1000 }
-}
-
-/// Bytes → compact human size (`830M`, `1.2G`). `0` when unknown.
-pub fn format_mem(bytes: u64) -> String {
-    if bytes == 0 {
-        return "0".to_string();
-    }
-    let mb = bytes as f64 / (1024.0 * 1024.0);
-    if mb >= 1024.0 {
-        format!("{:.1}G", mb / 1024.0)
-    } else {
-        format!("{mb:.0}M")
-    }
 }
 
 /// Walk the system process list once. Aggregates same-named processes so a
@@ -809,51 +743,11 @@ fn query_process_counters() -> Option<ProcCounters> {
 mod tests {
     use super::*;
 
-    fn row(name: &str, cpu: f64, ws: u64, score: f64) -> ProcRow {
-        ProcRow {
-            name: name.to_string(),
-            cpu,
-            io: 0.0,
-            ws,
-            category: category_of(name),
-            score,
-            threads: 8,
-            handles: 120,
-            pid: 1234,
-            image_path: String::new(),
-        }
-    }
-
     const CPU_HIST: [f64; 4] = [10.0, 20.0, 30.0, 20.0];
-
-    fn snapshot<'a>(rows: &'a [ProcRow]) -> ProcTopSnapshot<'a> {
-        ProcTopSnapshot {
-            rows,
-            total: rows.len(),
-            sys_cpu: 23.0,
-            mem_used: 18 * 1024 * 1024 * 1024,
-            mem_total: 32 * 1024 * 1024 * 1024,
-            gpu_pct: Some(41.0),
-            threads: 4812,
-            handles: 21003,
-            disk_bps: 1.5 * 1024.0 * 1024.0,
-            disk_total_mb: 953_674,
-            disk_free_mb: 341_220,
-            commit_used_mb: 28_600,
-            commit_total_mb: 65_536,
-            uptime_sec: 3 * 86_400 + 4 * 3600,
-            net_in_bps: 2.1 * 1024.0 * 1024.0,
-            net_out_bps: 180.0 * 1024.0,
-            refresh_sec: 5,
-            levels: [0, 0, 0, 0],
-        }
-    }
 
     #[test]
     fn proctop_text_is_only_the_title_now() {
-        let rows = vec![row("chrome.exe", 41.6, 830 * 1024 * 1024, 52.2)];
-        assert_eq!(format_proctop(&snapshot(&rows)), "资源热点");
-        assert_eq!(format_proctop(&snapshot(&[])), "资源热点");
+        assert_eq!(format_proctop(), "资源热点");
     }
 
     #[test]
@@ -892,23 +786,5 @@ mod tests {
         assert_eq!(category_of("wallpaper-engine.exe"), ProcCategory::Desktop);
         assert_eq!(category_of("svchost.exe"), ProcCategory::Service);
         assert_eq!(category_of("chrome.exe"), ProcCategory::User);
-    }
-
-    #[test]
-    fn rates_and_totals_format_compactly() {
-        assert_eq!(format_rate(0.0), "0/s");
-        assert_eq!(format_rate(1536.0), "1.5K/s");
-        assert_eq!(format_rate(12.0 * 1024.0 * 1024.0), "12.0M/s");
-        assert_eq!(format_rate_bare(2.2 * 1024.0 * 1024.0), "2.2M");
-        assert_eq!(thousands(0), "0");
-        assert_eq!(thousands(999), "999");
-        assert_eq!(thousands(21003), "21,003");
-    }
-
-    #[test]
-    fn mem_units() {
-        assert_eq!(format_mem(0), "0");
-        assert_eq!(format_mem(512 * 1024 * 1024), "512M");
-        assert_eq!(format_mem(1536 * 1024 * 1024), "1.5G");
     }
 }

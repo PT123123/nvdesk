@@ -34,6 +34,17 @@ void align_rect(int align, int surface_w, int surface_h, int win_w, int win_h,
     }
 }
 
+/// Hit rect for a centred widget text: the measured box, centred in the
+/// layer like the painter draws it, padded a little for the halo, plus the
+/// visual offset (anchor + align margin + drag offset).
+static RECT centred_hit_rect(int ax, float ox, int ay, float oy, int offx, int offy,
+                             int w, int h, float tw, float th) {
+    const int px = int(ax + ox + offx);
+    const int py = int(ay + oy + offy);
+    return RECT{LONG(px + (w - tw) / 2 - 14), LONG(py + (h - th) / 2 - 10),
+                LONG(px + (w + tw) / 2 + 14), LONG(py + (h + th) / 2 + 10)};
+}
+
 ComPtr<IDWriteTextFormat> make_format(IDWriteFactory* dw, float px, DWRITE_FONT_WEIGHT weight,
                                       DWRITE_TEXT_ALIGNMENT halign = DWRITE_TEXT_ALIGNMENT_CENTER,
                                       bool ellipsis = false, const wchar_t* family = L"Segoe UI") {
@@ -362,14 +373,19 @@ bool DCompTree::paint_text_layer(TextLayer& layer,
     RECT update{0, 0, layer.width, layer.height};
     POINT offset{0, 0};
     ComPtr<ID3D11Texture2D> tex;
-    if (FAILED(layer.surface->BeginDraw(&update, IID_PPV_ARGS(tex.GetAddressOf()), &offset)))
+    HRESULT hrb = layer.surface->BeginDraw(&update, IID_PPV_ARGS(tex.GetAddressOf()), &offset);
+    if (FAILED(hrb)) {
+        NV_LOG_ERR_THROTTLED(L"text BeginDraw failed hr=0x%08lx", hrb);
         return false;
+    }
     ComPtr<IDXGISurface> surf;
     if (FAILED(tex.As(&surf))) { layer.surface->EndDraw(); return false; }
 
     // nullptr properties: same zero-DPI pitfall as the media surface.
     ComPtr<ID2D1Bitmap1> bmp;
-    if (FAILED(d2d_ctx_->CreateBitmapFromDxgiSurface(surf.Get(), nullptr, bmp.GetAddressOf()))) {
+    HRESULT hrc = d2d_ctx_->CreateBitmapFromDxgiSurface(surf.Get(), nullptr, bmp.GetAddressOf());
+    if (FAILED(hrc)) {
+        NV_LOG_ERR_THROTTLED(L"text CreateBitmapFromDxgiSurface failed hr=0x%08lx", hrc);
         layer.surface->EndDraw();
         return false;
     }
@@ -377,7 +393,10 @@ bool DCompTree::paint_text_layer(TextLayer& layer,
     d2d_ctx_->BeginDraw();
     d2d_ctx_->Clear(D2D1_COLOR_F{0, 0, 0, 0});
     painter(d2d_ctx_.Get(), D2D1_SIZE_F{float(layer.width), float(layer.height)}, user);
-    d2d_ctx_->EndDraw();
+    HRESULT hre = d2d_ctx_->EndDraw();
+    if (FAILED(hre))
+        NV_LOG_ERR_THROTTLED(L"text d2d EndDraw failed hr=0x%08lx (layer %dx%d)", hre,
+                             layer.width, layer.height);
     d2d_ctx_->SetTarget(nullptr);
     layer.surface->EndDraw();
     return true;
@@ -398,8 +417,9 @@ struct TextPaintCtx {
     // band at the bottom of the card.
     bool top_align = false;
     float bottom_reserve = 0.f;
-    const std::vector<float>* graphs[4] = {nullptr, nullptr, nullptr, nullptr};
+    const std::vector<float>* graphs[5] = {nullptr, nullptr, nullptr, nullptr, nullptr};
     const int* levels = nullptr;
+    const float* values = nullptr;  // per-series current absolute value (series 4: MB)
     // Ranking table (engine-painted), laid out under the header lines:
     // `header_lines` sizes the text block, `rows` is painted by the card.
     int header_lines = 0;
@@ -468,11 +488,12 @@ static float chart_band_top(D2D1_SIZE_F size, int rows) {
 /// Base colours per series, overridden by the daemon's severity so a value
 /// crossing its threshold turns amber/red in the chart and its label.
 static D2D1_COLOR_F series_color(int series, int level) {
-    static const D2D1_COLOR_F kBase[4] = {
+    static const D2D1_COLOR_F kBase[5] = {
         {0.20f, 0.56f, 1.00f, 1.f},  // CPU — iOS blue
         {0.18f, 0.78f, 0.66f, 1.f},  // memory — teal
         {0.30f, 0.82f, 0.40f, 1.f},  // GPU — green
         {0.62f, 0.50f, 1.00f, 1.f},  // disk — violet
+        {0.98f, 0.72f, 0.25f, 1.f},  // VRAM — amber
     };
     const D2D1_COLOR_F kWarn{1.00f, 0.72f, 0.20f, 1.f};
     const D2D1_COLOR_F kCrit{1.00f, 0.32f, 0.28f, 1.f};
@@ -546,11 +567,12 @@ static void paint_series(ID2D1DeviceContext* ctx, IDWriteFactory* dw, D2D1_RECT_
 }
 
 static void paint_graphs(ID2D1DeviceContext* ctx, IDWriteFactory* dw, D2D1_SIZE_F size,
-                         const std::vector<float>* const graphs[4],
-                         const int levels[4], float alpha, float band_h) {
-    static const wchar_t* kLabels[4] = {L"CPU", L"MEM", L"GPU", L"DSK"};
+                         const std::vector<float>* const graphs[5],
+                         const int levels[5], const float values[5], float alpha,
+                         float band_h) {
+    static const wchar_t* kLabels[5] = {L"CPU", L"MEM", L"GPU", L"DSK", L"GPU MEM"};
     int rows = 0;
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 5; ++i) {
         if (graphs[i] && !graphs[i]->empty()) ++rows;
     }
     if (rows == 0 || band_h <= 0.f) return;
@@ -563,16 +585,23 @@ static void paint_graphs(ID2D1DeviceContext* ctx, IDWriteFactory* dw, D2D1_SIZE_
     float left = kCardPad + kChartLabelW;
     float right = size.width - kCardPad;
     int row = 0;
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 5; ++i) {
         if (!graphs[i] || graphs[i]->empty()) continue;
         D2D1_RECT_F area{left, top + row * (row_h + kChartGap) + 16.f, right,
                          top + row * (row_h + kChartGap) + 16.f + area_h};
         // CPU/memory/GPU share a fixed 0..100 axis, so the newest sample is a
         // percentage; disk is auto-scaled, so its absolute rate stays in the
-        // summary line above.
+        // summary line above. GPU MEM (series 4) is auto-scaled too, but its
+        // current dedicated+shared MB value rides in `values[4]`.
         wchar_t value[32] = L"";
         if (i < 3) {
             swprintf_s(value, L"%.0f%%", graphs[i]->back() * 100.f);
+        } else if (i == 4) {
+            if (values[4] >= 1024.f) {
+                swprintf_s(value, L"%.1fG", values[4] / 1024.f);
+            } else {
+                swprintf_s(value, L"%.0fM", values[4]);
+            }
         }
         paint_series(ctx, dw, area, *graphs[i], kLabels[i], value,
                      series_color(i, levels[i]), alpha);
@@ -616,13 +645,15 @@ static int level_at(float value, float warn, float crit) {
 static const D2D1_COLOR_F kWarnColor{1.00f, 0.72f, 0.20f, 1.f};
 static const D2D1_COLOR_F kCritColor{1.00f, 0.32f, 0.28f, 1.f};
 
-/// Per-process emphasis thresholds (CPU %, working set MB, disk KB/s).
+/// Per-process emphasis thresholds (CPU %, working set MB, disk KB/s, GPU %).
 constexpr float kProcCpuWarn = 25.f;
 constexpr float kProcCpuCrit = 50.f;
 constexpr float kProcMemWarn = 1200.f;
 constexpr float kProcMemCrit = 3000.f;
 constexpr float kProcDiskWarn = 5.f * 1024.f;
 constexpr float kProcDiskCrit = 20.f * 1024.f;
+constexpr float kProcGpuWarn = 25.f;
+constexpr float kProcGpuCrit = 60.f;
 
 static void ring_gauge(ID2D1DeviceContext* ctx, IDWriteFactory* dw, float cx, float cy,
                        float r, float stroke, float ratio, D2D1_COLOR_F color,
@@ -955,12 +986,15 @@ static void paint_proctop_table(ID2D1DeviceContext* ctx, IDWriteFactory* dw, D2D
 
     // Column maxima give every mini bar the same "relative to the table"
     // scale taskinformer uses.
-    float max_cpu = 0.f, max_mem = 0.f, max_disk = 0.f, max_score = 0.f;
+    float max_cpu = 0.f, max_mem = 0.f, max_disk = 0.f, max_score = 0.f, max_gpu = 0.f,
+          max_vram = 0.f;
     for (const auto& r : rows) {
         if (r.cpu > max_cpu) max_cpu = r.cpu;
         if (r.mem_mb > max_mem) max_mem = r.mem_mb;
         if (r.disk_kbps > max_disk) max_disk = r.disk_kbps;
         if (r.score > max_score) max_score = r.score;
+        if (r.gpu_pct > max_gpu) max_gpu = r.gpu_pct;
+        if (r.gpu_dedicated_mb > max_vram) max_vram = r.gpu_dedicated_mb;
     }
 
     // Right-anchored numeric columns, right to left. A hidden column collapses
@@ -976,8 +1010,10 @@ static void paint_proctop_table(ID2D1DeviceContext* ctx, IDWriteFactory* dw, D2D
         col_r = *l - gap;
     };
     float disk_l = 0, disk_r = 0, mem_l = 0, mem_r = 0, cpu_l = 0, cpu_r = 0;
+    float gpu_l = 0, gpu_r = 0;
     float hdl_l = 0, hdl_r = 0, thr_l = 0, thr_r = 0;
     float score_l = 0, score_r = 0, cat_l = 0, cat_r = 0;
+    place(view.gpu, 96.f, &gpu_l, &gpu_r);
     place(view.disk, 104.f, &disk_l, &disk_r);
     place(view.mem, 100.f, &mem_l, &mem_r);
     place(view.cpu, 92.f, &cpu_l, &cpu_r);
@@ -1050,6 +1086,12 @@ static void paint_proctop_table(ID2D1DeviceContext* ctx, IDWriteFactory* dw, D2D
         sort_arrow(4, disk_l);
         hit_cell(4, disk_l, disk_r);
     }
+    if (view.gpu) {
+        table_text(ctx, dw, L"GPU", D2D1_RECT_F{gpu_l, hy, gpu_r, hy + head_h}, px_head,
+                   DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING, kDim, alpha);
+        sort_arrow(7, gpu_l);
+        hit_cell(7, gpu_l, gpu_r);
+    }
     {
         ComPtr<ID2D1SolidColorBrush> rule;
         ctx->CreateSolidColorBrush(D2D1_COLOR_F{1.f, 1.f, 1.f, 0.10f * alpha},
@@ -1070,13 +1112,14 @@ static void paint_proctop_table(ID2D1DeviceContext* ctx, IDWriteFactory* dw, D2D
     std::vector<const DCompTree::ProcTopRow*> order;
     order.reserve(rows.size());
     for (const auto& r : rows) order.push_back(&r);
-    if (view.sort_col >= 2 && view.sort_col <= 6) {
+    if (view.sort_col >= 2 && view.sort_col <= 7) {
         auto metric = [&](const DCompTree::ProcTopRow* r) -> double {
             switch (view.sort_col) {
                 case 2: return r->cpu;
                 case 3: return r->mem_mb;
                 case 4: return r->disk_kbps;
                 case 5: return double(r->threads);
+                case 7: return r->gpu_pct < 0.f ? -1.0 : double(r->gpu_pct);
                 default: return double(r->handles);
             }
         };
@@ -1241,6 +1284,33 @@ static void paint_proctop_table(ID2D1DeviceContext* ctx, IDWriteFactory* dw, D2D
                        dsk_lv > 0 ? accent : kValue, alpha);
             table_bar(ctx, D2D1_RECT_F{disk_l, y, disk_r, y + row_h - 2.f},
                       max_disk > 0.f ? r.disk_kbps / max_disk : 0.f, accent, alpha);
+        }
+
+        if (view.gpu) {
+            // GPU utilisation + dedicated memory in one cell: "7% 0.3G".
+            // A process with no GPU activity reports -1 and renders dim "—".
+            if (r.gpu_pct >= 0.f || r.gpu_dedicated_mb >= 0.f) {
+                const int gpu_lv = level_at(r.gpu_pct, kProcGpuWarn, kProcGpuCrit);
+                D2D1_COLOR_F accent = severity_color(77, 209, 102, gpu_lv);
+                wchar_t vram[16] = L"";
+                if (r.gpu_dedicated_mb >= 1024.f) {
+                    swprintf_s(vram, L" %.1fG", r.gpu_dedicated_mb / 1024.f);
+                } else if (r.gpu_dedicated_mb >= 0.f) {
+                    swprintf_s(vram, L" %.0fM", r.gpu_dedicated_mb);
+                }
+                swprintf_s(buf, L"%.0f%%%s", std::max(r.gpu_pct, 0.f), vram);
+                table_text(ctx, dw, buf, D2D1_RECT_F{gpu_l, y, gpu_r, y + px_value * 1.5f},
+                           px_value,
+                           gpu_lv > 0 ? DWRITE_FONT_WEIGHT_BOLD : DWRITE_FONT_WEIGHT_NORMAL,
+                           DWRITE_TEXT_ALIGNMENT_TRAILING,
+                           gpu_lv > 0 ? accent : kValue, alpha);
+                table_bar(ctx, D2D1_RECT_F{gpu_l, y, gpu_r, y + row_h - 2.f},
+                          max_gpu > 0.f ? r.gpu_pct / max_gpu : 0.f, accent, alpha);
+            } else {
+                table_text(ctx, dw, L"—", D2D1_RECT_F{gpu_l, y, gpu_r, y + px_value * 1.5f},
+                           px_value, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING,
+                           D2D1_COLOR_F{1.f, 1.f, 1.f, 0.35f}, alpha);
+            }
         }
 
         if (hits) {
@@ -1447,7 +1517,7 @@ static void text_painter_card(ID2D1DeviceContext* ctx, D2D1_SIZE_F size, void* u
 
     int nseries = 0;
     if (view.graphs && p->levels) {
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < 5; ++i) {
             if (p->graphs[i] && !p->graphs[i]->empty()) ++nseries;
         }
     }
@@ -1521,7 +1591,7 @@ static void text_painter_card(ID2D1DeviceContext* ctx, D2D1_SIZE_F size, void* u
     }
 
     if (nseries > 0 && chart_band > 0.f) {
-        paint_graphs(ctx, p->dwrite, size, p->graphs, p->levels, p->alpha, chart_band);
+        paint_graphs(ctx, p->dwrite, size, p->graphs, p->levels, p->values, p->alpha, chart_band);
     }
     text_painter(ctx, size, user);
 }
@@ -1536,10 +1606,32 @@ void DCompTree::draw_clock(const wchar_t* text, int align, double scale, const R
     if (!ensure_text_layer(clock_, w, h)) return;
     float ox = 0, oy = 0;
     align_rect(align, w, h, aw, ah, 28, &ox, &oy);
-    clock_.visual->SetOffsetX(ax + ox);
-    clock_.visual->SetOffsetY(ay + oy);
+    int offx = 0, offy = 0;
+    widget_offset(NV_WIDGET_CLOCK, &offx, &offy);
+    clock_.visual->SetOffsetX(ax + ox + float(offx));
+    clock_.visual->SetOffsetY(ay + oy + float(offy));
     TextPaintCtx p{dwrite_.Get(), text, 0.85f, scale, 64.f, DWRITE_FONT_WEIGHT_SEMI_LIGHT, 0.f};
     paint_text_layer(clock_, text_painter, &p);
+    // Hit rect = the measured HH:MM box, centred in the layer like the
+    // painter draws it. The 620x150 layer is far wider than the text; an
+    // overlay parked on the full layer would block desktop clicks around it.
+    float tw = 0, th = 0;
+    if (measure_text(text, 64.f * float(scale), DWRITE_FONT_WEIGHT_SEMI_LIGHT, L"Segoe UI",
+                     float(w), float(h), &tw, &th)) {
+        publish_widget_rect(NV_WIDGET_CLOCK,
+                            centred_hit_rect(ax, ox, ay, oy, offx, offy, w, h, tw, th));
+    } else {
+        invalidate_widget_rect(NV_WIDGET_CLOCK);
+    }
+}
+
+void DCompTree::clear_clock() {
+    if (clock_.valid()) {
+        paint_text_layer(clock_, [](ID2D1DeviceContext* c, D2D1_SIZE_F, void*) {
+            c->Clear(D2D1_COLOR_F{0, 0, 0, 0});
+        }, nullptr);
+    }
+    invalidate_widget_rect(NV_WIDGET_CLOCK);
 }
 
 void DCompTree::draw_lyric_current(const wchar_t* text, float alpha, int align, double scale,
@@ -1553,10 +1645,21 @@ void DCompTree::draw_lyric_current(const wchar_t* text, float alpha, int align, 
     if (!ensure_text_layer(lyric_, w, h)) return;
     float ox = 0, oy = 0;
     align_rect(align, w, h, aw, ah, 44, &ox, &oy);
-    lyric_.visual->SetOffsetX(ax + ox);
-    lyric_.visual->SetOffsetY(ay + oy);
+    int offx = 0, offy = 0;
+    widget_offset(NV_WIDGET_LYRICS, &offx, &offy);
+    lyric_.visual->SetOffsetX(ax + ox + float(offx));
+    lyric_.visual->SetOffsetY(ay + oy + float(offy));
     TextPaintCtx p{dwrite_.Get(), text, alpha, scale, 46.f, DWRITE_FONT_WEIGHT_NORMAL, 0.f};
     paint_text_layer(lyric_, text_painter, &p);
+    // Only the CURRENT line is interactive (the dim next-line preview is not).
+    float tw = 0, th = 0;
+    if (measure_text(text, 46.f * float(scale), DWRITE_FONT_WEIGHT_NORMAL, L"Segoe UI",
+                     float(w), float(h), &tw, &th)) {
+        publish_widget_rect(NV_WIDGET_LYRICS,
+                            centred_hit_rect(ax, ox, ay, oy, offx, offy, w, h, tw, th));
+    } else {
+        invalidate_widget_rect(NV_WIDGET_LYRICS);
+    }
 }
 
 void DCompTree::draw_lyric_next(const wchar_t* text, int align, double scale, const RECT* anchor) {
@@ -1637,8 +1740,23 @@ void DCompTree::draw_text_widget(int slot_idx, const wchar_t* text, int align, d
     if (!ensure_text_layer(layer, w, h)) return;
     float ox = 0, oy = 0;
     align_rect(align, w, h, aw, ah, 28, &ox, &oy);
-    layer.visual->SetOffsetX(ax + ox);
-    layer.visual->SetOffsetY(ay + oy);
+    int offx = 0, offy = 0;
+    widget_offset(int(NV_WIDGET_TEXT) + slot_idx, &offx, &offy);
+    layer.visual->SetOffsetX(ax + ox + float(offx));
+    layer.visual->SetOffsetY(ay + oy + float(offy));
+    if (!detailed) {
+        // Generic widget hit rect: the measured text box (the layer is much
+        // larger than e.g. a two-line weather readout, and an overlay parked
+        // on the whole layer would block desktop clicks in the empty area).
+        float tw = 0, th = 0;
+        if (measure_text(text, 34.f * float(scale), DWRITE_FONT_WEIGHT_NORMAL, L"Segoe UI",
+                         float(w), float(h), &tw, &th)) {
+            publish_widget_rect(int(NV_WIDGET_TEXT) + slot_idx,
+                                centred_hit_rect(ax, ox, ay, oy, offx, offy, w, h, tw, th));
+        } else {
+            invalidate_widget_rect(int(NV_WIDGET_TEXT) + slot_idx);
+        }
+    }
     static int last_w = -1, last_h = -1, last_x = -1, last_y = -1;
     if (detailed && (w != last_w || h != last_h || int(ax + ox) != last_x || int(ay + oy) != last_y)) {
         NV_LOG_INFO(L"proctop layer w=%d h=%d x=%d y=%d", w, h, int(ax + ox), int(ay + oy));
@@ -1657,8 +1775,9 @@ void DCompTree::draw_text_widget(int slot_idx, const wchar_t* text, int align, d
         p.top_align = true;
         p.bottom_reserve =
             view.graphs ? chart_band_h(proctop_graph_rows()) * float(scale) : 0.f;
-        for (int i = 0; i < 4; ++i) p.graphs[i] = &proctop_graph_[i];
+        for (int i = 0; i < 5; ++i) p.graphs[i] = &proctop_graph_[i];
         p.levels = proctop_level_;
+        p.values = proctop_value_;
         p.header_lines = lines;
         p.rows = &proctop_rows_;
         p.stat = &proctop_stat_;
@@ -1688,17 +1807,19 @@ void DCompTree::draw_text_widget(int slot_idx, const wchar_t* text, int align, d
 
 int DCompTree::proctop_graph_rows() const {
     int rows = 0;
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 5; ++i) {
         if (!proctop_graph_[i].empty()) ++rows;
     }
     return rows;
 }
 
-void DCompTree::set_proctop_graph(int series, const float* points, int count, int level) {
-    if (series < 0 || series >= 4) return;
+void DCompTree::set_proctop_graph(int series, const float* points, int count, int level,
+                                  float value) {
+    if (series < 0 || series >= 5) return;
     int n = std::max(0, std::min(count, 256));
     proctop_graph_[series].assign(points, points + n);
     proctop_level_[series] = level;
+    proctop_value_[series] = value;
 }
 
 void DCompTree::set_proctop_row(int index, int count, const wchar_t* name, int category,
@@ -1711,7 +1832,8 @@ void DCompTree::set_proctop_row(int index, int count, const wchar_t* name, int c
 void DCompTree::set_proctop_row_full(int index, int count, const wchar_t* name, int pid,
                                      const wchar_t* image_path, int category, bool hot,
                                      float cpu, float mem_mb, float disk_kbps, float score,
-                                     int threads, int handles) {
+                                     int threads, int handles, float gpu_pct,
+                                     float gpu_dedicated_mb) {
     if (count <= 0) {
         proctop_rows_.clear();
         return;
@@ -1728,6 +1850,8 @@ void DCompTree::set_proctop_row_full(int index, int count, const wchar_t* name, 
     row.cpu = cpu;
     row.mem_mb = mem_mb;
     row.disk_kbps = disk_kbps;
+    row.gpu_pct = gpu_pct;
+    row.gpu_dedicated_mb = gpu_dedicated_mb;
     row.score = score;
     row.threads = threads;
     row.handles = handles;
@@ -1795,6 +1919,75 @@ void DCompTree::clear_text_widget(int slot_idx) {
     paint_text_layer(layer, [](ID2D1DeviceContext* c, D2D1_SIZE_F, void*) {
         c->Clear(D2D1_COLOR_F{0, 0, 0, 0});
     }, nullptr);
+    invalidate_widget_rect(int(NV_WIDGET_TEXT) + slot_idx);
+}
+
+// --- widget interaction (drag offsets + hit rects) --------------------------
+
+void DCompTree::set_widget_offset(int kind, int dx, int dy) {
+    if (kind < 0 || kind >= kWidCount) return;
+    std::lock_guard<std::mutex> lk(widget_ui_mutex_);
+    widget_off_[kind] = {dx, dy};
+}
+
+void DCompTree::widget_offset(int kind, int* dx, int* dy) const {
+    if (dx) *dx = 0;
+    if (dy) *dy = 0;
+    if (kind < 0 || kind >= kWidCount) return;
+    std::lock_guard<std::mutex> lk(widget_ui_mutex_);
+    if (dx) *dx = widget_off_[kind].x;
+    if (dy) *dy = widget_off_[kind].y;
+}
+
+void DCompTree::publish_widget_rect(int kind, const RECT& r) {
+    if (kind < 0 || kind >= kWidCount) return;
+    std::lock_guard<std::mutex> lk(widget_ui_mutex_);
+    widget_rect_pub_[kind] = r;
+}
+
+void DCompTree::invalidate_widget_rect(int kind) {
+    if (kind < 0 || kind >= kWidCount) return;
+    std::lock_guard<std::mutex> lk(widget_ui_mutex_);
+    widget_rect_pub_[kind] = RECT{};
+}
+
+bool DCompTree::widget_hit_rect(int kind, RECT* out) const {
+    if (out) *out = RECT{};
+    if (!out || kind < 0 || kind >= kWidCount) return false;
+    // The proctop glass card already publishes its rect for its own input
+    // overlay; reuse it so the widget menu and the card overlay agree.
+    if (kind == NV_WIDGET_PROCTOP) {
+        const RECT r = proctop_card_rect();
+        if (r.right <= r.left || r.bottom <= r.top) return false;
+        *out = r;
+        return true;
+    }
+    std::lock_guard<std::mutex> lk(widget_ui_mutex_);
+    const RECT& r = widget_rect_pub_[kind];
+    if (r.right <= r.left || r.bottom <= r.top) return false;
+    *out = r;
+    return true;
+}
+
+bool DCompTree::measure_text(const wchar_t* text, float px, DWRITE_FONT_WEIGHT weight,
+                             const wchar_t* family, float max_w, float max_h,
+                             float* out_w, float* out_h) const {
+    if (out_w) *out_w = 0;
+    if (out_h) *out_h = 0;
+    if (!text || !*text) return false;
+    auto fmt = make_format(dwrite_.Get(), px, weight, DWRITE_TEXT_ALIGNMENT_CENTER, false, family);
+    if (!fmt) return false;
+    ComPtr<IDWriteTextLayout> layout;
+    if (FAILED(dwrite_->CreateTextLayout(text, UINT32(wcslen(text)), fmt.Get(), max_w, max_h,
+                                         layout.GetAddressOf())) ||
+        !layout) {
+        return false;
+    }
+    DWRITE_TEXT_METRICS m{};
+    if (FAILED(layout->GetMetrics(&m)) || m.width <= 0 || m.height <= 0) return false;
+    if (out_w) *out_w = m.width;
+    if (out_h) *out_h = m.height;
+    return true;
 }
 
 void DCompTree::clear_lyrics() {
@@ -1812,6 +2005,7 @@ void DCompTree::clear_lyrics() {
             c->Clear(D2D1_COLOR_F{0, 0, 0, 0});
         }, nullptr);
     }
+    invalidate_widget_rect(NV_WIDGET_LYRICS);
 }
 
 // --- organizer boxes ---------------------------------------------------------

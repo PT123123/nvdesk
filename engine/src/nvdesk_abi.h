@@ -11,7 +11,7 @@
 
 #include <cstdint>
 
-#define NVDESK_ABI_VERSION 10
+#define NVDESK_ABI_VERSION 11
 
 typedef enum NvCmdType {
     NV_SET_MEDIA = 1,     // path = media file (utf-16). Empty path = hide/detach content,
@@ -40,16 +40,22 @@ typedef enum NvCmdType {
     NV_BOX_HOVER = 17,    // pointer feedback: a[0] = box index, a[1] = item index,
                           // a[1] < 0 clears the highlight
     NV_GRAPH_FEED = 18,   // proctop history series: a[0] = series (0 = CPU, 1 = memory,
-                          // 2 = GPU, 3 = disk I/O), a[1] = point count, a[2] = severity
-                          // (0 normal / 1 warn / 2 critical); path[] = values 0..1000
+                          // 2 = GPU, 3 = disk I/O, 4 = GPU dedicated memory, auto-scaled),
+                          // a[1] = point count, a[2] = severity
+                          // (0 normal / 1 warn / 2 critical); a[3] = current absolute
+                          // value in series units (series 4: dedicated MB, else 0);
+                          // path[] = values 0..1000
                           // (per mille of the chart height), oldest first
     NV_PROCTOP_ROW = 19,  // one taskinformer-style ranking row. a[0] = row index |
                           // (row count << 8), a[1] = category | (flags << 8, bit0 = hot
                           // row), a[2] = CPU permille, a[3] = working-set MB,
                           // rgba = disk KB/s, reserved = score ×10, monitor = thread
-                          // count, flags = handle count, path = "name\tpid\timage_path"
-                          // (tab separated; image_path may be empty). A row count of 0
-                          // clears the table. Up to 64 rows.
+                          // count, flags = handle count, path = "name\tpid\timage_path
+                          // \tgpu_permille\tgpu_dedicated_kb" (tab separated;
+                          // image_path/gpu fields may be absent or empty — gpu_permille
+                          // = GPU% ×10, gpu_dedicated_kb = dedicated GPU memory KB,
+                          // 0xFFFF = unavailable). A row count of 0 clears the table.
+                          // Up to 64 rows.
     NV_PROCTOP_STAT = 20, // header strip numbers, packed as u32 words in path
                           // (low half first): 0 procs, 1 threads, 2 handles,
                           // 3 CPU‰, 4 mem used MB, 5 mem total MB, 6 GPU‰
@@ -78,10 +84,11 @@ typedef enum NvWidgetKind {
     NV_WIDGET_BATTERY = 10,    // slot 8: battery % + charge/discharge state
     NV_WIDGET_STOCKS = 11,     // slot 9: stock / index quotes
     NV_WIDGET_PROCTOP = 12,    // slot 10: top processes by CPU (resource hotspot digest)
+    NV_WIDGET_WEATHER = 13,    // slot 11: weather (was aliased onto slot 0)
 } NvWidgetKind;
 
-// Number of generic text slots (NV_WIDGET_TEXT .. NV_WIDGET_PROCTOP).
-#define NVDESK_TEXT_SLOT_COUNT 11
+// Number of generic text slots (NV_WIDGET_TEXT .. NV_WIDGET_WEATHER).
+#define NVDESK_TEXT_SLOT_COUNT 12
 
 // Highest generic text-widget kind. Bound checks MUST use this instead of a
 // hard-coded kind: a stale upper bound silently drops upserts (the slot never

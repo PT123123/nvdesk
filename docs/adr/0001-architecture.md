@@ -350,3 +350,123 @@ u32：进程数、线程数、句柄数、CPU‰、内存已用/总量 MB、GPU�
 * 文字 feed 只剩「资源热点」一个标题词，卡片其余部分全是矢量图形。
 * 表头高度 `kStatsH = 94`，卡片高度取 `max(标题行, 表头条)`，表格与曲线
   位置不变。
+
+### v0.8（2026-11-24——桌面格子的半格间距修正）
+
+**真机实测（icon_metrics/icons_probe）：桌面图标实际排在 75×122 网格上
+（x 差 75、y 差 122），而 `LVM_GETITEMSPACING` 的两个候选是 (150,244) 和
+(192,214)——25H2 的标签感知流式布局按"半格"运行，API 不报告这个尺寸。**
+旧代码在两个原始候选里按命中数选网格，选中 (150,244)（只有约半数图标落在
+其格点上），于是 `compute_panels` 排出的槽位比真实图标密度稀疏一倍：面板
+比图标群大、图标被移到离格目标后 Explorer 按 75×122 重新修正落点，玻璃卡
+与图标整体错位——这就是"文件夹格子还有问题"的根因。
+
+**修法**：`icons::spacing_candidates()` 在原始候选之外加入各自的半格
+（(w/2,h/2)，限合理范围 8..=512），`select_grid_from()` 按"命中现有图标
+位置最多"选出真实网格；`snapshot_icons` 与 `tidy_icons` 共用这条选择路径
+（tidy 以前只取 wParam 0 的单候选，同样受害）。
+
+**验证**：修复后同一台机器 `spacing=(75,122)`、`lattice=(61,49)`，与实测
+图标分布完全吻合；真机跑一次完整 `arrange`（94 图标 / 4 卡片）：93 个移动
+被 Explorer **原样接受**（1 个 staging 临时格被拒，最终 unresolved=0），
+随后 `restore_icons` 把 94 个图标逐像素还原（diff=0）。单元测试新增
+`half_cell_candidate_wins_on_the_real_grid`、`panels_follow_the_measured_half_cell_grid`
+（用实测几何断言槽点在格点上、卡片不出屏不重叠）。
+
+**遗留**：`%LOCALAPPDATA%\nvdesk\card-offsets.txt` 里还有一条历史残留
+（`文件夹 1 267`， unsigned 鼠标坐标 bug 时代的越界值）；`parse_offsets`
+已按 ±40 格上限丢弃它，文件本身留档未删。
+
+### v0.9（2026-11-24）——混合 DPI 三屏下的窗口几何错位修复 + 组件交互落地
+
+**现象**：这台开发机是三屏三种 DPI（125% / 200% / 100%，物理虚拟屏 6960x2169）。
+在此机器上： widget input overlay 的 hit-test 区域（USER32 矩形）与视觉区域
+（DWM bounds）相差约 1300px（clock 的 hit 区在 (-2992,63)、显示在 (-422,50)）；
+右键菜单的 DWM bounds 落在屏幕外（y 1849 > 屏幕底），点击盲区才能选中。
+组件区域点击无效、菜单不可见。
+
+**根因**：`engine.manifest` 同时写了 SMI-2005 `<dpiAware>true/pm</dpiAware>` 与
+SMI-2016 `<dpiAwareness>PerMonitorV2</dpiAwareness>` 两个标签。这台机器的 SMI
+解析器丢弃了整个 `windowsSettings` 块 → 进程退化为 DPI_UNAWARE（
+`GetAwarenessFromDpiAwarenessContext` 实测 0，`GetDpiForWindow` 96）；后续改用
+代码兜底 `SetProcessDpiAwarenessContext(PMv2)` 也无效——它只改进程默认上下文，
+**主线程的上下文在进程启动时已固定**，主线程创建的窗口全部 unaware。
+unaware 窗口的坐标被系统按各屏 DPI 虚拟化：USER32 存逻辑值、DWM 按
+窗口所跨屏段的 scale 拼接映射显示，两者在混合 DPI 下必然错开。
+
+**修法**：manifest 只留 2016 标签 `PerMonitorV2,permonitor,fallback`（旧 2005
+标签永久移除并注释原因），保留代码兜底并在失败时打 WARN（正常路径：manifest
+已生效，API 返回 FALSE 属预期）。修复后 PMv2 探针实测引擎窗口与全部 overlay 的
+USER32 矩形 == DWM bounds == 物理坐标（match=True）。
+
+**测量教训**：排查期间两次被探针自身的假象误导——(1) ctypes 调 Windows API
+不设 argtypes 时 RECT 结构体按值传参，GetWindowRect 读回 (0,0,0,0)，必须设
+argtypes + byref；(2) `SetProcessDPIAware`（SYSTEM_AWARE）探针读到的“物理”
+metrics 本身是虚拟化值，跨 DPI 屏的探针必须 `SetProcessDpiAwarenessContext(PMv2)`，
+真实物理布局要用 DwmGetWindowAttribute(DWMWA_EXTENDED_FRAME_BOUNDS) 交叉验证。
+
+**组件交互落地的配套事实**：每组件一个 `nvdesk_widget_input` overlay（
+WS_EX_NOACTIVATE|WS_EX_LAYERED，命中盒 = measure_text 实测文字盒）；
+TrackPopupMenu 前必须 `SetForegroundWindow(owner)`（overlay 是 NOACTIVATE，
+否则菜单开即关，#32768 窗口 rect 恒为 0）；隐藏链路走
+`WM_APP+4 → aura_tray_window → TrayEvent::WidgetHideFromDesktop → set_hcl_section_enabled`
+，实测日历隐藏后 overlay 销毁 + HCL 写回 `enabled = false`；拖拽偏移存引擎 INI
+`[widgets] <name>_offset_x/y`，实测拖拽位移与 INI 写入、重启恢复三者一致。
+
+**截图假象备注**：引擎窗口挂 `WDA_EXCLUDEFROMCAPTURE`（ADR 上文），普通截图
+永远看不到引擎窗口内容（穿透显示下层壁纸），组件文字在真实屏幕上的可见性
+不能靠 BitBlt 判断；调试需 `NVDESK_CAPTURE_VISIBLE=1` 重启引擎。本轮发现：
+即使 CAPTURABLE 模式，DComp surface 内容（文字层）在截图中仍不出现，而
+media surface（壁纸）可见；真机用户从未报告过组件不可见，判定为
+“WDA 截图排除 + DComp surface 对捕获管线不可见”的组合假象，真实可见性
+以待真机人工确认为准。
+
+### v0.10（2026-11-24）——交互增强三件套 + 全屏退让的正面验证
+
+**打开设置直达组件页**：引擎 `launch_settings_ui(kind)` 给 nvdesk-ui 传
+`--widget <ini-key>`，UI 解析后把初始 tab 切到组件页（tab 3「视频」）。
+双击组件与右键菜单「打开设置」都带 kind；plain 打开（托盘/开始菜单）不受影响。
+
+**拖拽边界约束**：`clamp_widget_offset()` 保证拖动后 hit rect 至少保留
+40px 在虚拟屏内（PMv2 物理坐标计算），防止组件被拖到不可达区域。
+
+**悬停玻璃平滑渐变**：alpha 从三档跳变（1/26/40）改为每 overlay 一个 30ms
+WM_TIMER 动画（步进 6/帧，约 150ms 过渡），状态存在 EngineCore 的
+`widget_alpha_now_/_target_[32]`；overlay 创建时初始化并启动定时器。
+
+**验证**：两条均编译通过；因真机当时正在运行全屏游戏（VALORANT），
+`foreground_app_is_fullscreen()` 正确退让——widget overlay 全部隐藏、
+proctop overlay 隐藏、引擎 mount 正常、daemon upsert 推送正常
+（新增的 `widget upsert kind=%u enabled=%d` 日志证实 clock/calendar/network
+均送达引擎）。交互回归脚本 tools/interaction_test.py + tools/hover_test.py
+留待退出全屏后复测。
+
+### v0.11（2026-11-24）——场景体系主题化：每个预设都要能一眼说出是什么
+
+**动机**：用户标准——“动态壁纸要有意义的，不要为了动态而动态；黑洞、风景这些
+是有意义的”。`scenes/` 里堆了 100 个 `ir_thermal_001..100`（同一 moon_ocean 底
+换配色，标题即编号），正是“不知道是干啥”的反例。
+
+**动作**：
+1. 删除全部 100 个 ir_thermal 变体；新增主题场景（black_hole / deep_ocean /
+   sunset_tide / storm_night / dawn（alpine_dawn）/ amber_grove），全部用
+   现有 8 个 scene-cores 组合，不新增 GLSL。
+2. **黑洞升级为专用核心**：验证发现 base=starfield_warp 的调色版主体仍是
+   放射星流（PrintWindow 抓 daemon 渲染窗口确认），黑洞辨识度不足；改写
+   `shaders/scene-cores/black_hole.glsl`（纯程序化）：事件视界暗影 + 光子环 +
+   多普勒增亮吸积盘（差速旋转两层 fbm 近似）+ 引力透镜星场（外推采样）+
+   上拱远景，实测渲染结构清晰。
+3. **nebula_veil 撤回**：与 star_nest 同核心（star_next）近似重复，
+   违反主题标准；alpine_dawn 标题改 “Dawn Sky”（视觉是黎明天空，无山）。
+4. 防丢失锚：`precompiled.rs` 的 `REQUIRED_SCENES` 数组扩到 18 项，
+   config.rs 示例注释同步；build.rs 对重复 preset / 未知 base 依旧 panic。
+
+**验证**：`cargo test -p nvdesk-core` 全绿（bing/rss mock 端口竞争的
+偶发失败隔离重跑即过，与本轮无关）；黑洞核心 PrintWindow 实拍确认
+（视界 + 光子环 + 橙色吸积盘 + 星场）。
+
+**运维教训**：磁盘满（C: 0 free）会让 build.rs 写 spv panic，而 daemon
+拿旧二进制继续跑（shader 预设列表是旧嵌入），故障表现为“配置了新场景却
+fallback 到 image 模式”——先查 `cargo build` 是否真的成功、二进制时间戳
+是否新于场景文件，再查场景名。`target/debug` 曾积累 122.8GB
+（incremental 占 50GB），已清。

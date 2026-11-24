@@ -19,7 +19,7 @@
 
 #![cfg(windows)]
 
-use crate::icons::{snapshot_icons, DesktopIcon, IconMover};
+use crate::icons::{snapshot_icons, IconMover};
 use anyhow::{bail, Context, Result};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -38,7 +38,6 @@ const PANEL_PAD_X: i32 = 10;
 const PANEL_EDGE: i32 = 8; // gap between panel top and the title strip
 const SCREEN_MARGIN: i32 = 24;
 const COLS_PER_PANEL: usize = 3;
-const PANEL_GAP_X: i32 = 18; // unused column gap (layout flows right → left)
 /// Minimum panel width: a single 75-px icon column still needs room for the
 /// title ("文件夹 · 12 项"); below this the chrome looks like a sliver.
 const MIN_PANEL_W: i32 = 168;
@@ -379,7 +378,7 @@ fn compute_panels(
 ) -> Vec<Panel> {
     let (sx, sy) = (snap.spacing.0.max(8), snap.spacing.1.max(8));
     let (lx, ly) = snap.lattice;
-    let (m_left, m_top, m_right, m_bottom) = monitor_client;
+    let (_m_left, m_top, m_right, m_bottom) = monitor_client;
 
     // rightmost lattice column whose CELL fully fits inside the monitor
     let last_col = ((m_right - PANEL_PAD_X - sx - lx).max(0)) / sx;
@@ -641,7 +640,7 @@ fn rect_from_slots(
         min_y = min_y.min(y);
         max_y = max_y.max(y);
     }
-    let mut left = (min_x - PANEL_PAD_X).max(m_left);
+    let left = (min_x - PANEL_PAD_X).max(m_left);
     let right = (max_x + sx + PANEL_PAD_X).min(m_right);
     let top = (min_y - TITLE_H - PANEL_EDGE).max(m_top);
     let bottom = (max_y + sy - 6).min(m_bottom);
@@ -690,23 +689,20 @@ fn widen_panels(panels: &mut [Panel], monitor: (i32, i32, i32, i32)) {
         if r - l >= MIN_PANEL_W {
             continue;
         }
-        let mut grow = MIN_PANEL_W - (r - l);
+        let grow = MIN_PANEL_W - (r - l);
         let (limit_left, limit_right) = horizontal_limits(panels, index);
         let free_right = limit_right.saturating_sub(r).max(0);
         let free_left = l.saturating_sub(limit_left).max(0);
-        let mut take_right = 0;
-        let mut take_left = 0;
-        if free_right >= free_left {
-            take_right = grow.min(free_right);
-            grow -= take_right;
-            take_left = grow.min(free_left);
+        // Grow into the roomier side first; whatever is left spills over.
+        let (take_right, take_left) = if free_right >= free_left {
+            let take_right = grow.min(free_right);
+            (take_right, (grow - take_right).min(free_left))
         } else {
-            take_left = grow.min(free_left);
-            grow -= take_left;
-            take_right = grow.min(free_right);
-        }
+            let take_left = grow.min(free_left);
+            ((grow - take_left).min(free_right), take_left)
+        };
         let mut new_left = (l - take_left).max(m_left);
-        let mut new_right = (r + take_right).min(m_right);
+        let new_right = (r + take_right).min(m_right);
         // Keep the requested width when the monitor edge eats into it.
         if new_right - new_left < MIN_PANEL_W && new_right == m_right && new_left > m_left {
             new_left = (m_right - MIN_PANEL_W).max(m_left);
@@ -1585,7 +1581,8 @@ mod tests {
     }
 
     #[test]
-    fn blocked_slots_are_dropped_and_columns_stay_aligned() {        let s = snap((22, 171), (150, 244), (2560, 1440));
+    fn blocked_slots_are_dropped_and_columns_stay_aligned() {
+        let s = snap((22, 171), (150, 244), (2560, 1440));
         let mut g = groups(&[("文件夹", 12)]);
         g[0].items[0].label = "占用槽".into();
         let mut panels = compute_panels(&g, &s, (0, 0, 2560, 1440), &opts());
@@ -1800,6 +1797,45 @@ mod tests {
                 "title {:?} must number the card",
                 panel.title
             );
+        }
+    }
+
+    /// The real measured geometry on this machine: half-cell spacing 75x122,
+    /// lattice (61,49), primary monitor client rect (3800,85)-(6360,1525).
+    /// Slots must land on the icons' own lattice and cards must stay inside the
+    /// monitor — this is the configuration that was broken when the planner
+    /// used the API's twice-as-sparse 150x244.
+    #[test]
+    fn panels_follow_the_measured_half_cell_grid() {
+        let s = snap((61, 49), (75, 122), (3480, 1084));
+        let g = groups(&[("文件夹", 40), ("文档", 9), ("其他", 6)]);
+        let mut panels = compute_panels(&g, &s, (3800, 85, 6360, 1525), &opts());
+        assert!(panels.len() > 2, "expected several cards");
+        for panel in &mut panels {
+            for &(x, y) in &panel.slots_client {
+                assert_eq!((x - 61) % 75, 0, "slot x off lattice: {x}");
+                assert_eq!((y - 49) % 122, 0, "slot y off lattice: {y}");
+                assert!((3800..6360).contains(&x), "slot outside monitor: {x}");
+            }
+            if let Some(rect) =
+                rect_from_slots(&panel.slots_client, (75, 122), (3800, 85, 6360, 1525))
+            {
+                panel.rect_client = rect;
+            }
+        }
+        widen_panels(&mut panels, (3800, 85, 6360, 1525));
+        for (i, a) in panels.iter().enumerate() {
+            assert!(a.rect_client.0 >= 3800 && a.rect_client.2 <= 6360, "card {i} escapes monitor");
+            for (j, b) in panels.iter().enumerate() {
+                if i == j {
+                    continue;
+                }
+                let overlap = a.rect_client.0 < b.rect_client.2
+                    && b.rect_client.0 < a.rect_client.2
+                    && a.rect_client.1 < b.rect_client.3
+                    && b.rect_client.1 < a.rect_client.3;
+                assert!(!overlap, "cards {i} and {j} overlap");
+            }
         }
     }
 

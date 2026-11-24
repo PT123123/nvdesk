@@ -85,9 +85,53 @@ static DCompTree::ProcTopView load_proctop_view() {
     int table_rows = GetPrivateProfileIntW(L"proctop", L"table_rows", 18, ini.c_str());
     v.table_rows = std::max(0, std::min(table_rows, 80));
     int sort_col = GetPrivateProfileIntW(L"proctop", L"sort", 1, ini.c_str());
-    v.sort_col = sort_col >= 1 && sort_col <= 6 ? sort_col : 1;
+    v.sort_col = sort_col >= 1 && sort_col <= 7 ? sort_col : 1;
     v.sort_dir = GetPrivateProfileIntW(L"proctop", L"sort_dir", 0, ini.c_str()) ? 1 : 0;
     return v;
+}
+
+// engine.ini [widgets] key stem per widget kind — mirrors the upsert mirror
+// writer (NV_WIDGET_UPSERT case in handle_command) so drag offsets land in
+// the same section the daemon-driven keys use.
+static const wchar_t* widget_ini_key(int kind) {
+    switch (kind) {
+        case NV_WIDGET_CLOCK: return L"clock";
+        case NV_WIDGET_LYRICS: return L"lyrics";
+        case NV_WIDGET_TEXT: return L"text";
+        case NV_WIDGET_SYSMON: return L"sysmon";
+        case NV_WIDGET_NOTE: return L"note";
+        case NV_WIDGET_CALENDAR: return L"calendar";
+        case NV_WIDGET_NETWORK: return L"network";
+        case NV_WIDGET_DISK: return L"disk";
+        case NV_WIDGET_UPTIME: return L"uptime";
+        case NV_WIDGET_COUNTDOWN: return L"countdown";
+        case NV_WIDGET_BATTERY: return L"battery";
+        case NV_WIDGET_STOCKS: return L"stocks";
+        case NV_WIDGET_PROCTOP: return L"proctop";
+        case NV_WIDGET_WEATHER: return L"weather";
+        default: return nullptr;  // legacy generic text slot has no section
+    }
+}
+
+// Menu label per widget kind — mirrors DesktopWidget::label() in the tray so
+// the widget menu reads exactly like the desktop right-click menu.
+static const wchar_t* widget_label(int kind) {
+    switch (kind) {
+        case NV_WIDGET_CLOCK: return L"时钟";
+        case NV_WIDGET_LYRICS: return L"歌词";
+        case NV_WIDGET_SYSMON: return L"系统监控";
+        case NV_WIDGET_NOTE: return L"便签";
+        case NV_WIDGET_CALENDAR: return L"日历";
+        case NV_WIDGET_NETWORK: return L"网速";
+        case NV_WIDGET_DISK: return L"磁盘";
+        case NV_WIDGET_UPTIME: return L"运行时长";
+        case NV_WIDGET_COUNTDOWN: return L"倒计时";
+        case NV_WIDGET_BATTERY: return L"电量";
+        case NV_WIDGET_STOCKS: return L"股票行情";
+        case NV_WIDGET_PROCTOP: return L"资源热点";
+        case NV_WIDGET_WEATHER: return L"天气";
+        default: return nullptr;
+    }
 }
 
 static const wchar_t* kEngineMutex = L"Local\\nvdesk-engine";
@@ -96,8 +140,23 @@ static const wchar_t* kWindowClass = L"nvdesk_engine_window";
 // Invisible input overlay positioned over the proctop card: the wallpaper band
 // itself is WS_EX_TRANSPARENT, so it can never receive a click.
 static const wchar_t* kInputClass = L"nvdesk_proctop_input";
+// Per-widget input overlays (clock / lyrics / text slots): one invisible
+// window parked on each widget's hit rect so the widget can be hovered,
+// dragged, double-clicked and right-clicked.
+static const wchar_t* kWidgetInputClass = L"nvdesk_widget_input";
 static const UINT kMsgCmd = WM_APP + 3;  // pipe cmd marshalled to the main thread
 static const UINT kMsgLayerDirty = WM_APP + 4;  // shell foreground/minimize changed
+static const UINT kMsgOverlaysDirty = WM_APP + 5;  // render thread: widget hit rects changed
+// Engine → tray (aura_tray_window): the user picked「隐藏」in a widget's own
+// right-click menu; wParam = NvWidgetKind. Mirrors WM_NVDESK_WIDGET_HIDE in
+// crates/nvdesk-core/src/tray/windows.rs.
+static const UINT kTrayWidgetHideMsg = WM_APP + 4;
+// Widget context menu ids (engine-local; the proctop card menu uses 31xx).
+enum {
+    kMenuWidgetHide = 3201,
+    kMenuWidgetReset = 3202,
+    kMenuWidgetSettings = 3203,
+};
 static UINT g_msgTaskbarCreated = 0;
 
 enum MediaMode { MEDIA_NONE = 0, MEDIA_VIDEO, MEDIA_IMAGE, MEDIA_DEMO };
@@ -227,6 +286,16 @@ struct EngineCore {
 
     // set by the command queue when a widget must repaint immediately
     bool clock_dirty = false;
+
+    // Widget interaction: the render thread flips overlays_dirty after any
+    // widget repaint (the main thread then re-parks the input overlays), and
+    // drag_active lets the idle loop spin at 10ms while a drag is in flight.
+    std::atomic<bool> overlays_dirty{false};
+    std::atomic<int> drag_active{0};
+
+    // Hover-glass alpha animation state (indexed by widget kind).
+    int widget_alpha_now_[32] = {};
+    int widget_alpha_target_[32] = {};
 
     static int text_slot_index(uint32_t kind) {
         if (kind < NV_WIDGET_TEXT || kind > NV_WIDGET_LAST_GENERIC) kind = NV_WIDGET_TEXT;
@@ -418,6 +487,29 @@ public:
             SetWindowLongPtrW(input_, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
             ShowWindow(input_, SW_HIDE);
         }
+        // Class for the per-widget input overlays; the windows themselves are
+        // created on demand by sync_widget_overlays().
+        WNDCLASSEXW wic{sizeof(wic)};
+        wic.lpfnWndProc = widget_input_proc;
+        wic.hInstance = hinstance_;
+        wic.lpszClassName = kWidgetInputClass;
+        wic.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wic.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
+        RegisterClassExW(&wic);
+        // Restore the drag offsets a previous session persisted.
+        for (int kind = 0; kind <= NV_WIDGET_LAST_GENERIC; ++kind) {
+            const wchar_t* k = widget_ini_key(kind);
+            if (!k) continue;
+            wchar_t key[64];
+            swprintf_s(key, L"%s_offset_x", k);
+            const int x = GetPrivateProfileIntW(L"widgets", key, 0, config_.ini_path().c_str());
+            swprintf_s(key, L"%s_offset_y", k);
+            const int y = GetPrivateProfileIntW(L"widgets", key, 0, config_.ini_path().c_str());
+            if (x || y) {
+                tree_.set_widget_offset(kind, x, y);
+                NV_LOG_INFO(L"widget %s drag offset %d,%d", k, x, y);
+            }
+        }
         InitializeCriticalSection(&core_.q_lock);
 
         exit_watch_ = CreateEventW(nullptr, TRUE, FALSE, kExitEvent);
@@ -569,7 +661,7 @@ public:
                     const wchar_t* keys[NVDESK_TEXT_SLOT_COUNT] = {
                         L"text", L"sysmon", L"note", L"calendar", L"network",
                         L"disk", L"uptime", L"countdown", L"battery", L"stocks",
-                        L"proctop"};
+                        L"proctop", L"weather"};
                     static_assert(sizeof(keys) / sizeof(keys[0]) == NVDESK_TEXT_SLOT_COUNT,
                                   "widget INI keys must cover every text slot");
                     const int slot = EngineCore::text_slot_index(cmd.a[0]);
@@ -667,6 +759,7 @@ public:
         } else {
             mount_now();
         }
+        sync_widget_overlays();
     }
 
     void mount_now() {
@@ -712,7 +805,19 @@ public:
             case WM_RBUTTONUP: {
                 POINT pt{int(short(LOWORD(lp))), int(short(HIWORD(lp)))};
                 auto* e = reinterpret_cast<Engine*>(GetWindowLongPtrW(h, GWLP_USERDATA));
-                if (e) e->on_proctop_menu(pt);
+                if (!e) return 0;
+                if (e->proctop_hit_row(pt) >= 0) {
+                    e->on_proctop_menu(pt);
+                } else {
+                    // Card padding: the widget menu (hide / open settings),
+                    // same as every other desktop widget.
+                    e->on_widget_menu(NV_WIDGET_PROCTOP, h, pt);
+                }
+                return 0;
+            }
+            case WM_LBUTTONDBLCLK: {
+                auto* e = reinterpret_cast<Engine*>(GetWindowLongPtrW(h, GWLP_USERDATA));
+                if (e) e->launch_settings_ui(NV_WIDGET_PROCTOP);
                 return 0;
             }
             case WM_MOUSEWHEEL: {
@@ -869,6 +974,9 @@ public:
         AppendMenuW(menu, MF_STRING, kMenuCopyPid, L"复制 PID\tCopy PID");
         POINT screen{client.x, client.y};
         ClientToScreen(input_, &screen);
+        // TrackPopupMenu silently closes unless the owner is the foreground
+        // window; the proctop overlay is WS_EX_NOACTIVATE, so force it.
+        SetForegroundWindow(input_);
         const UINT cmd = TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD,
                                         screen.x, screen.y, 0, input_, nullptr);
         DestroyMenu(menu);
@@ -932,6 +1040,327 @@ public:
         CloseClipboard();
     }
 
+    // --- widget input overlays ----------------------------------------------
+    // The clock / lyrics / text-slot widgets are painted by the engine band,
+    // which is WS_EX_TRANSPARENT and can never receive a click. Each visible
+    // widget gets an invisible overlay window parked exactly on its hit rect
+    // (same trick as the proctop card): hover gives a soft glass tint and a
+    // hand cursor, drag moves the widget (offset persisted in engine.ini),
+    // double-click opens the settings window, right-click opens the widget
+    // menu. One overlay per widget, created and parked on demand.
+    static LRESULT CALLBACK widget_input_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+        auto* e = reinterpret_cast<Engine*>(GetWindowLongPtrW(h, GWLP_USERDATA));
+        switch (msg) {
+            case WM_MOUSEMOVE:
+                if (e) {
+                    e->on_widget_drag_move(h);
+                    e->on_widget_hover(h);
+                }
+                return 0;
+            case WM_MOUSELEAVE:
+                if (e) e->on_widget_hover_leave(h);
+                return 0;
+            case WM_LBUTTONDOWN:
+                if (e) e->on_widget_drag_begin(h);
+                return 0;
+            case WM_LBUTTONUP:
+                if (e) e->on_widget_drag_end(h);
+                return 0;
+            case WM_CAPTURECHANGED:
+                // Something stole the capture mid-drag: end it cleanly so
+                // the idle-loop speed and the tint do not stick.
+                if (e && e->widget_dragging_) {
+                    e->widget_dragging_ = false;
+                    e->core_.drag_active.store(0, std::memory_order_relaxed);
+                    e->persist_widget_offset(e->widget_drag_kind_);
+                    e->widget_drag_kind_ = -1;
+                    SetLayeredWindowAttributes(h, 0, 1, LWA_ALPHA);
+                }
+                return 0;
+            case WM_LBUTTONDBLCLK:
+                if (e) e->launch_settings_ui(e->widget_kind_of(h));
+                return 0;
+            case WM_RBUTTONUP: {
+                POINT pt{int(short(LOWORD(lp))), int(short(HIWORD(lp)))};
+                if (e) e->on_widget_menu(e->widget_kind_of(h), h, pt);
+                return 0;
+            }
+            case WM_SETCURSOR:
+                SetCursor(LoadCursorW(nullptr, IDC_HAND));
+                return TRUE;
+            case WM_MOUSEACTIVATE:
+                return MA_NOACTIVATE;
+            case WM_NCHITTEST:
+                return HTCLIENT;
+            case WM_TIMER:
+                if (wp == 1 && e) e->animate_widget_alpha(h);
+                return 0;
+            case WM_NCDESTROY:
+                RemovePropW(h, L"nv_kind");
+                break;
+        }
+        return DefWindowProcW(h, msg, wp, lp);
+    }
+
+    static int widget_kind_of(HWND h) {
+        return int(intptr_t(GetPropW(h, L"nv_kind")));
+    }
+
+    /// Uniform tint: the overlay is a black layered window at alpha 1/255
+    /// (invisible but hit-testable everywhere, like the proctop overlay);
+    /// hover/drag raise the alpha for a glass highlight over the widget.
+    /// The transition itself is animated by a per-overlay WM_TIMER so the
+    /// glass fades in instead of popping between the three levels.
+    void set_widget_alpha(HWND h, bool hover) {
+        const int kind = widget_kind_of(h);
+        const bool dragging = widget_dragging_ && widget_drag_kind_ == kind;
+        core_.widget_alpha_target_[kind] = dragging ? 40 : (hover ? 26 : 1);
+    }
+
+    /// Step the overlay's alpha toward its target (called from WM_TIMER).
+    void animate_widget_alpha(HWND h) {
+        const int kind = widget_kind_of(h);
+        if (kind < 0 || kind >= 32) return;
+        int& now = core_.widget_alpha_now_[kind];
+        const int target = core_.widget_alpha_target_[kind];
+        if (now == target) return;
+        const int step = 6;
+        now += (target > now) ? std::min(step, target - now)
+                              : -std::min(step, now - target);
+        SetLayeredWindowAttributes(h, 0, now, LWA_ALPHA);
+    }
+
+    void on_widget_hover(HWND h) {
+        const int kind = widget_kind_of(h);
+        if (widget_hover_kind_ != kind) {
+            if (widget_hover_kind_ >= 0 && widget_input_[widget_hover_kind_]) {
+                set_widget_alpha(widget_input_[widget_hover_kind_], false);
+            }
+            widget_hover_kind_ = kind;
+        }
+        set_widget_alpha(h, true);
+        TRACKMOUSEEVENT tme{sizeof(TRACKMOUSEEVENT), TME_LEAVE, h, 0};
+        TrackMouseEvent(&tme);
+    }
+
+    void on_widget_hover_leave(HWND h) {
+        set_widget_alpha(h, false);
+        if (widget_kind_of(h) == widget_hover_kind_) widget_hover_kind_ = -1;
+    }
+
+    void on_widget_drag_begin(HWND h) {
+        if (widget_dragging_) return;
+        widget_dragging_ = true;
+        widget_drag_kind_ = widget_kind_of(h);
+        GetCursorPos(&widget_drag_origin_);
+        tree_.widget_offset(widget_drag_kind_, &widget_drag_start_x_, &widget_drag_start_y_);
+        core_.drag_active.store(1, std::memory_order_relaxed);
+        SetCapture(h);
+        set_widget_alpha(h, true);
+    }
+
+    void on_widget_drag_move(HWND h) {
+        if (!widget_dragging_ || widget_kind_of(h) != widget_drag_kind_) return;
+        POINT now{};
+        if (!GetCursorPos(&now)) return;
+        int dx = widget_drag_start_x_ + (now.x - widget_drag_origin_.x);
+        int dy = widget_drag_start_y_ + (now.y - widget_drag_origin_.y);
+        clamp_widget_offset(widget_drag_kind_, dx, dy);
+        tree_.set_widget_offset(widget_drag_kind_, dx, dy);
+        mark_widget_dirty(widget_drag_kind_);
+        set_widget_alpha(h, true);
+    }
+
+    /// Keep the dragged widget at least partially on the virtual screen: an
+    /// offset that pushes the whole hit rect off-screen makes the widget (and
+    /// its input overlay) unrecoverable without hand-editing the INI.
+    void clamp_widget_offset(int kind, int& dx, int& dy) {
+        RECT r{};
+        if (!window_ || !tree_.widget_hit_rect(kind, &r)) return;
+        POINT org{};  // window-local (0,0) → physical screen
+        ClientToScreen(window_, &org);
+        const int left = r.left + org.x, top = r.top + org.y;
+        const int width = r.right - r.left, height = r.bottom - r.top;
+        const int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        const int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        const int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        const int vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        const int margin = 40;  // keep this much of the widget visible
+        dx = std::clamp(dx, vx + margin - (left + width), vx + vw - margin - left);
+        dy = std::clamp(dy, vy + margin - (top + height), vy + vh - margin - top);
+    }
+
+    void on_widget_drag_end(HWND h) {
+        if (!widget_dragging_) return;
+        widget_dragging_ = false;
+        core_.drag_active.store(0, std::memory_order_relaxed);
+        if (GetCapture() == h) ReleaseCapture();
+        persist_widget_offset(widget_drag_kind_);
+        widget_drag_kind_ = -1;
+        set_widget_alpha(h, true);
+    }
+
+    /// Force the dragged widget to repaint at its new offset.
+    void mark_widget_dirty(int kind) {
+        if (kind == NV_WIDGET_CLOCK) {
+            core_.clock_dirty = true;
+        } else if (kind == NV_WIDGET_LYRICS) {
+            core_.lyric_fade_bucket = -1;  // repaint on the next loop pass
+        } else if (kind >= NV_WIDGET_TEXT && kind <= NV_WIDGET_LAST_GENERIC) {
+            core_.text_slot[EngineCore::text_slot_index(kind)].dirty = true;
+        }
+    }
+
+    /// Persist the drag offset in engine.ini [widgets] (<kind>_offset_x/y),
+    /// the same keys the NV_WIDGET_UPSERT mirror writer uses.
+    void persist_widget_offset(int kind) {
+        const wchar_t* k = widget_ini_key(kind);
+        if (!k) return;
+        int dx = 0, dy = 0;
+        tree_.widget_offset(kind, &dx, &dy);
+        wchar_t key[64], buf[32];
+        swprintf_s(key, L"%s_offset_x", k);
+        swprintf_s(buf, L"%d", dx);
+        WritePrivateProfileStringW(L"widgets", key, buf, config_.ini_path().c_str());
+        swprintf_s(key, L"%s_offset_y", k);
+        swprintf_s(buf, L"%d", dy);
+        WritePrivateProfileStringW(L"widgets", key, buf, config_.ini_path().c_str());
+        NV_LOG_INFO(L"widget %s drag offset persisted %d,%d", k, dx, dy);
+    }
+
+    /// The widget's own right-click menu: hide / reset position / open
+    /// settings. `owner` is the overlay window the click landed on.
+    void on_widget_menu(int kind, HWND owner, POINT client) {
+        HMENU menu = CreatePopupMenu();
+        if (!menu) return;
+        const wchar_t* label = widget_label(kind);
+        wchar_t item[64];
+        if (label) {
+            swprintf_s(item, L"隐藏「%s」", label);
+            AppendMenuW(menu, MF_STRING, kMenuWidgetHide, item);
+        }
+        int dx = 0, dy = 0;
+        tree_.widget_offset(kind, &dx, &dy);
+        AppendMenuW(menu, MF_STRING | ((dx || dy) ? 0 : MF_GRAYED), kMenuWidgetReset,
+                    L"重置位置");
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING, kMenuWidgetSettings, L"打开设置");
+        POINT screen{client.x, client.y};
+        ClientToScreen(owner, &screen);
+        // Same foreground rule as the proctop menu above: without it the
+        // popup closes the moment it opens, since overlays never activate.
+        SetForegroundWindow(owner);
+        const UINT cmd = TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD,
+                                        screen.x, screen.y, 0, owner, nullptr);
+        DestroyMenu(menu);
+        PostMessageW(owner, WM_NULL, 0, 0);
+        switch (cmd) {
+            case kMenuWidgetHide:
+                hide_widget(kind);
+                break;
+            case kMenuWidgetReset:
+                tree_.set_widget_offset(kind, 0, 0);
+                mark_widget_dirty(kind);
+                persist_widget_offset(kind);
+                break;
+            case kMenuWidgetSettings:
+                launch_settings_ui(kind);
+                break;
+            default:
+                break;
+        }
+    }
+
+    /// Hide one widget from its own menu. The queue clears it on the render
+    /// thread (the same path a daemon upsert takes); the tray message makes
+    /// the daemon rewrite the widget's config section so the hide survives
+    /// restarts — a local clear alone would be undone by the daemon's next
+    /// periodic upsert (every 30 ticks).
+    void hide_widget(int kind) {
+        if (kind < NV_WIDGET_CLOCK || kind > NV_WIDGET_LAST_GENERIC) return;
+        NvCmd up{};
+        up.ver = NVDESK_ABI_VERSION;
+        up.type = NV_WIDGET_UPSERT;
+        up.a[0] = kind;
+        up.a[1] = 0;  // disable
+        push(up);
+        HWND tray = FindWindowW(L"aura_tray_window", nullptr);
+        if (tray) {
+            PostMessageW(tray, kTrayWidgetHideMsg, (WPARAM)kind, 0);
+        } else {
+            NV_LOG_WARN(L"tray window not found; widget %d hide not persisted", kind);
+        }
+    }
+
+    /// Open the settings window: nvdesk-ui.exe sits next to the engine in
+    /// every layout (dev build dir and deployed workshop dir alike). When the
+    /// open came from a widget (double-click / context menu), pass its key so
+    /// the UI opens straight onto the desktop-widget page.
+    void launch_settings_ui(int widget_kind = -1) {
+        wchar_t exe[MAX_PATH]{};
+        GetModuleFileNameW(nullptr, exe, MAX_PATH);
+        std::wstring dir(exe);
+        const size_t slash = dir.find_last_of(L"\\/");
+        if (slash == std::wstring::npos) return;
+        std::wstring ui = dir.substr(0, slash + 1) + L"nvdesk-ui.exe";
+        if (GetFileAttributesW(ui.c_str()) == INVALID_FILE_ATTRIBUTES) {
+            NV_LOG_WARN(L"settings UI not found next to the engine: %s", ui.c_str());
+            return;
+        }
+        std::wstring params;
+        if (widget_kind >= 0) {
+            if (const wchar_t* key = widget_ini_key(widget_kind)) {
+                params = std::wstring(L"--widget ") + key;
+            }
+        }
+        // The UI shows itself to the user; the engine must not wait on it.
+        ShellExecuteW(nullptr, L"open", ui.c_str(), params.c_str(), nullptr, SW_SHOWNORMAL);
+    }
+
+    /// Create / destroy / park the per-widget input overlays. Main thread:
+    /// from the render thread's kMsgOverlaysDirty (after any widget repaint
+    /// changed a hit rect), from set_hidden, and from the 250ms layer tick as
+    /// a safety net. The proctop card keeps its dedicated overlay.
+    void sync_widget_overlays() {
+        if (!window_) return;
+        const bool visible = !hidden_ && IsWindowVisible(window_) &&
+                             !foreground_app_is_fullscreen();
+        for (int kind = 0; kind <= NV_WIDGET_LAST_GENERIC; ++kind) {
+            if (kind == NV_WIDGET_PROCTOP) continue;
+            sync_one_widget_overlay(kind, visible);
+        }
+    }
+
+    void sync_one_widget_overlay(int kind, bool visible) {
+        RECT r{};
+        const bool show = visible && tree_.widget_hit_rect(kind, &r);
+        HWND& h = widget_input_[kind];
+        if (!show) {
+            if (h) {
+                DestroyWindow(h);
+                h = nullptr;
+                if (widget_hover_kind_ == kind) widget_hover_kind_ = -1;
+            }
+            return;
+        }
+        if (!h) {
+            h = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
+                                kWidgetInputClass, L"", WS_POPUP, 0, 0, 10, 10, nullptr,
+                                nullptr, hinstance_, nullptr);
+            if (!h) return;
+            SetLayeredWindowAttributes(h, 0, 1, LWA_ALPHA);
+            SetWindowLongPtrW(h, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
+            SetPropW(h, L"nv_kind", reinterpret_cast<HANDLE>(static_cast<intptr_t>(kind)));
+            core_.widget_alpha_now_[kind] = 1;
+            core_.widget_alpha_target_[kind] = 1;
+            SetTimer(h, 1, 30, nullptr);  // hover-glass fade animation tick
+        }
+        POINT tl{r.left, r.top};
+        ClientToScreen(window_, &tl);
+        SetWindowPos(h, window_, tl.x, tl.y, r.right - r.left, r.bottom - r.top,
+                     SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    }
+
     /// Park the invisible input overlay exactly on the card, or hide it while
     /// the wallpaper is invisible / a fullscreen game owns the foreground.
     void sync_input_window() {
@@ -955,6 +1384,7 @@ public:
     /// Show-desktop band tick (250ms): see the LayerScan comment above.
     void on_layer_tick() {
         sync_input_window();
+        sync_widget_overlays();
         if (!window_ || hidden_ || host_.topology() != NV_TOPOLOGY_LAYERED) return;
         // A fullscreen game (borderless) must never have our window above it:
         // a topmost wallpaper layer makes Windows show the system cursor over
@@ -1071,18 +1501,33 @@ private:
                 media_.set_volume(float(cmd.a[0]));
                 return;
             case NV_WIDGET_UPSERT:
+                NV_LOG_INFO(L"widget upsert kind=%u enabled=%d monitor=%d",
+                            cmd.a[0], cmd.a[1], (int)cmd.monitor);
                 if (cmd.a[0] == NV_WIDGET_CLOCK) {
                     core_.clock_enabled = cmd.a[1] != 0;
                     core_.clock_align = cmd.a[2];
                     core_.clock_scale = cmd.rgba ? (int)cmd.rgba : 1000;
                     core_.clock_monitor = (int)cmd.monitor;
                     core_.clock_dirty = true;  // re-anchor now
+                    if (!core_.clock_enabled) {
+                        // Blank the layer now: the loop only repaints enabled
+                        // widgets, so skipping this left the last HH:MM on
+                        // screen forever after a disable.
+                        tree_.clear_clock();
+                        tree_.commit();
+                        core_.overlays_dirty = true;
+                    }
                 } else if (cmd.a[0] == NV_WIDGET_LYRICS) {
                     core_.lyrics_enabled = cmd.a[1] != 0;
                     core_.lyrics_align = cmd.a[2];
                     core_.lyrics_scale = cmd.rgba ? (int)cmd.rgba : 1000;
                     core_.lyrics_monitor = (int)cmd.monitor;
                     core_.lyric_fade_bucket = -1;
+                    if (!core_.lyrics_enabled) {
+                        tree_.clear_lyrics();
+                        tree_.commit();
+                        core_.overlays_dirty = true;
+                    }
                 } else if (cmd.a[0] >= NV_WIDGET_TEXT && cmd.a[0] <= NV_WIDGET_LAST_GENERIC) {
                     auto& slot = core_.text_slot[EngineCore::text_slot_index(cmd.a[0])];
                     slot.enabled = cmd.a[1] != 0;
@@ -1094,6 +1539,7 @@ private:
                         slot.content.clear();
                         tree_.clear_text_widget(EngineCore::text_slot_index(cmd.a[0]));
                         tree_.commit();
+                        core_.overlays_dirty = true;
                     }
                 }
                 return;
@@ -1105,8 +1551,9 @@ private:
                 return;
             }
             case NV_GRAPH_FEED: {
-                // a[0] = series (0 CPU, 1 MEM, 2 GPU, 3 DSK), a[1] = point
-                // count, a[2] = severity; path[] = 0..1000 heights.
+                // a[0] = series (0 CPU, 1 MEM, 2 GPU, 3 DSK, 4 VRAM), a[1] =
+                // point count, a[2] = severity, a[3] = current absolute value
+                // (series 4: dedicated MB); path[] = 0..1000 heights.
                 int count = cmd.a[1];
                 if (count < 0) count = 0;
                 if (count > 256) count = 256;
@@ -1115,7 +1562,7 @@ private:
                     uint32_t v = cmd.path[i] > 1000 ? 1000u : cmd.path[i];
                     pts[i] = float(v) / 1000.f;
                 }
-                tree_.set_proctop_graph(cmd.a[0], pts, count, cmd.a[2]);
+                tree_.set_proctop_graph(cmd.a[0], pts, count, cmd.a[2], float(cmd.a[3]));
                 // The chart history grows every tick even when the rounded
                 // table text is unchanged, so repaint the card explicitly.
                 core_.text_slot[EngineCore::text_slot_index(NV_WIDGET_PROCTOP)].dirty = true;
@@ -1131,26 +1578,50 @@ private:
                 for (int i = 0; i < 2048 && cmd.path[i]; ++i) {
                     payload.push_back(wchar_t(cmd.path[i]));
                 }
-                // path = "name\tpid\timage_path" (ABI v10). Older daemons sent
-                // the bare name, so a missing tab is not an error.
+                // path = "name\tpid\timage_path\tgpu_permille\tgpu_dedicated_kb"
+                // (ABI v11). Older daemons sent fewer tabs, so every missing
+                // field is not an error; gpu fields use 0xFFFF = unavailable.
                 std::wstring name = payload;
                 std::wstring image_path;
                 int pid = 0;
+                float gpu_pct = -1.f;
+                float gpu_dedicated_mb = -1.f;
                 const size_t tab1 = payload.find(L'\t');
                 if (tab1 != std::wstring::npos) {
                     name = payload.substr(0, tab1);
                     const size_t tab2 = payload.find(L'\t', tab1 + 1);
-                    if (tab2 == std::wstring::npos) {
-                        pid = _wtoi(payload.c_str() + tab1 + 1);
-                    } else {
+                    if (tab2 != std::wstring::npos) {
                         pid = _wtoi(payload.substr(tab1 + 1, tab2 - tab1 - 1).c_str());
-                        image_path = payload.substr(tab2 + 1);
+                        const size_t tab3 = payload.find(L'\t', tab2 + 1);
+                        if (tab3 != std::wstring::npos) {
+                            image_path = payload.substr(tab2 + 1, tab3 - tab2 - 1);
+                            const size_t tab4 = payload.find(L'\t', tab3 + 1);
+                            if (tab4 != std::wstring::npos) {
+                                const int gpu_permille =
+                                    _wtoi(payload.substr(tab3 + 1, tab4 - tab3 - 1).c_str());
+                                const int gpu_kb =
+                                    _wtoi(payload.c_str() + tab4 + 1);
+                                if (gpu_permille >= 0 && gpu_permille != 0xffff) {
+                                    gpu_pct = float(gpu_permille) / 10.f;
+                                }
+                                if (gpu_kb >= 0 && gpu_kb != 0xffff) {
+                                    gpu_dedicated_mb = float(gpu_kb) / 1024.f;
+                                }
+                            } else {
+                                image_path = payload.substr(tab3 + 1);
+                            }
+                        } else {
+                            image_path = payload.substr(tab2 + 1);
+                        }
+                    } else {
+                        pid = _wtoi(payload.c_str() + tab1 + 1);
                     }
                 }
                 tree_.set_proctop_row_full(index, count, name.c_str(), pid, image_path.c_str(),
                                           category, hot, float(cmd.a[2]) / 10.f, float(cmd.a[3]),
                                           float(cmd.rgba), float(cmd.reserved) / 10.f,
-                                          (int)cmd.monitor, (int)cmd.flags);
+                                          (int)cmd.monitor, (int)cmd.flags,
+                                          gpu_pct, gpu_dedicated_mb);
                 core_.text_slot[EngineCore::text_slot_index(NV_WIDGET_PROCTOP)].dirty = true;
                 return;
             }
@@ -1591,7 +2062,9 @@ private:
                 }
                 Sleep(15);
             } else {
-                Sleep(250);
+                // Idle: no media surface to drive. While a widget drag is in
+                // flight, spin at 10ms so the widget follows the cursor.
+                Sleep(core_.drag_active.load(std::memory_order_relaxed) ? 10 : 250);
             }
 
             // --- widgets (redrawn only when their content changed) --------
@@ -1606,6 +2079,7 @@ private:
                 RECT anchor = anchor_for(core_.clock_monitor);
                 tree_.draw_clock(buf, core_.clock_align, core_.clock_scale / 1000.0, &anchor);
                 tree_.commit();
+                core_.overlays_dirty = true;
             }
             if (core_.lyrics_enabled && !core_.lyric_current.empty()) {
                 ULONGLONG dt = GetTickCount64() - core_.lyric_feed_time;
@@ -1624,6 +2098,7 @@ private:
                                               core_.lyrics_scale / 1000.0, &anchor);
                     }
                     tree_.commit();
+                    core_.overlays_dirty = true;
                 }
             }
             for (int i = 0; i < EngineCore::TEXT_SLOT_COUNT; ++i) {
@@ -1642,7 +2117,13 @@ private:
                                                slot.scale / 1000.0, &anchor);
                     }
                     tree_.commit();
+                    core_.overlays_dirty = true;
                 }
+            }
+            // The input overlays follow the hit rects: re-park them once per
+            // loop iteration when any widget repainted (draw or clear).
+            if (core_.overlays_dirty.exchange(false)) {
+                PostMessageW(window_, kMsgOverlaysDirty, 0, 0);
             }
             if (core_.boxes_dirty) {
                 core_.boxes_dirty = false;
@@ -1778,6 +2259,9 @@ private:
             case kMsgLayerDirty:
                 e.on_layer_tick();
                 return 0;
+            case kMsgOverlaysDirty:
+                e.sync_widget_overlays();
+                return 0;
             case kMsgCmd:
                 if (auto* cmd = reinterpret_cast<NvCmd*>(lp)) {
                     e.handle_command(*cmd);
@@ -1818,6 +2302,13 @@ private:
 
     HWND window_ = nullptr;
     HWND input_ = nullptr;   // invisible click target over the proctop card
+    HWND widget_input_[NV_WIDGET_LAST_GENERIC + 1] = {};  // per-widget overlays
+    bool widget_dragging_ = false;      // main thread only
+    int widget_drag_kind_ = -1;         // kind being dragged
+    int widget_hover_kind_ = -1;        // kind under the pointer
+    POINT widget_drag_origin_{};        // cursor position when the drag started
+    int widget_drag_start_x_ = 0;       // widget offset when the drag started
+    int widget_drag_start_y_ = 0;
     HINSTANCE hinstance_ = GetModuleHandleW(nullptr);
     HANDLE mutex_ = nullptr;
     HANDLE render_thread_ = nullptr;
@@ -1864,6 +2355,25 @@ private:
 // ---------------------------------------------------------------------------
 
 int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int) {
+    // The engine covers a multi-monitor desktop whose monitors can have
+    // different DPI scales. Without awareness, Windows hands us virtualized
+    // coordinates: hit-testing then uses the raw USER32 rect while DWM
+    // renders the surfaces scaled elsewhere, so widget overlays, popups and
+    // the wallpaper itself all drift apart on mixed-DPI machines. v2 context
+    // keeps every coordinate physical and per-monitor correct.
+    if (HMODULE user32 = GetModuleHandleW(L"user32.dll")) {
+        using SetCtxFn = BOOL(WINAPI*)(DPI_AWARENESS_CONTEXT);
+        if (auto set_ctx = reinterpret_cast<SetCtxFn>(
+                GetProcAddress(user32, "SetProcessDpiAwarenessContext"))) {
+            if (!set_ctx(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)) {
+                // Fails only when the embedded manifest already set the
+                // context — which is the expected path. Anything else means
+                // we still run DPI-virtualized; say so loudly.
+                NV_LOG_WARN(L"SetProcessDpiAwarenessContext(PMv2) failed win32=%lu",
+                            GetLastError());
+            }
+        }
+    }
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(cmdline, &argc);
     bool demo = false;

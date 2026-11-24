@@ -19,8 +19,9 @@ use tracing::{debug, info, warn};
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{CreateFileW, OPEN_EXISTING};
 use windows_sys::Win32::System::Threading::{
-    CreateProcessW, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, STARTUPINFOW, STARTF_USESHOWWINDOW,
-    CREATE_NO_WINDOW,
+    CreateProcessW, OpenProcess, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION,
+    PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, STARTUPINFOW, STARTF_USESHOWWINDOW,
+    TerminateProcess, WaitForSingleObject, CREATE_NO_WINDOW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
@@ -207,15 +208,60 @@ impl EngineClient {
             .ok_or_else(|| anyhow!("stats reply missing"))
     }
 
-    /// Ask the engine to exit gracefully; the engine's single-instance mutex
-    /// frees itself either way, so a hard kill is never required.
+    /// Ask the engine to exit gracefully, then verify it actually did.
+    ///
+    /// The engine normally frees itself on `NV_EXIT`; the single-instance
+    /// mutex frees either way. But a live takeover showed the graceful
+    /// message can be missed, leaving the engine running as an orphan that
+    /// still owns the desktop layers and the pipe — so wait a moment and
+    /// hard-kill a child that ignores the request. Engines this process did
+    /// not spawn (adopted over the pipe) are left alone: they belong to
+    /// someone else's lifecycle.
     pub fn shutdown(&mut self) {
         let exit = NvCmd::new(NV_EXIT);
         if let Err(error) = self.write_through(&exit, false) {
             warn!(error = %error, "NV_EXIT failed (engine already gone?)");
         }
         self.pipe = None;
-        self.child_pid = None;
+        if let Some(pid) = self.child_pid.take() {
+            if !wait_for_process_exit(pid, ENGINE_EXIT_GRACE) {
+                warn!(pid, "engine ignored NV_EXIT; killing it so it cannot orphan");
+                kill_process(pid);
+            }
+        }
+    }
+}
+
+/// How long a child engine gets to honor `NV_EXIT` before being killed.
+const ENGINE_EXIT_GRACE: Duration = Duration::from_secs(3);
+/// WaitForSingleObject success (WAIT_OBJECT_0 in the SDK headers).
+const WAIT_OBJECT_0: u32 = 0;
+
+/// Poll-free wait for `pid` to exit; false when it is still running after
+/// `timeout`. A process that cannot be opened counts as gone — it already
+/// exited (or the account cannot see it, which means it is not ours to kill).
+fn wait_for_process_exit(pid: u32, timeout: Duration) -> bool {
+    unsafe {
+        let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if handle.is_null() {
+            return true;
+        }
+        let waited = WaitForSingleObject(handle, timeout.as_millis() as u32);
+        CloseHandle(handle);
+        waited == WAIT_OBJECT_0
+    }
+}
+
+fn kill_process(pid: u32) {
+    unsafe {
+        let handle = OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, 0, pid);
+        if handle.is_null() {
+            warn!(pid, "could not open the engine for termination");
+            return;
+        }
+        TerminateProcess(handle, 0);
+        WaitForSingleObject(handle, 2000);
+        CloseHandle(handle);
     }
 }
 

@@ -12,15 +12,13 @@
 //! blocks the daemon's main loop.
 
 use nvdesk_core::config::{NvdeskConfig, VideoSourceConfig};
-use nvdesk_core::sources::video::{
-    build_video_sources, resolve_video_path, VideoCandidate, VideoSource,
-};
+use nvdesk_core::sources::video::{build_video_sources, resolve_video_path, VideoCandidate};
 use nvdesk_core::cache::CacheManager;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tracing::{info, warn};
+use tracing::warn;
 
 /// What the playlist wants the engine to play right now.
 #[derive(Debug, Clone, PartialEq, Eq)]

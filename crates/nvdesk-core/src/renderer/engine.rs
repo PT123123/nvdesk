@@ -17,6 +17,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::sync::oneshot;
 use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::System::SystemInformation::GetTickCount;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
 use winit::event::WindowEvent;
@@ -235,6 +237,9 @@ struct RendererApp {
     geometry_poll_interval: Duration,
     last_desktop_rect: Option<DesktopRect>,
     frame_interval: Duration,
+    /// Fallback cadence while nobody is touching the machine; `None` when
+    /// `shader.idle_fps` is 0 (always render at the full rate).
+    idle_frame_interval: Option<Duration>,
     shader_assets: &'static precompiled::ShaderAssets,
 }
 
@@ -245,8 +250,11 @@ impl RendererApp {
         event_tx: UnboundedSender<RendererEvent>,
     ) -> Self {
         let geometry_poll_interval = Duration::from_millis(1000);
+        let idle_frame_interval = (config.idle_fps != 0)
+            .then(|| frame_interval_for_target_fps(config.idle_fps));
         Self {
             frame_interval: frame_interval_for_target_fps(config.target_fps),
+            idle_frame_interval,
             next_geometry_poll_at: Instant::now() + geometry_poll_interval,
             next_fullscreen_check_at: Instant::now(),
             geometry_poll_interval,
@@ -297,10 +305,13 @@ impl RendererApp {
         shader_assets: &'static precompiled::ShaderAssets,
     ) -> Result<()> {
         let frame_interval = frame_interval_for_target_fps(config.target_fps);
+        let idle_frame_interval = (config.idle_fps != 0)
+            .then(|| frame_interval_for_target_fps(config.idle_fps));
         let Some(window) = self.window.as_ref().cloned() else {
             self.config = config;
             self.shader_assets = shader_assets;
             self.frame_interval = frame_interval;
+            self.idle_frame_interval = idle_frame_interval;
             return Ok(());
         };
 
@@ -327,6 +338,7 @@ impl RendererApp {
         self.config = config;
         self.shader_assets = shader_assets;
         self.frame_interval = frame_interval;
+        self.idle_frame_interval = idle_frame_interval;
         self.enabled = true;
         self.paused = false;
         self.next_frame_at = Instant::now();
@@ -580,7 +592,8 @@ impl ApplicationHandler<UserEvent> for RendererApp {
             }
             if now >= self.next_frame_at {
                 window.request_redraw();
-                self.next_frame_at = now + self.frame_interval;
+                self.next_frame_at =
+                    now + effective_frame_interval(user_idle_secs(), self.frame_interval, self.idle_frame_interval);
             }
             let next_wake = self.next_frame_at.min(self.next_geometry_poll_at);
             event_loop.set_control_flow(ControlFlow::WaitUntil(next_wake));
@@ -600,6 +613,37 @@ fn should_apply_geometry_update(
 
 fn frame_interval_for_target_fps(target_fps: u16) -> Duration {
     Duration::from_secs_f64(1.0 / f64::from(target_fps))
+}
+
+/// No mouse/keyboard input for this long ⇒ the wallpaper drops to the idle
+/// cadence. Screensavers kick in at similar timescales; a user watching the
+/// desktop without touching anything still gets the idle rate, which is the
+/// point — nobody is looking frame-by-frame.
+const SHADER_IDLE_AFTER_SECS: u32 = 60;
+
+/// Seconds since the last user input, best effort. A probe failure counts as
+/// "user active" so a broken query never idles the wallpaper by mistake.
+fn user_idle_secs() -> u32 {
+    unsafe {
+        let mut info = LASTINPUTINFO {
+            cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+            dwTime: 0,
+        };
+        if GetLastInputInfo(&mut info) == 0 {
+            return 0;
+        }
+        GetTickCount().saturating_sub(info.dwTime) / 1000
+    }
+}
+
+/// The cadence for the next frame: idle fallback after
+/// `SHADER_IDLE_AFTER_SECS` without input, full rate otherwise.
+fn effective_frame_interval(idle_secs: u32, active: Duration, idle: Option<Duration>) -> Duration {
+    if idle_secs >= SHADER_IDLE_AFTER_SECS {
+        idle.unwrap_or(active)
+    } else {
+        active
+    }
 }
 
 fn resolve_shader_assets(config: &ShaderConfig) -> Result<&'static precompiled::ShaderAssets> {
@@ -678,6 +722,7 @@ mod tests {
             ShaderConfig {
                 name: "gradient_glossy".to_string(),
                 target_fps: 60,
+                idle_fps: 15,
                 resolution: 100,
                 mouse_enabled: false,
                 desktop_scope: crate::config::ShaderDesktopScope::Virtual,
@@ -697,5 +742,39 @@ mod tests {
         assert!(app.window.is_none());
         assert!(app.runtime.is_none());
         assert!(app.last_desktop_rect.is_none());
+    }
+
+    #[test]
+    fn frame_cadence_full_while_user_is_active() {
+        let active = Duration::from_millis(16);
+        let idle = Some(Duration::from_millis(66));
+        assert_eq!(effective_frame_interval(0, active, idle), active);
+        assert_eq!(
+            effective_frame_interval(SHADER_IDLE_AFTER_SECS - 1, active, idle),
+            active
+        );
+    }
+
+    #[test]
+    fn frame_cadence_drops_after_idle_threshold() {
+        let active = Duration::from_millis(16);
+        let idle = Some(Duration::from_millis(66));
+        assert_eq!(
+            effective_frame_interval(SHADER_IDLE_AFTER_SECS, active, idle),
+            idle.unwrap()
+        );
+        assert_eq!(
+            effective_frame_interval(SHADER_IDLE_AFTER_SECS + 600, active, idle),
+            idle.unwrap()
+        );
+    }
+
+    #[test]
+    fn idle_fps_zero_keeps_the_full_rate_even_when_idle() {
+        let active = Duration::from_millis(16);
+        assert_eq!(
+            effective_frame_interval(SHADER_IDLE_AFTER_SECS, active, None),
+            active
+        );
     }
 }

@@ -12,10 +12,9 @@ use anyhow::Context;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+use tokio::sync::mpsc::UnboundedSender;
 use tracing::{info, warn};
 
 /// The subset of [`TrayEvent`] the main window can send, serialized as one
@@ -287,6 +286,7 @@ pub fn spawn_ui_process(config_path: &Path, endpoint: &IpcEndpoint) -> Option<Wo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::sync::mpsc::unbounded_channel;
 
     /// The window's events survive the IPC round trip unchanged.
     #[test]

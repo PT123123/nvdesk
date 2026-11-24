@@ -7,7 +7,13 @@ use regex::Regex;
 use reqwest::Client;
 use std::collections::HashSet;
 use std::fs;
+#[cfg(any(test, feature = "test-support"))]
+use std::io::{Read, Write};
+#[cfg(any(test, feature = "test-support"))]
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
+#[cfg(any(test, feature = "test-support"))]
+use std::sync::Arc;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 use tokio::time::sleep;
@@ -163,7 +169,14 @@ pub fn shared_client() -> &'static Client {
         let mut builder = Client::builder()
             .user_agent("nvdesk/0.1 (+https://example.invalid)")
             .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(30));
+            .timeout(Duration::from_secs(30))
+            // Never reuse an idle connection: a server that answers one
+            // request and closes (the test servers do; some CDNs do too) can
+            // leave a pooled socket the client still thinks is live, so the
+            // next request writes into a dead connection and fails. Every
+            // consumer here polls on minute-scale intervals, so a fresh
+            // connection per request costs nothing.
+            .pool_max_idle_per_host(0);
 
         // Explicit config wins over the environment: on networks where the
         // remote hosts are blocked the user has to name a local proxy, and an
@@ -376,7 +389,6 @@ fn extension_from_content_type(content_type: Option<&str>) -> Option<String> {
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support {
     use std::collections::HashMap;
-    use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
@@ -410,7 +422,22 @@ pub mod test_support {
 
     impl TestServer {
         pub fn start() -> Self {
-            let listener = TcpListener::bind("127.0.0.1:0").expect("failed to bind test server");
+            // Bind a unique port instead of letting the kernel pick one: an
+            // ephemeral port can be handed to a later server after the first
+            // one is dropped, and the process-wide HTTP client's pool would
+            // then hand out a connection aimed at a server that no longer
+            // exists — requests silently vanish or land on the wrong map.
+            static NEXT_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(20_000);
+            let mut listener = None;
+            for _ in 0..200 {
+                let port = NEXT_PORT.fetch_add(1, Ordering::Relaxed);
+                if let Ok(candidate) = TcpListener::bind(("127.0.0.1", port)) {
+                    listener = Some(candidate);
+                    break;
+                }
+            }
+            let listener =
+                listener.expect("failed to bind a unique test-server port in the 20000.. range");
             listener
                 .set_nonblocking(true)
                 .expect("failed to set nonblocking");
@@ -425,7 +452,7 @@ pub mod test_support {
                 thread::spawn(move || {
                     while !shutdown.load(Ordering::Relaxed) {
                         match listener.accept() {
-                            Ok((stream, _)) => handle_connection(stream, &responses, &hits),
+                            Ok((stream, _)) => super::handle_connection(stream, &responses, &hits),
                             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                                 thread::sleep(Duration::from_millis(10));
                             }
@@ -474,56 +501,80 @@ pub mod test_support {
             }
         }
     }
+}
 
-    fn handle_connection(
-        mut stream: TcpStream,
-        responses: &Arc<Mutex<HashMap<String, ResponseSpec>>>,
-        hits: &Arc<Mutex<HashMap<String, usize>>>,
-    ) {
-        let mut buffer = [0_u8; 4096];
-        let size = match stream.read(&mut buffer) {
-            Ok(size) => size,
-            Err(_) => return,
-        };
-        let request = String::from_utf8_lossy(&buffer[..size]);
-        let path = request
-            .lines()
-            .next()
-            .and_then(|line| line.split_whitespace().nth(1))
-            .unwrap_or("/")
-            .to_string();
-
-        {
-            let mut counts = hits.lock().expect("test server hits lock poisoned");
-            *counts.entry(path.clone()).or_insert(0) += 1;
+/// Serves one test-server connection; only used by the HTTP source tests.
+#[cfg(any(test, feature = "test-support"))]
+fn handle_connection(
+    mut stream: TcpStream,
+    responses: &Arc<Mutex<std::collections::HashMap<String, crate::sources::rss::test_support::ResponseSpec>>>,
+    hits: &Arc<Mutex<std::collections::HashMap<String, usize>>>,
+) {
+    // Read until the end of the request head. A single read can return a
+    // partial request (TCP segmentation), which used to truncate the request
+    // line and answer with the wrong path — a flaky failure that only showed
+    // up under loopback timing.
+    let mut buffer = Vec::new();
+    let mut chunk = [0_u8; 4096];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(size) => {
+                buffer.extend_from_slice(&chunk[..size]);
+                if buffer.windows(4).any(|window| window == b"\r\n\r\n")
+                    || buffer.len() >= 64 * 1024
+                {
+                    break;
+                }
+            }
+            Err(_) => break,
         }
+    }
+    let request = String::from_utf8_lossy(&buffer);
+    let request_line = request.lines().next().unwrap_or_default();
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let path = parts.next().unwrap_or("/").to_string();
 
-        let response = responses
-            .lock()
-            .expect("test server responses lock poisoned")
-            .get(&path)
-            .cloned()
-            .unwrap_or_else(|| ResponseSpec {
-                status: 404,
-                content_type: "text/plain".to_string(),
-                body: b"not found".to_vec(),
-            });
+    {
+        let mut counts = hits.lock().expect("test server hits lock poisoned");
+        *counts.entry(path.clone()).or_insert(0) += 1;
+    }
 
-        let status_text = match response.status {
-            200 => "OK",
-            404 => "Not Found",
-            _ => "OK",
-        };
-        let headers = format!(
-            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            response.status,
-            status_text,
-            response.content_type,
-            response.body.len()
-        );
-        let _ = stream.write_all(headers.as_bytes());
+    let response = responses
+        .lock()
+        .expect("test server responses lock poisoned")
+        .get(&path)
+        .cloned()
+        .unwrap_or_else(|| crate::sources::rss::test_support::ResponseSpec {
+            status: 404,
+            content_type: "text/plain".to_string(),
+            body: b"not found".to_vec(),
+        });
+
+    let status_text = match response.status {
+        200 => "OK",
+        404 => "Not Found",
+        _ => "OK",
+    };
+    let headers = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        response.status,
+        status_text,
+        response.content_type,
+        response.body.len()
+    );
+    let _ = stream.write_all(headers.as_bytes());
+    // A HEAD response must carry no body (RFC 9110 §9.3.2); the
+    // Content-Length header still names what a GET would return. hyper treats
+    // a body on HEAD as a protocol violation ("unexpected message from
+    // connection") and the request fails — the UHD probes use HEAD.
+    if method != "HEAD" {
         let _ = stream.write_all(&response.body);
     }
+    // Flush the response out before the socket closes; with the response
+    // headers and body already written, drop closes gracefully.
+    let _ = stream.flush();
 }
 
 #[cfg(test)]

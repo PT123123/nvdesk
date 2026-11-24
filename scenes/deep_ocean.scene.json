@@ -1,0 +1,30 @@
+{
+  "preset": "deep_ocean",
+  "title": "Deep Ocean",
+  "base": "moon_ocean",
+  "credit": "NeoWall examples/shaders/moon_ocean.glsl, (c) NeoWall contributors, MIT",
+  "layers": [
+    {
+      "effect": "gradient",
+      "opacity": 0.5,
+      "params": {
+        "top": [0.0, 0.09, 0.14],
+        "bottom": [0.0, 0.02, 0.04]
+      }
+    },
+    {
+      "effect": "grain",
+      "opacity": 0.35,
+      "params": {
+        "amount": 0.012
+      }
+    },
+    {
+      "effect": "vignette",
+      "opacity": 0.6,
+      "params": {
+        "strength": 0.45
+      }
+    }
+  ]
+}

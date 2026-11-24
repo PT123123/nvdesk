@@ -19,3 +19,8 @@ build/
 .zcode/
 .probe/
 test-shots/
+.screenshots/
+.zwork/
+Python/
+# 运行时状态（organizer 会把图标布局写到 CWD，别提交）
+/nvdesk/

@@ -1,9 +1,13 @@
 //! Diagnostics: print icon-list metrics (spacing, lattice, sample icons).
 #![cfg(windows)]
 
-use nvdesk_bridge::icons::snapshot_icons;
+use nvdesk_bridge::icons::{peek_spacing_candidates, snapshot_icons};
 
 fn main() {
+    match peek_spacing_candidates() {
+        Ok(candidates) => println!("spacing candidates = {candidates:?}"),
+        Err(e) => println!("candidates ERR: {e:#}"),
+    }
     match snapshot_icons() {
         Ok(snap) => {
             println!("icons={} spacing={:?} lattice={:?} client={:?} client_origin_screen={:?}",

@@ -71,11 +71,13 @@ fn main() {
 
 #[cfg(windows)]
 fn run(args: Vec<String>) -> Result<()> {
-    use std::io::Write;
-
     let mut ipc_port: Option<u16> = None;
     let mut ipc_token: Option<String> = None;
     let mut config_arg: Option<String> = None;
+    // Widget key (clock / calendar / note / ...) the engine passes when the
+    // user double-clicks a widget or picks one of its context-menu items;
+    // the window opens straight onto the desktop-widget page.
+    let mut focus_widget: Option<String> = None;
 
     let mut index = 0;
     while index < args.len() {
@@ -100,6 +102,13 @@ fn run(args: Vec<String>) -> Result<()> {
                     anyhow::bail!("--ipc-token needs a value");
                 };
                 ipc_token = Some(value.clone());
+            }
+            "--widget" => {
+                index += 1;
+                let Some(value) = args.get(index) else {
+                    anyhow::bail!("--widget needs a widget key");
+                };
+                focus_widget = Some(value.clone());
             }
             other => {
                 if other.starts_with('-') {
@@ -194,6 +203,7 @@ fn run(args: Vec<String>) -> Result<()> {
         config_path,
         reload_tx: event_tx.clone(),
         default_tab: 0,
+        focus_widget,
         picker: Some(wallpaper_picker::PickerContext {
             cache: std::sync::Arc::new(nvdesk_core::cache::CacheManager::new(&config)?),
             local_sources: config.image.sources.clone(),

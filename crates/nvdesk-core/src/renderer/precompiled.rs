@@ -80,10 +80,6 @@ pub fn scene_names() -> Vec<&'static str> {
     PRECOMPILED_SCENES.iter().map(|scene| scene.name).collect()
 }
 
-pub fn scene_titles() -> &'static [(&'static str, &'static str)] {
-    SCENE_TITLES
-}
-
 /// Every selectable renderer preset: curated scenes first, then shader cores.
 pub fn render_presets() -> Vec<(&'static str, &'static str)> {
     let mut presets = SCENE_TITLES.to_vec();
@@ -111,10 +107,14 @@ fn shader_title(name: &'static str) -> &'static str {
 mod tests {
     use super::*;
 
-    const REQUIRED_SCENES: [&str; 12] = [
+    const REQUIRED_SCENES: [&str; 18] = [
+        "alpine_dawn",
+        "amber_grove",
         "aurora_glass",
         "aurora_night",
+        "black_hole",
         "cave_glow",
+        "deep_ocean",
         "deep_space",
         "firefly_dusk",
         "moon_tide",
@@ -124,6 +124,8 @@ mod tests {
         "sky_cycle",
         "star_drift",
         "star_nest",
+        "storm_night",
+        "sunset_tide",
     ];
 
     #[test]
