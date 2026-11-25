@@ -6,7 +6,7 @@
 //! UI stack is linked into this binary.
 
 use anyhow::Context;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 #[cfg(not(target_os = "macos"))]
 use std::env;
 use std::fs;
@@ -3290,6 +3290,12 @@ static ORGANIZER_SHELL: std::sync::atomic::AtomicIsize = std::sync::atomic::Atom
 #[cfg(windows)]
 static ORGANIZER_PANELS: std::sync::Mutex<Vec<nvdesk_bridge::organizer::Panel>> =
     std::sync::Mutex::new(Vec::new());
+/// Last applied virtual item payloads (ADR 0002) — the watchdog repaints the
+/// virtual cards from it (reassert must not drop them into real-icon mode).
+#[cfg(windows)]
+static ORGANIZER_VIRTUAL_ITEMS: std::sync::Mutex<
+    Option<HashMap<String, Vec<nvdesk_bridge::organizer::VirtualItem>>>,
+> = std::sync::Mutex::new(None);
 /// JoinHandle for the nvdesk-shell-revive thread (spawned by watchdog).
 /// Joined on shutdown to allow the thread to finish its Explorer-relaunch work.
 #[cfg(windows)]
@@ -3342,6 +3348,7 @@ fn apply_organizer_async(config: &nvdesk_core::config::OrganizerConfig) {
         let was_virtual = config.virtual_icons;
         ORGANIZER_CONFIG.lock().expect("organizer config lock").take();
         nvdesk_bridge::boxbg::hide();
+        *ORGANIZER_VIRTUAL_ITEMS.lock().expect("virtual items lock") = None;
         if was_virtual {
             // Virtual mode hid the real icon layer (ADR 0002); bring it back.
             if let Err(error) = nvdesk_bridge::icons::set_icons_visible_hardway(true) {
@@ -3364,9 +3371,10 @@ fn apply_organizer_async(config: &nvdesk_core::config::OrganizerConfig) {
         return;
     }
     // No Explorer desktop shell (Progman/DefView gone) means the desktop is
-    // already black — arranging icons or painting panels is meaningless and
-    // would only add to the broken state. Wait for the shell to come back.
-    if !nvdesk_bridge::icons::shell_available() {
+    // already black — arranging REAL icons or painting panels over a dead
+    // shell is meaningless. Virtual cards (ADR 0002) never touch the shell:
+    // they ride on the engine's video layer and work without it.
+    if !config.virtual_icons && !nvdesk_bridge::icons::shell_available() {
         info!("organizer skipped: Explorer desktop shell is not running");
         ORGANIZER_CONFIG.lock().expect("organizer config lock").take();
         nvdesk_bridge::boxbg::hide();
@@ -3399,8 +3407,11 @@ fn apply_organizer_async(config: &nvdesk_core::config::OrganizerConfig) {
             Ok(output) => {
                 *ORGANIZER_PANELS.lock().expect("panels lock") = output.panels.clone();
                 let shown = if virtual_mode {
+                    *ORGANIZER_VIRTUAL_ITEMS.lock().expect("virtual items lock") =
+                        Some(output.virtual_items.clone());
                     nvdesk_bridge::boxbg::show_virtual(&output.panels, output.virtual_items)
                 } else {
+                    *ORGANIZER_VIRTUAL_ITEMS.lock().expect("virtual items lock") = None;
                     nvdesk_bridge::boxbg::show(&output.panels)
                 };
                 if let Err(error) = shown {
@@ -3458,8 +3469,21 @@ fn organizer_watchdog_tick() {
         return;
     }
     // Cheap: the boxbg worker owns the windows and refreshes on its own short
-    // cadence, so this is only a nudge (no thread needed).
-    nvdesk_bridge::boxbg::reassert(&panels);
+    // cadence, so this is only a nudge (no thread needed). Virtual mode must
+    // reassert through the virtual payload — a plain reassert would flip the
+    // cards back to real-icon painting and drop every icon.
+    if config.virtual_icons {
+        let items = ORGANIZER_VIRTUAL_ITEMS
+            .lock()
+            .expect("virtual items lock")
+            .clone()
+            .unwrap_or_default();
+        if let Err(error) = nvdesk_bridge::boxbg::show_virtual(&panels, items) {
+            warn!(error = %error, "virtual panel reassert failed");
+        }
+    } else {
+        nvdesk_bridge::boxbg::reassert(&panels);
+    }
 }
 
 /// Shell watchdog (2s tick, rate-limited to one revive attempt per 15s):
