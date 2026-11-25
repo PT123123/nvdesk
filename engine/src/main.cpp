@@ -765,8 +765,12 @@ public:
     void mount_now() {
         host_.mount(window_);
         // mount() parks the window at HWND_BOTTOM; the band tick re-raises it
-        // if the desktop is currently shown.
+        // if the desktop is currently shown. Force that re-evaluation: setting
+        // layer_topmost_=false alone makes on_layer_tick() early-return when
+        // the desktop already has apps (top=false), leaving the freshly
+        // remounted window in the wrong band until something else changes.
         layer_topmost_ = false;
+        layer_needs_refresh_ = true;
     }
 
     void on_timer_tick() {
@@ -1405,7 +1409,8 @@ public:
         scan.self_pid = GetCurrentProcessId();
         EnumWindows(layer_scan_cb, reinterpret_cast<LPARAM>(&scan));
         bool top = force_layer_top_ || scan.apps == 0;
-        if (top == layer_topmost_) return;
+        if (top == layer_topmost_ && !layer_needs_refresh_) return;
+        layer_needs_refresh_ = false;
         layer_topmost_ = top;
         if (top) {
             SetWindowPos(window_, HWND_TOPMOST, 0, 0, 0, 0,
@@ -2360,6 +2365,9 @@ private:
     bool overlay_ready_ = false;
     // Window currently parked in the topmost band (desktop shown, no apps up).
     bool layer_topmost_ = false;
+    // Set on remount so on_layer_tick() reapplies the band even when the
+    // computed state equals the cached one (see mount_now).
+    bool layer_needs_refresh_ = false;
     // Debug: NVDESK_FORCE_DESKTOP_LAYER=1 pins the topmost band so the
     // show-desktop layer can be inspected without emptying the desktop.
     bool force_layer_top_ = false;

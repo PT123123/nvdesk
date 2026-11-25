@@ -143,8 +143,14 @@ bool DesktopHost::mount(HWND window) {
         int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
         int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
         int vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
-        SetWindowPos(window, HWND_BOTTOM, vx, vy, vw, vh,
-                     SWP_NOACTIVATE | SWP_NOZORDER);
+        // HWND_BOTTOM must actually take effect: SWP_NOZORDER here would keep
+        // the previous z-order and silently ignore HWND_BOTTOM (Win32 docs).
+        // That left the band in the topmost slot across remounts (Explorer
+        // restart / display change / revive), so on a multi-monitor desktop
+        // the wallpaper sat above the icon layer on some screens and below it
+        // on others — the "wallpaper not aligned / not covering" symptom.
+        // Only SWP_NOACTIVATE: keep the requested bottom insertion.
+        SetWindowPos(window, HWND_BOTTOM, vx, vy, vw, vh, SWP_NOACTIVATE);
         ShowWindow(window, SW_SHOW);
         // NVDESK_CAPTURE_VISIBLE=1 skips the exclusion so CopyFromScreen can
         // verify engine pixels (organizer boxes etc.); the exclusion stays on
