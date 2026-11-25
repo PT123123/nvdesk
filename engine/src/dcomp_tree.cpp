@@ -2201,6 +2201,13 @@ void DCompTree::resize(int width, int height) {
         // pause/resume (a black frame on every unlock across multi-monitor).
         swapchain_width_ = width_;
         swapchain_height_ = height_;
+        // Re-assert the swapchain as the video visual's content after a resize.
+        // The visual was first bound while the window was still 100x100; on
+        // some DWM builds the composition extent cached at SetContent time does
+        // not follow ResizeBuffers, so the frame is composited at the old size
+        // and appears shifted / only covering part of the virtual desktop.
+        // Rebinding to the same (now full-size) swapchain refreshes that extent.
+        if (video_visual_) video_visual_->SetContent(swapchain_.Get());
     }
     if (dcomp_ && media_visual_) {
         media_surface_.Reset();
