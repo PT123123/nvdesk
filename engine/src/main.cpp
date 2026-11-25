@@ -1941,6 +1941,12 @@ private:
                 // layers; restore visibility + repaint what is on screen now.
                 int rmode = core_.mode.load();
                 tree_.show_media_surface(rmode == MEDIA_DEMO || rmode == MEDIA_IMAGE);
+                if (rmode == MEDIA_VIDEO) {
+                    // The video swapchain may predate this resize (boot-time
+                    // 100x100 race: media opens before the geometry lands).
+                    // Rebuild it at the new size or the video never shows.
+                    tree_.ensure_video_swapchain();
+                }
                 if (rmode == MEDIA_IMAGE && image_.valid()) paint_media_frame();
                 refresh_monitors();                 // display topology may have changed
                 last_clock_minute = (ULONGLONG)-1;  // force clock repaint
