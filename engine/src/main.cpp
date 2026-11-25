@@ -1928,10 +1928,34 @@ private:
                 for (auto& slot : core_.text_slot) slot.dirty = true;
                 core_.boxes_dirty = true;
             }
+            // On the raised topology the window is top-level at the virtual
+            // screen origin. A monitor hot-plug / dock undock can change the
+            // origin (negative X when the laptop panel becomes secondary)
+            // while the total size stays identical — the client-size check
+            // alone misses that and the band stays parked on the old monitor,
+            // which reads as "the wallpaper moved to the wrong screen".
+            bool need_reposition = false;
+            if (host_.topology() == NV_TOPOLOGY_LAYERED && host_.is_attached(window_)) {
+                RECT wr{};
+                if (GetWindowRect(window_, &wr)) {
+                    int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+                    int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+                    need_reposition = wr.left != vx || wr.top != vy;
+                }
+            }
             RECT crc2{};
             GetClientRect(window_, &crc2);
             int nw = crc2.right;
             int nh = crc2.bottom;
+            if (need_reposition && nw > 0 && nh > 0) {
+                int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+                int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+                // No SWP_NOMOVE here: the whole point is to apply the new
+                // origin. Only size/z-order/activation are left untouched.
+                SetWindowPos(window_, nullptr, vx, vy, 0, 0,
+                             SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                NV_LOG_INFO(L"display origin changed -> %d,%d", vx, vy);
+            }
             if (nw > 0 && nh > 0 && (nw != vw || nh != vh)) {
                 NV_LOG_INFO(L"display geometry changed %dx%d -> %dx%d", vw, vh, nw, nh);
                 vw = nw;
