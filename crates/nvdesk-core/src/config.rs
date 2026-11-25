@@ -2750,6 +2750,22 @@ image = {{
     }
 
     #[test]
+    fn organizer_virtual_icons_defaults_on_and_honours_false() {
+        let tmp = tempdir().unwrap();
+        let path = tmp.path().join("nvdesk.hcl");
+
+        let cfg = parse_from_str("organizer = { enabled = true }\n", &path).unwrap();
+        assert!(cfg.organizer.virtual_icons, "route A (virtual cards) is the default");
+
+        let cfg = parse_from_str(
+            "organizer = {\n  enabled = true\n  virtual_icons = false\n}\n",
+            &path,
+        )
+        .unwrap();
+        assert!(!cfg.organizer.virtual_icons, "HCL must be able to select real icons");
+    }
+
+    #[test]
     fn organizer_groups_are_editable_and_default_when_absent() {
         let tmp = tempdir().unwrap();
         let path = tmp.path().join("nvdesk.hcl");

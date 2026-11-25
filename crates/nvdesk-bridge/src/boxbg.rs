@@ -29,7 +29,7 @@ use std::os::windows::ffi::OsStrExt;
 use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, ClientToScreen, CombineRgn, CreateFontW, CreateRectRgn, CreateRoundRectRgn,
-    CreateSolidBrush, DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect, FrameRect, GetDC,
+    CreateSolidBrush, DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect, FrameRgn, GetDC,
     RedrawWindow, ReleaseDC,
     SelectObject, SetBkMode, SetTextColor, SetWindowRgn, DT_END_ELLIPSIS, DT_SINGLELINE,
     DT_VCENTER, InvalidateRect, RGN_DIFF, RGN_OR, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW,
@@ -114,6 +114,8 @@ struct PaintData {
     /// The panel index lets the pill drive the same drag state as the body.
     pills: Vec<(RECT, String, u32, usize)>,
     font: windows_sys::Win32::Graphics::Gdi::HFONT,
+    /// Physical-pixel scale shared with the virtual grid (1.0 at 96 DPI).
+    scale: f32,
     /// Per-panel fill rect (client coords) and its accent colour.
     fills: Vec<(RECT, u32)>,
     /// Card hit rects (window-local) for hover / click / drag, in the same
@@ -134,34 +136,60 @@ struct IconCell {
     label: String,
     path: std::path::PathBuf,
     icon: HICON,
-    /// Owning panel index (parallel to `PaintData.panels`).
+    /// Owning card, needed by the per-card item menu.
     panel: usize,
-    slot: usize,
 }
 
-/// Hovered virtual item, read live by WM_PAINT (a hover flip only invalidates
-/// the window — the paint itself highlights the right cell, no re-layout).
-static HOVER_ITEM: Mutex<Option<(usize, usize)>> = Mutex::new(None);
+/// Hovered virtual item, keyed by its real path rather than a slot index. A
+/// rescan shifts slots around; an index would light up the wrong file.
+static HOVER_ITEM: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
 
 /// Single-click selection. Distinct from hover: hover follows the pointer and
 /// vanishes on leave, while selection persists until another cell (or empty
-/// desktop) is clicked. Gives the virtual cards a real "I picked this" state
-/// instead of a highlight that disappears the moment the mouse moves away.
-static SELECTED_ITEM: Mutex<Option<(usize, usize)>> = Mutex::new(None);
+/// desktop) is clicked. Path-keyed so rearranging the cards never selects a
+/// different file, and stale entries can be pruned after a rescan.
+static SELECTED_ITEM: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
+
+/// Drop hover/selection that points at a file deleted by the rescan. Keeping
+/// a stale path would silently highlight nothing, but leaving the mutex stuck
+/// on it makes the next same-named file look selected before it is clicked.
+fn prune_item_state(items: &HashMap<String, Vec<crate::organizer::VirtualItem>>) {
+    let still_there = |path: &std::path::PathBuf| {
+        items.values().any(|card| card.iter().any(|item| &item.path == path))
+    };
+    let mut hover = HOVER_ITEM.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(path) = hover.as_ref() {
+        if !still_there(path) {
+            *hover = None;
+        }
+    }
+    drop(hover);
+    let mut selected = SELECTED_ITEM.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(path) = selected.as_ref() {
+        if !still_there(path) {
+            *selected = None;
+        }
+    }
+}
 
 /// Process-wide shell icon cache (path → (last-write tick, 32px HICON)).
 /// The write timestamp is part of the cache entry: without it a replaced file
 /// (or a file deleted and recreated with the same name) keeps showing the
 /// stale icon for the whole daemon lifetime — especially visible after the
 /// native context menu's "delete to recycle bin".
-static ICON_CACHE: OnceLock<Mutex<HashMap<String, (u64, isize)>>> = OnceLock::new();
+/// Cache entries hold (mtime in nanoseconds, HICON, last use) so a file
+/// replaced within the same second still refreshes, and bounded so a long
+/// daemon lifetime cannot accumulate hundreds of leaked GDI handles.
+const ICON_CACHE_LIMIT: usize = 256;
+static ICON_CACHE: OnceLock<Mutex<HashMap<String, (u128, isize, std::time::Instant)>>> =
+    OnceLock::new();
 
-fn file_stamp(path: &std::path::Path) -> u64 {
+fn file_stamp(path: &std::path::Path) -> u128 {
     std::fs::metadata(path)
         .and_then(|m| m.modified())
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs())
+        .map(|d| d.as_nanos())
         .unwrap_or(0)
 }
 
@@ -170,7 +198,7 @@ fn cached_icon(path: &std::path::Path) -> HICON {
     let stamp = file_stamp(path);
     let cache = ICON_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(&(old_stamp, icon)) = guard.get(&key) {
+    if let Some(&(old_stamp, icon, _)) = guard.get(&key) {
         if old_stamp == stamp {
             return icon as isize as HICON;
         }
@@ -193,7 +221,22 @@ fn cached_icon(path: &std::path::Path) -> HICON {
         )
     };
     let icon = if ok != 0 && !info.hIcon.is_null() { info.hIcon as isize } else { 0 };
-    guard.insert(key, (stamp, icon));
+    if guard.len() >= ICON_CACHE_LIMIT {
+        let oldest = guard
+            .iter()
+            .min_by_key(|(_, (_, _, last_use))| *last_use)
+            .map(|(k, _)| k.clone());
+        if let Some(old_key) = oldest {
+            if let Some((_, old_icon, _)) = guard.remove(&old_key) {
+                if old_icon != 0 {
+                    unsafe {
+                        DestroyIcon(old_icon as isize as HICON);
+                    }
+                }
+            }
+        }
+    }
+    guard.insert(key, (stamp, icon, std::time::Instant::now()));
     icon as isize as HICON
 }
 
@@ -231,13 +274,46 @@ fn repaint_cards() {
     }
 }
 
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+fn hash_update(hash: u64, bytes: &[u8]) -> u64 {
+    let mut hash = hash;
+    for byte in bytes {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    hash
+}
+
+/// Content digest of one card's virtual items. An item *count* alone misses
+/// renames and same-count replacements, so a directory change that swaps two
+/// files would leave the old icon/label painted forever. `None` (real-icon
+/// mode) is 0; an empty virtual card still gets the non-zero FNV seed.
+fn virtual_items_digest(items: Option<&[VirtualItem]>) -> u64 {
+    let Some(items) = items else {
+        return 0;
+    };
+    let mut sorted: Vec<&VirtualItem> = items.iter().collect();
+    sorted.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.label.cmp(&b.label)));
+    let mut hash = FNV_OFFSET;
+    for item in sorted {
+        hash = hash_update(hash, item.path.to_string_lossy().as_bytes());
+        hash = hash_update(hash, &[0]);
+        hash = hash_update(hash, item.label.as_bytes());
+        hash = hash_update(hash, &[0]);
+    }
+    hash
+}
+
 /// Layout signature: repaint only when the cards actually change (the second
 /// element tracks whether the region currently carries icon holes — drag
 /// frames skip them, so the flag forces a rebuild on the drag↔hold flips).
-/// The per-panel trailing usize is the virtual item count (usize::MAX = none):
-/// it forces a rebuild when a card switches between virtual and real mode.
+/// The per-panel trailing u64 is a content digest of the virtual items:
+/// it forces a rebuild on renames as well as count changes, and distinguishes
+/// virtual cards from real-icon panels (digest 0).
 #[derive(Debug, Clone, PartialEq)]
-struct Signature(Vec<(i32, i32, i32, i32, Option<String>, Option<u32>, u8, usize)>, bool);
+struct Signature(Vec<(i32, i32, i32, i32, Option<String>, Option<u32>, u8, u64)>, bool);
 
 struct RenderState {
     fill: Option<HWND>,
@@ -260,6 +336,9 @@ struct RenderState {
 enum BgCmd {
     Show(Vec<Panel>),
     ShowVirtual(Vec<Panel>, HashMap<String, Vec<VirtualItem>>),
+    /// Watchdog refresh after a desktop directory change: update the payload
+    /// but keep an in-flight drag and its snap-back hold intact.
+    RefreshVirtual(Vec<Panel>, HashMap<String, Vec<VirtualItem>>),
     Hide,
 }
 
@@ -331,6 +410,20 @@ pub fn show(panels: &[Panel]) -> Result<()> {
 /// hidden by the organizer). Cards without an entry keep the real-icon path.
 pub fn show_virtual(panels: &[Panel], items: HashMap<String, Vec<VirtualItem>>) -> Result<()> {
     send(BgCmd::ShowVirtual(panels.to_vec(), items))
+}
+
+/// Refresh virtual cards after the desktop directory changed. Unlike
+/// `show_virtual`, this preserves drag state and selection so a file arriving
+/// while the user is moving a card cannot cancel the gesture.
+pub fn refresh_virtual(panels: &[Panel], items: HashMap<String, Vec<VirtualItem>>) -> Result<()> {
+    send(BgCmd::RefreshVirtual(panels.to_vec(), items))
+}
+
+/// True while a card drag (or its post-release snap-back hold) is active. The
+/// daemon uses this to defer an automatic rescan rather than fight the user.
+pub fn is_interacting() -> bool {
+    let state = ui().lock().unwrap_or_else(|e| e.into_inner());
+    state.drag.is_some() || state.pending.is_some()
 }
 
 /// Hide the panel windows (icon restore is the caller's business).
@@ -411,6 +504,18 @@ fn worker_loop(rx: std::sync::mpsc::Receiver<BgCmd>) {
                     let panels = state.panels.clone();
                     if let Err(error) = show_on_worker(&mut state, &panels, false, true) {
                         tracing::warn!(error = %error, "boxbg show_virtual failed");
+                    }
+                    last_refresh = std::time::Instant::now();
+                }
+                BgCmd::RefreshVirtual(panels, items) => {
+                    state.items = items;
+                    state.panels = panels;
+                    // Intentionally keep pending/live/last_active: a file
+                    // created mid-drag must not make the card snap back.
+                    prune_item_state(&state.items);
+                    let panels = state.panels.clone();
+                    if let Err(error) = show_on_worker(&mut state, &panels, false, true) {
+                        tracing::warn!(error = %error, "boxbg virtual refresh failed");
                     }
                     last_refresh = std::time::Instant::now();
                 }
@@ -645,7 +750,7 @@ fn show_on_worker(
                     p.show_title.then(|| p.title.clone()),
                     p.color,
                     p.fill_alpha,
-                    state.items.get(&p.title).map(|i| i.len()).unwrap_or(usize::MAX),
+                    virtual_items_digest(state.items.get(&p.title).map(|i| i.as_slice())),
                 )
             })
             .collect(),
@@ -772,6 +877,9 @@ fn apply_regions(
     items: &HashMap<String, Vec<VirtualItem>>,
 ) {
     let (ox, oy) = offset;
+    let scale = crate::organizer::ui_scale();
+    let radius = crate::organizer::scaled_px(RADIUS, scale);
+    let pill_h = crate::organizer::scaled_px(TITLE_PILL_H, scale);
     let region = unsafe { CreateRectRgn(0, 0, 0, 0) };
     let mut pills: Vec<(RECT, String, u32, usize)> = Vec::new();
     let mut fills: Vec<(RECT, u32)> = Vec::new();
@@ -783,11 +891,9 @@ fn apply_regions(
     } else {
         std::ptr::null_mut()
     };
-    let font = if kind == Kind::Title {
-        unsafe { create_font() }
-    } else {
-        std::ptr::null_mut()
-    };
+    // The Fill window needs a font too: it draws the virtual item labels.
+    // Without it every self-drawn icon was an unlabelled picture.
+    let font = unsafe { create_font(scale) };
     let old_font = if measure_dc.is_null() || font.is_null() {
         std::ptr::null_mut()
     } else {
@@ -803,7 +909,7 @@ fn apply_regions(
         let is_virtual = panel_items.map(|i| !i.is_empty()).unwrap_or(false);
         match kind {
             Kind::Fill => {
-                let piece = unsafe { CreateRoundRectRgn(l, t, r + 1, b + 1, RADIUS, RADIUS) };
+                let piece = unsafe { CreateRoundRectRgn(l, t, r + 1, b + 1, radius, radius) };
                 unsafe {
                     CombineRgn(region, region, piece, RGN_OR);
                     DeleteObject(piece);
@@ -841,9 +947,7 @@ fn apply_regions(
                     let list = panel_items.unwrap();
                     let dx_screen = panel.rect_screen.0 - panel.rect_client.0 - ox;
                     let dy_screen = panel.rect_screen.1 - panel.rect_client.1 - oy;
-                    for (slot_index, (&(sx, sy), item)) in
-                        panel.slots_client.iter().zip(list).enumerate()
-                    {
+                    for (&(sx, sy), item) in panel.slots_client.iter().zip(list) {
                         icon_cells.push(IconCell {
                             rect: RECT {
                                 left: sx + dx_screen,
@@ -855,7 +959,6 @@ fn apply_regions(
                             path: item.path.clone(),
                             icon: cached_icon(&item.path),
                             panel: panel_index,
-                            slot: slot_index,
                         });
                     }
                 }
@@ -864,15 +967,15 @@ fn apply_regions(
                 // Single 2 px frame. The old 1 px ring plus an inner hairline
                 // turned into two blurry grey smudges once DWM scaled the
                 // DPI-unaware window — the "特别丑" edge.
-                let outer = unsafe { CreateRoundRectRgn(l, t, r + 1, b + 1, RADIUS, RADIUS) };
+                let outer = unsafe { CreateRoundRectRgn(l, t, r + 1, b + 1, radius, radius) };
                 let hole = unsafe {
                     CreateRoundRectRgn(
                         l + 2,
                         t + 2,
                         r - 1,
                         b - 1,
-                        (RADIUS - 4).max(2),
-                        (RADIUS - 4).max(2),
+                        (radius - 4).max(2),
+                        (radius - 4).max(2),
                     )
                 };
                 unsafe {
@@ -894,7 +997,7 @@ fn apply_regions(
                     left: l + TITLE_PAD_X,
                     top: t + 7,
                     right: l + TITLE_PAD_X + text_w + 2 * TITLE_PAD_X + TITLE_DOT_ROOM,
-                    bottom: t + 7 + TITLE_PILL_H,
+                    bottom: t + 7 + pill_h,
                 };
                 let piece = unsafe {
                     CreateRoundRectRgn(
@@ -902,8 +1005,8 @@ fn apply_regions(
                         pill.top,
                         pill.right + 1,
                         pill.bottom + 1,
-                        TITLE_PILL_H / 2,
-                        TITLE_PILL_H / 2,
+                        pill_h / 2,
+                        pill_h / 2,
                     )
                 };
                 unsafe {
@@ -940,6 +1043,7 @@ fn apply_regions(
         kind,
         pills,
         font,
+        scale,
         fills,
         cards,
         panels,
@@ -972,13 +1076,14 @@ fn measure_text(dc: windows_sys::Win32::Graphics::Gdi::HDC, text: &str) -> i32 {
     (rc.right - rc.left).max(0)
 }
 
-unsafe fn create_font() -> windows_sys::Win32::Graphics::Gdi::HFONT {
+unsafe fn create_font(scale: f32) -> windows_sys::Win32::Graphics::Gdi::HFONT {
     let face: Vec<u16> = "Microsoft YaHei UI"
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
+    let height = -crate::organizer::scaled_px(-TITLE_FONT_H, scale);
     CreateFontW(
-        TITLE_FONT_H, 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr(),
+        height, 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr(),
     )
 }
 
@@ -1264,7 +1369,7 @@ unsafe extern "system" fn boxbg_wnd_proc(hwnd: HWND, msg: u32, wp: usize, lp: is
                     // Select on press so the state is visible immediately;
                     // double-click still opens (WM_LBUTTONDBLCLK) and the
                     // right button still shows the native menu.
-                    let key = Some((cell.panel, cell.slot));
+                    let key = Some(cell.path.clone());
                     *SELECTED_ITEM.lock().unwrap_or_else(|e| e.into_inner()) = key;
                     repaint_cards();
                     return 0;
@@ -1316,7 +1421,7 @@ unsafe extern "system" fn boxbg_wnd_proc(hwnd: HWND, msg: u32, wp: usize, lp: is
             drop(state);
             // Virtual-item hover: track in HOVER_ITEM, invalidate on change.
             if kind == Some(Kind::Fill) && !ptr.is_null() {
-                let found = item_under(&*ptr, mx, my).map(|c| (c.panel, c.slot));
+                let found = item_under(&*ptr, mx, my).map(|c| c.path.clone());
                 let mut hover_slot = HOVER_ITEM.lock().unwrap_or_else(|e| e.into_inner());
                 if *hover_slot != found {
                     if found.is_some() && hover_slot.is_none() {
@@ -1513,7 +1618,9 @@ unsafe extern "system" fn boxbg_wnd_proc(hwnd: HWND, msg: u32, wp: usize, lp: is
                 // Vertical glass gradient: accent-tinted top fading to white.
                 for (i, (rect, color)) in fills.iter().enumerate() {
                     let hovered = hover == Some(i);
-                    let bands = 8;
+                    // 24 bands keeps the frost smooth enough that no colour
+                    // steps are visible on a 300px-tall card at 150% DPI.
+                    let bands = 24;
                     let height = (rect.bottom - rect.top).max(bands);
                     let band_h = height / bands;
                     for k in 0..bands {
@@ -1547,9 +1654,8 @@ unsafe extern "system" fn boxbg_wnd_proc(hwnd: HWND, msg: u32, wp: usize, lp: is
                     }
                     let selection = SELECTED_ITEM.lock().unwrap_or_else(|e| e.into_inner()).clone();
                     for cell in &data.icon_cells {
-                        let key = (cell.panel, cell.slot);
-                        let hovered = hover_slot.as_ref() == Some(&key);
-                        let selected = selection.as_ref() == Some(&key);
+                        let hovered = hover_slot.as_ref() == Some(&cell.path);
+                        let selected = selection.as_ref() == Some(&cell.path);
                         if selected {
                             // Selected: brighter wash + a 2px accent border so
                             // the choice stays visible even with the pointer
@@ -1557,8 +1663,20 @@ unsafe extern "system" fn boxbg_wnd_proc(hwnd: HWND, msg: u32, wp: usize, lp: is
                             let brush = CreateSolidBrush(0x0046_3424);
                             FillRect(ps.hdc, &cell.rect, brush);
                             DeleteObject(brush);
+                            // Rounded frame to match the card chrome: a square
+                            // FrameRect looked like a sticker on a 20px-radius card.
                             let edge = CreateSolidBrush(0x00D9_8B4A);
-                            FrameRect(ps.hdc, &cell.rect, edge);
+                            let corner = crate::organizer::scaled_px(10, data.scale);
+                            let outline = CreateRoundRectRgn(
+                                cell.rect.left,
+                                cell.rect.top,
+                                cell.rect.right + 1,
+                                cell.rect.bottom + 1,
+                                corner,
+                                corner,
+                            );
+                            FrameRgn(ps.hdc, outline, edge, 2, 2);
+                            DeleteObject(outline);
                             DeleteObject(edge);
                         } else if hovered {
                             let brush = CreateSolidBrush(0x0032_2818);
@@ -1566,9 +1684,9 @@ unsafe extern "system" fn boxbg_wnd_proc(hwnd: HWND, msg: u32, wp: usize, lp: is
                             DeleteObject(brush);
                         }
                         let cw = cell.rect.right - cell.rect.left;
-                        let size = 44;
+                        let size = crate::organizer::scaled_px(44, data.scale);
                         let ix = cell.rect.left + (cw - size) / 2;
-                        let iy = cell.rect.top + 12;
+                        let iy = cell.rect.top + crate::organizer::scaled_px(12, data.scale);
                         if !cell.icon.is_null() {
                             unsafe {
                                 DrawIconEx(
@@ -1595,12 +1713,14 @@ unsafe extern "system" fn boxbg_wnd_proc(hwnd: HWND, msg: u32, wp: usize, lp: is
                             DeleteObject(brush);
                         }
                         if !data.font.is_null() {
-                            SetTextColor(ps.hdc, if hovered { 0x00F5_F2EF } else { 0x00D8_D2C8 });
+                            // Darker label on the pale frost: the old light
+                            // grey was nearly invisible on a bright wallpaper.
+                            SetTextColor(ps.hdc, if hovered || selected { 0x00F5_F2EF } else { 0x0080_8C98 });
                             let mut label_rect = RECT {
                                 left: cell.rect.left + 2,
-                                top: iy + size + 6,
+                                top: iy + size + crate::organizer::scaled_px(6, data.scale),
                                 right: cell.rect.right - 2,
-                                bottom: cell.rect.bottom - 4,
+                                bottom: cell.rect.bottom - crate::organizer::scaled_px(4, data.scale),
                             };
                             let label: Vec<u16> = cell.label.encode_utf16().collect();
                             unsafe {
@@ -1684,4 +1804,66 @@ fn fill_band_color(accent: u32, t: f32, hovered: bool) -> u32 {
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::organizer::VirtualItem;
+    use std::path::PathBuf;
+
+    fn item(name: &str, label: &str) -> VirtualItem {
+        VirtualItem { path: PathBuf::from(name), label: label.to_string() }
+    }
+
+    #[test]
+    fn fnv_hash_matches_known_vector() {
+        // Canonical FNV-1a 64-bit of "hello" (0xa430d84680aabd0b).
+        assert_eq!(hash_update(FNV_OFFSET, b"hello"), 0xa430_d846_80aa_bd0b);
+    }
+
+    #[test]
+    fn file_stamp_keeps_subsecond_precision() {
+        use std::time::{Duration, UNIX_EPOCH};
+        let dir = std::env::temp_dir().join(format!("nvdesk-stamp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("icon.txt");
+        std::fs::write(&file, b"x").unwrap();
+
+        let handle = std::fs::File::options().write(true).open(&file).unwrap();
+        handle.set_modified(UNIX_EPOCH + Duration::from_millis(1_200)).unwrap();
+        assert_eq!(file_stamp(&file), 1_200_000_000);
+        handle.set_modified(UNIX_EPOCH + Duration::from_millis(1_800)).unwrap();
+        assert_eq!(
+            file_stamp(&file),
+            1_800_000_000,
+            "same-second replacement must invalidate the icon cache"
+        );
+        drop(handle);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn item_digest_distinguishes_real_mode_from_empty_virtual_card() {
+        assert_eq!(virtual_items_digest(None), 0);
+        assert_eq!(virtual_items_digest(Some(&[])), FNV_OFFSET);
+    }
+
+    #[test]
+    fn item_digest_is_order_independent() {
+        let a = [item("a.txt", "a"), item("b.txt", "b")];
+        let b = [item("b.txt", "b"), item("a.txt", "a")];
+        assert_eq!(virtual_items_digest(Some(&a)), virtual_items_digest(Some(&b)));
+    }
+
+    #[test]
+    fn item_digest_detects_same_count_rename_and_replacement() {
+        let original = [item("a.txt", "a")];
+        let renamed = [item("b.txt", "b")];
+        let same_label_new_path = [item("b.txt", "a")];
+        let baseline = virtual_items_digest(Some(&original));
+        assert_ne!(baseline, virtual_items_digest(Some(&renamed)));
+        assert_ne!(baseline, virtual_items_digest(Some(&same_label_new_path)));
+        assert_eq!(baseline, virtual_items_digest(Some(&original)));
+    }
 }
