@@ -47,12 +47,16 @@ if (-not (Test-Path -LiteralPath $Target)) {
 }
 
 $workingDir = Split-Path -Parent $Target
+# Resolve folders via the registry, not $env:*: deploys can run from stripped
+# shells (CI / scheduled tasks / sandboxed exec) where APPDATA is unset — the
+# same trap deploy_workshop.py already patches for the daemon it launches.
+$roamingAppData = [Environment]::GetFolderPath('ApplicationData')
 $linkPaths = @(
     (Join-Path ([Environment]::GetFolderPath('Desktop')) 'nvdesk.lnk'),
-    (Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\nvdesk.lnk')
+    (Join-Path $roamingAppData 'Microsoft\Windows\Start Menu\Programs\nvdesk.lnk')
 )
 if (-not $NoStartup) {
-    $linkPaths += (Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Startup\nvdesk.lnk')
+    $linkPaths += (Join-Path $roamingAppData 'Microsoft\Windows\Start Menu\Programs\Startup\nvdesk.lnk')
 }
 
 $shell = New-Object -ComObject WScript.Shell
