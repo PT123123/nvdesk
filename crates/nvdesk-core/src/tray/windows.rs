@@ -21,7 +21,7 @@ use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, FILE_MAP, FILE_MAP_READ,
     FILE_MAP_WRITE, PAGE_READWRITE,
 };
-use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentProcessId};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
 };
@@ -31,8 +31,9 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, FindWindowW, GetClassNameW, GetCursorPos, GetWindowLongPtrW,
-    WindowFromPoint, InsertMenuItemW, LoadIconW, LoadImageW, PeekMessageW, PostMessageW,
+    DispatchMessageW, FindWindowExW, FindWindowW, GetClassNameW, GetCursorPos,
+    GetWindowLongPtrW, GetWindowThreadProcessId, WindowFromPoint, InsertMenuItemW, LoadIconW,
+    LoadImageW, PeekMessageW, PostMessageW, SendMessageTimeoutW, SMTO_ABORTIFHUNG,
     RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetWindowLongPtrW, TrackPopupMenu,
     TranslateMessage,
     GWLP_USERDATA,
@@ -741,15 +742,59 @@ fn hit_is_desktop_surface(pt: POINT) -> bool {
 }
 
 /// Close the Explorer's own desktop menu (the popup window class #32768).
-fn close_foreign_desktop_menus() -> bool {
+///
+/// The close MUST be synchronous and verified. The old version posted
+/// WM_CLOSE asynchronously and slept a fixed 140ms "beat" before opening our
+/// menu; on a busy shell Explorer's TrackPopupMenu could open *after* that
+/// beat and steal focus back, so the two menus alternated on screen (the
+/// "next wallpaper / native menu keeps switching" symptom). Sending WM_CLOSE
+/// with SendMessageTimeout waits until Explorer's modal menu loop actually
+/// unwinds, and the loop below keeps closing until no #32768 window survives.
+unsafe fn close_foreign_desktop_menus() -> bool {
+    let class = wide_null("#32768");
+    let self_pid = GetCurrentProcessId();
     let mut closed_any = false;
-    for _ in 0..3 {
-        let menu = unsafe { FindWindowW(wide_null("#32768").as_ptr(), std::ptr::null()) };
-        if !menu.is_null() {
-            unsafe { PostMessageW(menu, WM_CLOSE, 0, 0) };
+    // #32768 is the window class for ALL popup menus, ours included. Enumerate
+    // every one of them and only close those owned by another process — closing
+    // our own would tear down the menu we are about to show. WM_CLOSE is sent
+    // synchronously so Explorer's modal TrackPopupMenu loop really unwinds.
+    // Bounded passes + window count so a pathological shell cannot hang us.
+    for _ in 0..8 {
+        let mut any_foreign = false;
+        let mut cursor: HWND = std::ptr::null_mut();
+        loop {
+            let menu = FindWindowExW(
+                std::ptr::null_mut(),
+                cursor,
+                class.as_ptr(),
+                std::ptr::null(),
+            );
+            if menu.is_null() {
+                break;
+            }
+            cursor = menu;
+            let mut menu_pid: u32 = 0;
+            GetWindowThreadProcessId(menu, &mut menu_pid);
+            if menu_pid == self_pid {
+                continue;  // our own menu: never close it
+            }
+            any_foreign = true;
             closed_any = true;
+            let mut result: usize = 0;
+            SendMessageTimeoutW(
+                menu,
+                WM_CLOSE,
+                0,
+                0,
+                SMTO_ABORTIFHUNG,
+                200,
+                &mut result as *mut usize,
+            );
         }
-        std::thread::sleep(std::time::Duration::from_millis(40));
+        if !any_foreign {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
     }
     closed_any
 }
@@ -763,7 +808,7 @@ pub fn take_over_desktop_menu_at(x: i32, y: i32) -> bool {
     if !hit_is_desktop_surface(pt) {
         return false;
     }
-    close_foreign_desktop_menus();
+    unsafe { close_foreign_desktop_menus() };
     let Some(hwnd) = TRAY_HWND.get() else {
         return false;
     };
@@ -807,18 +852,57 @@ fn spawn_desktop_menu_poller() {
                 if !hit_is_desktop_surface(pt) {
                     continue;
                 }
-                // wait for the button release, then a beat for Explorer's own
-                // desktop menu to appear
+                // Wait for the button release.
                 loop {
                     std::thread::sleep(std::time::Duration::from_millis(20));
                     if GetAsyncKeyState(VK_RBUTTON) as u16 & 0x8000 == 0 {
                         break;
                     }
                 }
-                std::thread::sleep(std::time::Duration::from_millis(140));
-                // close the Explorer desktop menu if it opened, then open the
-                // nvdesk desktop menu at the click position
+                // Deterministic handover: wait for Explorer's menu to actually
+                // appear, then close it synchronously and VERIFY it is gone.
+                // A fixed sleep used to race Explorer — if its menu opened a
+                // few ms late it would pop back over ours (the flicker where
+                // "next wallpaper" and the native menu kept switching).
+                // Bounded by 400ms so a right-click on a slow shell still gets
+                // a menu instead of nothing.
+                let class = wide_null("#32768");
+                let self_pid = GetCurrentProcessId();
+                let deadline = std::time::Instant::now()
+                    + std::time::Duration::from_millis(400);
+                loop {
+                    let mut cursor: HWND = std::ptr::null_mut();
+                    let mut foreign_seen = false;
+                    loop {
+                        let menu = FindWindowExW(
+                            std::ptr::null_mut(), cursor, class.as_ptr(), std::ptr::null(),
+                        );
+                        if menu.is_null() {
+                            break;
+                        }
+                        cursor = menu;
+                        let mut menu_pid: u32 = 0;
+                        GetWindowThreadProcessId(menu, &mut menu_pid);
+                        if menu_pid != self_pid {
+                            foreign_seen = true;
+                            break;
+                        }
+                    }
+                    if foreign_seen {
+                        close_foreign_desktop_menus();
+                        break;
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                // Open the nvdesk desktop menu at the click position.
                 take_over_desktop_menu_at(pt.x, pt.y);
+                // Belt-and-braces: if Explorer still managed to pop a menu
+                // after ours (a delayed WM_CONTEXTMENU), close it now so only
+                // the nvdesk menu remains on screen.
+                close_foreign_desktop_menus();
                 // debounce so one right-click cannot queue multiple menus
                 while GetAsyncKeyState(VK_RBUTTON) as u16 & 0x8000 != 0 {
                     std::thread::sleep(std::time::Duration::from_millis(30));
