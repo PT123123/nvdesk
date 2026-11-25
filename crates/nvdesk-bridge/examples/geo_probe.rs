@@ -74,6 +74,28 @@ fn main() {
 
         // Map one icon client point through the list view into physical screen.
         let args: Vec<i32> = std::env::args().skip(1).filter_map(|a| a.parse().ok()).collect();
+        if args.len() == 3 && std::env::args().nth(1).as_deref() == Some("postmove") {
+            // args: postmove <index> <x> <y> — proves the live drag follower's
+            // POSTED cross-process moves actually relocate an icon.
+            let (index, x, y) = (args[0], args[1], args[2]);
+            match nvdesk_bridge::icons::IconMover::open() {
+                Ok(mut mover) => match mover.post_positions(&[(index, x, y)]) {
+                    Ok(n) => println!("[geo] posted {n} position(s)"),
+                    Err(error) => println!("[geo] post failed: {error:#}"),
+                },
+                Err(error) => println!("[geo] mover failed: {error:#}"),
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            if let Ok(snap) = nvdesk_bridge::icons::snapshot_icons() {
+                if let Some(icon) = snap.icons.iter().find(|i| i.index == index) {
+                    println!(
+                        "[geo] after post: #{} ({},{}) {:?}",
+                        icon.index, icon.x, icon.y, icon.label
+                    );
+                }
+            }
+            return;
+        }
         if args.len() == 5 && std::env::args().nth(1).as_deref() == Some("scan") {
             // args: scan x0 y0 x1 y1 step — report every point that hits a
             // card window (useful when user windows cover parts of them).

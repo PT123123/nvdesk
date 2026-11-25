@@ -20,7 +20,7 @@
 
 #![cfg(windows)]
 
-use crate::organizer::{LiveDragHandle, Panel};
+use crate::organizer::{LiveDrag, Panel};
 use anyhow::{anyhow, Result};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Mutex, OnceLock};
@@ -49,10 +49,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 
 /// Panel corner radius (px).
-const RADIUS: i32 = 18;
-/// Inner hairline of the rim: a dimmer second line 3 px inside the bright
-/// outer line — the classic glass double-edge.
-const RIM_INNER_RGB: u32 = 0x00D0_BA_A8; // 0x00BBGGRR → #A8BAD0
+const RADIUS: i32 = 20;
 /// Cool glass tint for cards without an accent colour, blended into white at
 /// the top of the fill gradient.
 const GLASS_TINT_RGB: u32 = 0x00EE_C4_9E; // 0x00BBGGRR → #9EC4EE
@@ -66,8 +63,8 @@ const TITLE_DOT_ROOM: i32 = 12;
 const PENDING_HOLD_MS: u64 = 10_000;
 /// Fill: barely-there frost (20 % white).
 const FILL_ALPHA: u8 = 52;
-/// Hairline rim: crisp but translucent cool white.
-const RIM_ALPHA: u8 = 130;
+/// Card frame: crisp translucent cool white (a single 2 px band).
+const RIM_ALPHA: u8 = 150;
 const RIM_RGB: u32 = 0x00FF_FA_F7; // 0x00BBGGRR → #F7FAFF
 /// Title pill: iOS-style white tag, dark text, nearly opaque.
 const TITLE_ALPHA: u8 = 235;
@@ -141,9 +138,11 @@ fn repaint_cards() {
     }
 }
 
-/// Layout signature: repaint only when the cards actually change.
+/// Layout signature: repaint only when the cards actually change (the second
+/// element tracks whether the region currently carries icon holes — drag
+/// frames skip them, so the flag forces a rebuild on the drag↔hold flips).
 #[derive(Debug, Clone, PartialEq)]
-struct Signature(Vec<(i32, i32, i32, i32, Option<String>, Option<u32>, u8)>);
+struct Signature(Vec<(i32, i32, i32, i32, Option<String>, Option<u32>, u8)>, bool);
 
 struct RenderState {
     fill: Option<HWND>,
@@ -154,9 +153,9 @@ struct RenderState {
     /// Last painted drag frame (card index, dx, dy) — skips repaints while a
     /// released drag holds the same snapped cell.
     last_active: Option<(usize, i32, i32)>,
-    /// Live drag follower: open cross-process mover + the cumulative cell
-    /// offset the icons currently sit at. Some only while the button is down.
-    live: Option<(LiveDragHandle, i32, i32)>,
+    /// Live drag follower (dedicated thread) + the last cell offset queued
+    /// for it. Some only while the button is down.
+    live: Option<(LiveDrag, i32, i32)>,
 }
 
 enum BgCmd {
@@ -283,7 +282,7 @@ fn worker_loop(rx: std::sync::mpsc::Receiver<BgCmd>) {
                     state.last_active = None;
                     state.live = None;
                     let panels = state.panels.clone();
-                    if let Err(error) = show_on_worker(&mut state, &panels, false) {
+                    if let Err(error) = show_on_worker(&mut state, &panels, false, true) {
                         tracing::warn!(error = %error, "boxbg show failed");
                     }
                     last_refresh = std::time::Instant::now();
@@ -340,60 +339,54 @@ fn worker_loop(rx: std::sync::mpsc::Receiver<BgCmd>) {
                 None
             };
             if let Some(active) = &active {
-                // The glass snaps to whole icon cells WHILE dragging — the
-                // same snap the release commits — so what the user sees is
-                // exactly where the card will land, with no jump on release.
-                // A held drag would repaint the same frame every 30 ms; paint
-                // only when the snapped cell actually changed (or the periodic
-                // refresh is due).
-                let (cw, ch) = state
-                    .panels
-                    .get(active.card)
-                    .map(|p| p.cell)
-                    .unwrap_or((75, 122));
-                let snap = |v: i32, cell: i32| {
-                    let cell = cell.max(1);
-                    ((v as f32 / cell as f32).round() as i32) * cell
-                };
-                let snapped = Drag {
-                    dx: snap(active.dx, cw),
-                    dy: snap(active.dy, ch),
-                    ..active.clone()
-                };
-                let key = (active.card, snapped.dx, snapped.dy);
+                // The glass tracks the pointer smoothly; the icons follow in
+                // whole cells behind it (live drag on its own thread) and the
+                // release snaps to the nearest cell. Drag frames repaint
+                // WITHOUT the icon holes: the mouse is captured here anyway,
+                // and punching 90+ holes per frame on top of the icon stream
+                // is what made dragging feel sluggish.
+                let with_holes = drag_card.is_none(); // hold frames keep holes
+                let key = (active.card, active.dx, active.dy);
                 let refresh_due =
                     last_refresh.elapsed() >= std::time::Duration::from_millis(REFRESH_MS);
                 if state.last_active != Some(key) || refresh_due {
-                    let display = panels_with_drag(&state.panels, &Some(snapped.clone()));
-                    if let Err(error) = show_on_worker(&mut state, &display, true) {
+                    let display = panels_with_drag(&state.panels, &Some(active.clone()));
+                    if let Err(error) = show_on_worker(&mut state, &display, true, with_holes) {
                         tracing::warn!(error = %error, "boxbg drag repaint failed");
                     }
                     last_refresh = std::time::Instant::now();
                 }
-                // While the button is still down, carry the REAL icons along
-                // cell by cell (fire-and-forget; the arrange on release
-                // re-verifies everything). The parked drag watcher must not
-                // see these transient positions — LiveDragHandle holds
-                // ARRANGING for its whole lifetime.
+                // Carry the REAL icons along cell by cell on the follower
+                // thread (fire-and-forget; the arrange on release re-verifies
+                // everything). The parked drag watcher must not see these
+                // transient positions — the follower holds ARRANGING.
                 if let Some(card) = drag_card {
-                    let (cells_x, cells_y) = (snapped.dx / cw.max(1), snapped.dy / ch.max(1));
+                    let (cw, ch) = state
+                        .panels
+                        .get(card)
+                        .map(|p| p.cell)
+                        .unwrap_or((75, 122));
+                    let (cells_x, cells_y) = (
+                        ((active.dx as f32 / cw.max(1) as f32).round() as i32),
+                        ((active.dy as f32 / ch.max(1) as f32).round() as i32),
+                    );
                     let mut live = state.live.take();
                     if live.is_none() {
+                        // Start tracking from the BASE plan (0,0) — exactly what
+                        // the follower thread assumes its icons sit at. Seeding
+                        // with the current cells instead would swallow the first
+                        // shift of a fast flick (first frame already >0 cells),
+                        // leaving the icons behind until the NEXT cell change.
                         live = crate::organizer::begin_live_drag()
                             .ok()
-                            .map(|handle| (handle, cells_x, cells_y));
+                            .map(|handle| (handle, 0, 0));
                     }
                     if let Some((handle, from_x, from_y)) = &mut live {
                         if (*from_x, *from_y) != (cells_x, cells_y) {
                             if let Some(group) =
                                 state.panels.get(card).map(|p| p.group_title.clone())
                             {
-                                handle.shift(
-                                    &state.panels,
-                                    &group,
-                                    (*from_x, *from_y),
-                                    (cells_x, cells_y),
-                                );
+                                handle.shift(&state.panels, &group, (cells_x, cells_y));
                             }
                             *from_x = cells_x;
                             *from_y = cells_y;
@@ -408,10 +401,12 @@ fn worker_loop(rx: std::sync::mpsc::Receiver<BgCmd>) {
                 state.last_active = None;
                 if was_dragging {
                     // Snap back to the real layout; the daemon re-arranges the
-                    // icons to the committed cells in parallel.
+                    // icons to the committed cells in parallel. Drag frames
+                    // painted hole-less regions — the signature's holes flag
+                    // differs, so this repaint rebuilds them.
                     was_dragging = false;
                     let panels = state.panels.clone();
-                    if let Err(error) = show_on_worker(&mut state, &panels, true) {
+                    if let Err(error) = show_on_worker(&mut state, &panels, true, true) {
                         tracing::warn!(error = %error, "boxbg drag restore failed");
                     }
                 }
@@ -426,7 +421,7 @@ fn worker_loop(rx: std::sync::mpsc::Receiver<BgCmd>) {
                 if last_refresh.elapsed() >= std::time::Duration::from_millis(REFRESH_MS) {
                     last_refresh = std::time::Instant::now();
                     let panels = state.panels.clone();
-                    if let Err(error) = show_on_worker(&mut state, &panels, true) {
+                    if let Err(error) = show_on_worker(&mut state, &panels, true, true) {
                         tracing::warn!(error = %error, "boxbg refresh failed");
                     }
                 }
@@ -450,7 +445,12 @@ fn hide_all(state: &RenderState) {
 /// `WM_WINDOWPOSCHANGING` does not block it.
 static ALLOW_HIDE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-fn show_on_worker(state: &mut RenderState, panels: &[Panel], force: bool) -> Result<()> {
+fn show_on_worker(
+    state: &mut RenderState,
+    panels: &[Panel],
+    force: bool,
+    with_holes: bool,
+) -> Result<()> {
     // The desktop shell (Progman/DefView) must be alive: painting cards over a
     // dead shell only adds more black to an already black desktop.
     let host = crate::icons::shell_host_window() as HWND;
@@ -494,6 +494,7 @@ fn show_on_worker(state: &mut RenderState, panels: &[Panel], force: bool) -> Res
                 )
             })
             .collect(),
+        with_holes,
     );
     let changed = state.signature.as_ref() != Some(&signature);
 
@@ -504,9 +505,9 @@ fn show_on_worker(state: &mut RenderState, panels: &[Panel], force: bool) -> Res
 
     if changed {
         let offset = (left, top);
-        apply_regions(fill, Kind::Fill, panels, offset);
-        apply_regions(rim, Kind::Rim, panels, offset);
-        apply_regions(title, Kind::Title, panels, offset);
+        apply_regions(fill, Kind::Fill, panels, offset, with_holes);
+        apply_regions(rim, Kind::Rim, panels, offset, with_holes);
+        apply_regions(title, Kind::Title, panels, offset, with_holes);
         state.signature = Some(signature);
     }
 
@@ -603,7 +604,16 @@ fn ensure_window(slot: &mut Option<HWND>, kind: Kind) -> Result<HWND> {
 }
 
 /// Replace the window's region (and its paint data) for one layout.
-fn apply_regions(hwnd: HWND, kind: Kind, panels: &[Panel], offset: (i32, i32)) {
+/// `with_holes` punches the icon click-through slots; drag frames skip them
+/// (the mouse is captured by this window anyway, and 90+ region ops per
+/// frame are what made dragging feel sluggish).
+fn apply_regions(
+    hwnd: HWND,
+    kind: Kind,
+    panels: &[Panel],
+    offset: (i32, i32),
+    with_holes: bool,
+) {
     let (ox, oy) = offset;
     let region = unsafe { CreateRectRgn(0, 0, 0, 0) };
     let mut pills: Vec<(RECT, String, u32, usize)> = Vec::new();
@@ -641,22 +651,25 @@ fn apply_regions(hwnd: HWND, kind: Kind, panels: &[Panel], offset: (i32, i32)) {
                 // Punch out every icon's click cell so the REAL desktop icon
                 // below still gets mouse messages. Slots are list-view client
                 // coords; shift by the client→screen delta, then by the
-                // window origin to land in our window-local space.
-                let (cw, ch) = panel.cell;
-                let dx_screen = panel.rect_screen.0 - panel.rect_client.0 - ox;
-                let dy_screen = panel.rect_screen.1 - panel.rect_client.1 - oy;
-                for &(sx, sy) in &panel.slots_client {
-                    let hole = unsafe {
-                        CreateRectRgn(
-                            sx + dx_screen,
-                            sy + dy_screen,
-                            sx + dx_screen + cw,
-                            sy + dy_screen + ch,
-                        )
-                    };
-                    unsafe {
-                        CombineRgn(region, region, hole, RGN_DIFF);
-                        DeleteObject(hole);
+                // window origin to land in our window-local space. Drag
+                // frames skip the punching entirely.
+                if with_holes {
+                    let (cw, ch) = panel.cell;
+                    let dx_screen = panel.rect_screen.0 - panel.rect_client.0 - ox;
+                    let dy_screen = panel.rect_screen.1 - panel.rect_client.1 - oy;
+                    for &(sx, sy) in &panel.slots_client {
+                        let hole = unsafe {
+                            CreateRectRgn(
+                                sx + dx_screen,
+                                sy + dy_screen,
+                                sx + dx_screen + cw,
+                                sy + dy_screen + ch,
+                            )
+                        };
+                        unsafe {
+                            CombineRgn(region, region, hole, RGN_DIFF);
+                            DeleteObject(hole);
+                        }
                     }
                 }
                 fills.push((
@@ -666,44 +679,27 @@ fn apply_regions(hwnd: HWND, kind: Kind, panels: &[Panel], offset: (i32, i32)) {
                 cards.push(RECT { left: l, top: t, right: r, bottom: b });
             }
             Kind::Rim => {
-                // Double-edge glass: a bright 1 px rim plus a dimmer hairline
-                // 3 px inside. WM_PAINT fills the rects in two colours and the
-                // region decides which pixels survive.
+                // Single 2 px frame. The old 1 px ring plus an inner hairline
+                // turned into two blurry grey smudges once DWM scaled the
+                // DPI-unaware window — the "特别丑" edge.
                 let outer = unsafe { CreateRoundRectRgn(l, t, r + 1, b + 1, RADIUS, RADIUS) };
-                let outer_hole = unsafe {
-                    CreateRoundRectRgn(l + 1, t + 1, r, b, (RADIUS - 2).max(2), (RADIUS - 2).max(2))
-                };
-                let inner = unsafe {
+                let hole = unsafe {
                     CreateRoundRectRgn(
-                        l + 3,
-                        t + 3,
-                        r - 2,
-                        b - 2,
-                        (RADIUS - 6).max(2),
-                        (RADIUS - 6).max(2),
-                    )
-                };
-                let inner_hole = unsafe {
-                    CreateRoundRectRgn(
-                        l + 4,
-                        t + 4,
-                        r - 3,
-                        b - 3,
-                        (RADIUS - 8).max(2),
-                        (RADIUS - 8).max(2),
+                        l + 2,
+                        t + 2,
+                        r - 1,
+                        b - 1,
+                        (RADIUS - 4).max(2),
+                        (RADIUS - 4).max(2),
                     )
                 };
                 unsafe {
-                    CombineRgn(outer, outer, outer_hole, RGN_DIFF);
-                    CombineRgn(inner, inner, inner_hole, RGN_DIFF);
+                    CombineRgn(outer, outer, hole, RGN_DIFF);
                     CombineRgn(region, region, outer, RGN_OR);
-                    CombineRgn(region, region, inner, RGN_OR);
                     DeleteObject(outer);
-                    DeleteObject(outer_hole);
-                    DeleteObject(inner);
-                    DeleteObject(inner_hole);
+                    DeleteObject(hole);
                 }
-                // The rect list drives the two-tone paint below (colour unused).
+                // The rect list drives the plain paint below (colour unused).
                 fills.push((RECT { left: l, top: t, right: r, bottom: b }, 0));
             }
             Kind::Title => {
@@ -1030,17 +1026,6 @@ unsafe extern "system" fn boxbg_wnd_proc(hwnd: HWND, msg: u32, wp: usize, lp: is
             }
         }
         WM_SETCURSOR => {
-            // The card body is a drag handle: show the move cursor over it.
-            // Icon holes sit outside the window region, so the icons under
-            // them keep Explorer's own cursor.
-            if kind == Some(Kind::Fill) && (wp & 0xFFFF) == HTCLIENT as usize {
-                SetCursor(LoadCursorW(std::ptr::null_mut(), IDC_SIZEALL as _));
-                1
-            } else {
-                DefWindowProcW(hwnd, msg, wp, lp)
-            }
-        }
-        WM_SETCURSOR => {
             // Card body AND title pill are drag handles: show the move cursor
             // over them. Icon holes sit outside the window region, so the
             // icons under them keep Explorer's own cursor.
@@ -1219,23 +1204,10 @@ unsafe extern "system" fn boxbg_wnd_proc(hwnd: HWND, msg: u32, wp: usize, lp: is
                 FillRect(ps.hdc, &rc, brush);
                 DeleteObject(brush);
             } else if kind == Some(Kind::Rim) {
-                // Two-tone double edge: the region keeps only the outer ring
-                // and the inner hairline, so two rect fills suffice.
                 for (rect, _) in fills {
                     let brush = CreateSolidBrush(RIM_RGB);
                     FillRect(ps.hdc, rect, brush);
                     DeleteObject(brush);
-                    let inner = RECT {
-                        left: rect.left + 1,
-                        top: rect.top + 1,
-                        right: rect.right - 1,
-                        bottom: rect.bottom - 1,
-                    };
-                    if inner.right > inner.left && inner.bottom > inner.top {
-                        let brush = CreateSolidBrush(RIM_INNER_RGB);
-                        FillRect(ps.hdc, &inner, brush);
-                        DeleteObject(brush);
-                    }
                 }
             } else {
                 // Vertical glass gradient: accent-tinted top fading to white.
