@@ -42,7 +42,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
-    DrawIconEx, GetClientRect, GetCursorPos, GetWindow, GetWindowLongPtrW, HTCLIENT, HTTRANSPARENT,
+    DrawIconEx, FindWindowW, GetClientRect, GetCursorPos, GetWindow, GetWindowLongPtrW,
+    HTCLIENT, HTTRANSPARENT,
     HICON, IDC_ARROW, IsIconic, IsWindow, LoadCursorW, PeekMessageW, PM_REMOVE, PostMessageW,
     RegisterClassW, SetCursor, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos,
     ShowWindow, TrackPopupMenu,
@@ -552,6 +553,13 @@ fn hide_all(state: &RenderState) {
     ALLOW_HIDE.store(false, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// The engine's video-wallpaper window (raised, bottom band). Virtual cards
+/// anchor directly above it so they ride on top of the video.
+fn engine_video_window() -> HWND {
+    let class: Vec<u16> = "nvdesk_engine_window".encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe { FindWindowW(class.as_ptr(), std::ptr::null_mut()) }
+}
+
 /// Set while we hide the cards ourselves so the veto in
 /// `WM_WINDOWPOSCHANGING` does not block it.
 static ALLOW_HIDE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -562,10 +570,16 @@ fn show_on_worker(
     force: bool,
     with_holes: bool,
 ) -> Result<()> {
-    // The desktop shell (Progman/DefView) must be alive: painting cards over a
-    // dead shell only adds more black to an already black desktop.
-    let host = crate::icons::shell_host_window() as HWND;
-    if host.is_null() {
+    // Virtual cards (ADR 0002) ride on top of the engine's video layer and
+    // never touch Explorer's shell, so they skip the shell-health gate and
+    // anchor on the engine's raised video window instead of the desktop host.
+    let virtual_mode = state.items.values().any(|items| !items.is_empty());
+    let host = if virtual_mode {
+        engine_video_window()
+    } else {
+        crate::icons::shell_host_window() as HWND
+    };
+    if !virtual_mode && host.is_null() {
         hide_all(state);
         state.signature = None;
         return Ok(());
@@ -660,7 +674,8 @@ fn show_on_worker(
 /// `HWND_BOTTOM` alone is not enough: pressing Win+D raises the desktop above
 /// the normal windows, so a bottom-placed window ends up *behind* the
 /// wallpaper. Inserting directly below whatever sits above the desktop keeps
-/// the cards in the desktop band in both states.
+/// the cards in the desktop band in both states. Virtual mode anchors on the
+/// ENGINE's raised video window instead — same band, above the video layer.
 unsafe fn place_above_desktop(
     host: HWND,
     fill: HWND,

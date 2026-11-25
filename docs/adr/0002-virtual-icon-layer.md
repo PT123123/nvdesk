@@ -1,6 +1,9 @@
 # ADR 0002：桌面格子图标层基底——真图标路线的上限与虚拟层原型（2026-11-25）
 
-状态：原型评估中（用户反馈"挺卡，基底从一开始就有问题，上限不高"后立项）
+状态：**路线 A 已上线为默认**（v1.3.12 起 `organizer.virtual_icons = true`；
+真图标路线保留为回退路径，`= false` 可切回）。原型即 icon_layer_probe
+（crates/nvdesk-bridge/examples/icon_layer_probe.rs），卡片实现见 boxbg.rs
+虚拟分支与 organizer.rs `arrange_virtual`。
 测试机：Windows 11 25H2 (10.0.26200) · 三联屏虚拟桌面 6960×2169
 
 ## 1. 背景
