@@ -1135,6 +1135,25 @@ fn settled_skip(previous: &Settle, index: i32, target: (i32, i32), current: (i32
 pub struct OrganizeOutput {
     pub report: OrganizeReport,
     pub panels: Vec<Panel>,
+    /// Virtual-mode only: the file items behind each card (key = raw group
+    /// title, slot order matches `Panel.slots_client`). Real-icon mode leaves
+    /// this empty — the icons live in Explorer's list view instead.
+    pub virtual_items: HashMap<String, Vec<VirtualItem>>,
+}
+
+/// One self-drawn item of a virtual card (ADR 0002 route A): the file it opens
+/// and the label shown under the icon.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VirtualItem {
+    pub path: PathBuf,
+    pub label: String,
+}
+
+fn display_label(name: &str) -> String {
+    match std::path::Path::new(name).file_stem() {
+        Some(stem) if !stem.is_empty() => stem.to_string_lossy().to_string(),
+        _ => name.to_string(),
+    }
 }
 
 /// Depth counter of in-flight icon-moving passes (arrange passes AND live
@@ -1666,6 +1685,131 @@ pub fn arrange(
     Ok(OrganizeOutput {
         report: OrganizeReport { total, moved: moved_total, panels: panels.len(), unplaced },
         panels,
+        virtual_items: HashMap::new(),
+    })
+}
+
+/// Virtual-mode arrange (ADR 0002 route A): scan the desktop FOLDERS instead
+/// of Explorer's icon list view, classify, and lay out self-drawn cards. NO
+/// cross-process icon moves happen here — the real icon layer is hidden
+/// (list view SW_HIDE) and the cards draw their own icons and labels. Slots
+/// live in SCREEN coordinates (client == screen: no list view involved).
+pub fn arrange_virtual(
+    monitor: u32,
+    group_specs: &[GroupSpec],
+    options: &OrganizerOptions,
+) -> Result<OrganizeOutput> {
+    let mon = pick_monitor(monitor)?;
+
+    // Scan BOTH desktop roots; the user desktop shadows Public Desktop.
+    let mut scan = scan_desktop(&desktop_dir());
+    let public = PathBuf::from(r"C:\Users\Public\Desktop");
+    let mut seen: HashSet<String> = scan.iter().map(|i| i.name.to_lowercase()).collect();
+    for item in scan_desktop(&public) {
+        if seen.insert(item.name.to_lowercase()) {
+            scan.push(item);
+        }
+    }
+
+    let labels: Vec<String> = scan.iter().map(|i| i.name.clone()).collect();
+    let cards = classify_labels(&labels, &scan, group_specs, options);
+
+    let mut groups: Vec<PanelGroup> = Vec::new();
+    for (index, spec) in group_specs.iter().enumerate() {
+        if !spec.enabled {
+            continue;
+        }
+        let items: Vec<SlotItem> = scan
+            .iter()
+            .enumerate()
+            .zip(cards.iter())
+            .filter(|(_, card)| **card == Some(index))
+            .map(|((position, item), _)| SlotItem {
+                index: position as i32,
+                label: display_label(&item.name),
+            })
+            .collect();
+        if !items.is_empty() {
+            groups.push(PanelGroup { title: spec.title.as_str(), items, color: spec.color });
+        }
+    }
+    for group in &mut groups {
+        group.items.sort_by_key(|item| item.label.to_lowercase());
+    }
+
+    // Synthetic snapshot: the layout math is identical, the grid is ours.
+    // 96x116 px cells fit a 44 px icon plus a one-line label; lattice origin
+    // (0,0) makes client == screen, so no coordinate translation anywhere.
+    let synthetic = crate::icons::IconSnapshot {
+        icons: Vec::new(),
+        spacing: (96, 116),
+        lattice: (0, 0),
+        client: (mon.right - mon.left, mon.bottom - mon.top),
+        client_origin_screen: (0, 0),
+    };
+    let monitor_client = (mon.left, mon.top, mon.right, mon.bottom);
+    let mut panels = compute_panels(&groups, &synthetic, monitor_client, options);
+
+    // Persisted card offsets: shift slots AND rects (client == screen here).
+    let saved_offsets = load_offsets();
+    for panel in &mut panels {
+        let Some(&(dc, dr)) = saved_offsets.get(&panel.group_title) else {
+            continue;
+        };
+        if dc == 0 && dr == 0 {
+            continue;
+        }
+        let (dx, dy) = (dc * synthetic.spacing.0, dr * synthetic.spacing.1);
+        for slot in &mut panel.slots_client {
+            slot.0 += dx;
+            slot.1 += dy;
+        }
+        panel.rect_client.0 += dx;
+        panel.rect_client.1 += dy;
+        panel.rect_client.2 += dx;
+        panel.rect_client.3 += dy;
+        panel.rect_screen.0 += dx;
+        panel.rect_screen.1 += dy;
+        panel.rect_screen.2 += dx;
+        panel.rect_screen.3 += dy;
+    }
+
+    // Attach the real file items (slot order) — the background painter draws
+    // these instead of punching holes for Explorer's icons.
+    let mut virtual_items: HashMap<String, Vec<VirtualItem>> = HashMap::new();
+    let mut claimed = 0usize;
+    for panel in &panels {
+        let items: Vec<VirtualItem> = panel
+            .indices
+            .iter()
+            .filter_map(|&vid| scan.get(vid as usize))
+            .map(|item| VirtualItem { path: item.path.clone(), label: display_label(&item.name) })
+            .collect();
+        claimed += items.len();
+        virtual_items.insert(panel.group_title.clone(), items);
+    }
+
+    // The real icon layer is hidden: the cards ARE the desktop now.
+    if let Err(error) = crate::icons::set_icons_visible_hardway(false) {
+        info!(error = %error, "could not hide the real desktop icon layer");
+    }
+
+    info!(
+        total = scan.len(),
+        claimed,
+        panels = panels.len(),
+        unplaced = scan.len() - claimed,
+        "virtual arrange"
+    );
+    Ok(OrganizeOutput {
+        report: OrganizeReport {
+            total: scan.len(),
+            moved: 0,
+            panels: panels.len(),
+            unplaced: scan.len() - claimed,
+        },
+        panels,
+        virtual_items,
     })
 }
 

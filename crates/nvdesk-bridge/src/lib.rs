@@ -18,3 +18,5 @@ pub mod input_probe;
 pub mod lyrics;
 #[cfg(windows)]
 pub mod organizer;
+#[cfg(windows)]
+pub mod shell_menu;

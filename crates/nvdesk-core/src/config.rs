@@ -366,6 +366,9 @@ struct RawOrganizerConfig {
     groups: Option<Lenient<Vec<Lenient<RawDesktopGroup>>>>,
     /// Card fill opacity in percent.
     opacity: Option<Lenient<u8>>,
+    /// Virtual cards (ADR 0002 route A): self-drawn icons, real icons hidden.
+    /// Absent means true — the virtual layer is the default now.
+    virtual_icons: Option<Lenient<bool>>,
     /// Comma/space separated names and extensions to leave alone.
     ignore: Option<Lenient<String>>,
     #[serde(flatten)]
@@ -711,11 +714,22 @@ pub struct OrganizerConfig {
     pub opacity: u8,
     /// Names/extensions the organizer must leave alone (`*.tmp`, `desktop.ini`).
     pub ignore: Vec<String>,
+    /// Virtual cards (ADR 0002 route A): the cards draw their own icons and
+    /// labels, the real desktop icon layer is hidden, and NO cross-process
+    /// icon moves happen at all. Default true.
+    pub virtual_icons: bool,
 }
 
 impl Default for OrganizerConfig {
     fn default() -> Self {
-        Self { enabled: false, monitor: 0, groups: default_desktop_groups(), opacity: 20, ignore: Vec::new() }
+        Self {
+            enabled: false,
+            monitor: 0,
+            groups: default_desktop_groups(),
+            opacity: 20,
+            ignore: Vec::new(),
+            virtual_icons: true,
+        }
     }
 }
 
@@ -1855,6 +1869,11 @@ fn parse_organizer_config(
     let mut config = OrganizerConfig::default();
     if let Some(enabled) = take_lenient("organizer.enabled", raw.enabled, warnings, "default false") {
         config.enabled = enabled;
+    }
+    if let Some(virtual_icons) =
+        take_lenient("organizer.virtual_icons", raw.virtual_icons, warnings, "default true (virtual cards)")
+    {
+        config.virtual_icons = virtual_icons;
     }
     if let Some(monitor) = take_lenient("organizer.monitor", raw.monitor, warnings, "default 0 (primary)") {
         config.monitor = monitor.clamp(0, 9);

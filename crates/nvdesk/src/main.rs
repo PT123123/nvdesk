@@ -3339,8 +3339,15 @@ fn apply_organizer_async(config: &nvdesk_core::config::OrganizerConfig) {
         overrides: nvdesk_bridge::organizer::load_overrides(),
     };
     if !enabled {
+        let was_virtual = config.virtual_icons;
         ORGANIZER_CONFIG.lock().expect("organizer config lock").take();
         nvdesk_bridge::boxbg::hide();
+        if was_virtual {
+            // Virtual mode hid the real icon layer (ADR 0002); bring it back.
+            if let Err(error) = nvdesk_bridge::icons::set_icons_visible_hardway(true) {
+                warn!(error = %error, "failed to re-show the desktop icon layer");
+            }
+        }
         if nvdesk_bridge::organizer::has_journal() {
             let restore_handle = std::thread::Builder::new()
                 .name("nvdesk-organize-restore".into())
@@ -3365,21 +3372,38 @@ fn apply_organizer_async(config: &nvdesk_core::config::OrganizerConfig) {
         nvdesk_bridge::boxbg::hide();
         return;
     }
-    // Icons must be visible: in video mode the engine owns the desktop and
-    // covers the panels anyway, so arranging is pointless there.
-    if !nvdesk_bridge::icons::icons_visible() {
+    // Real-icon mode requires visible icons: in video mode the engine owns
+    // the desktop and covers the panels anyway, so arranging is pointless
+    // there. Virtual mode (ADR 0002) hides the icons itself and works in
+    // every wallpaper mode.
+    if !config.virtual_icons && !nvdesk_bridge::icons::icons_visible() {
         info!("organizer skipped: desktop icons are hidden (video mode owns the desktop)");
         ORGANIZER_CONFIG.lock().expect("organizer config lock").take();
         return;
     }
     *ORGANIZER_CONFIG.lock().expect("organizer config lock") = Some(config.clone());
     ORGANIZER_SHELL.store(nvdesk_bridge::icons::shell_host_window(), Ordering::Relaxed);
+    let virtual_mode = config.virtual_icons;
     let organize_handle = std::thread::Builder::new()
         .name("nvdesk-organize".into())
-        .spawn(move || match nvdesk_bridge::organizer::arrange(monitor, &groups, &options) {
+        .spawn(move || {
+            let virtual_mode = virtual_mode;
+            let result = if virtual_mode {
+                // ADR 0002 route A: self-drawn cards, real icons hidden,
+                // zero cross-process icon moves.
+                nvdesk_bridge::organizer::arrange_virtual(monitor, &groups, &options)
+            } else {
+                nvdesk_bridge::organizer::arrange(monitor, &groups, &options)
+            };
+            match result {
             Ok(output) => {
                 *ORGANIZER_PANELS.lock().expect("panels lock") = output.panels.clone();
-                if let Err(error) = nvdesk_bridge::boxbg::show(&output.panels) {
+                let shown = if virtual_mode {
+                    nvdesk_bridge::boxbg::show_virtual(&output.panels, output.virtual_items)
+                } else {
+                    nvdesk_bridge::boxbg::show(&output.panels)
+                };
+                if let Err(error) = shown {
                     warn!(error = %error, "panel background show failed");
                 }
                 info!(
@@ -3394,6 +3418,7 @@ fn apply_organizer_async(config: &nvdesk_core::config::OrganizerConfig) {
                 warn!(error = %error, "organizer arrange failed");
                 nvdesk_bridge::boxbg::hide();
                 ORGANIZER_CONFIG.lock().expect("organizer config lock").take();
+            }
             }
         })
         .expect("spawn organize thread");
@@ -3426,8 +3451,9 @@ fn organizer_watchdog_tick() {
         return;
     }
     // Drag-to-regroup: an icon dropped inside another card permanently joins
-    // it (the daemon re-arranges with the new override).
-    if !nvdesk_bridge::organizer::harvest_drag_moves(&panels).is_empty() {
+    // it (the daemon re-arranges with the new override). Virtual mode has no
+    // real icon moves to harvest — nothing in the list view ever moves.
+    if !config.virtual_icons && !nvdesk_bridge::organizer::harvest_drag_moves(&panels).is_empty() {
         apply_organizer_async(&config);
         return;
     }
