@@ -452,7 +452,16 @@ pub mod test_support {
                 thread::spawn(move || {
                     while !shutdown.load(Ordering::Relaxed) {
                         match listener.accept() {
-                            Ok((stream, _)) => super::handle_connection(stream, &responses, &hits),
+                            Ok((stream, _)) => {
+                                // Accepted sockets inherit the listener's
+                                // non-blocking flag on Windows — without
+                                // clearing it, handle_connection's read of a
+                                // fragmented request hits WouldBlock, bails
+                                // on Err, and answers 404 (the "failed
+                                // request" flakes under load).
+                                let _ = stream.set_nonblocking(false);
+                                super::handle_connection(stream, &responses, &hits);
+                            }
                             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                                 thread::sleep(Duration::from_millis(10));
                             }
