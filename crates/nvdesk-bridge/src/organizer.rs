@@ -27,6 +27,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tracing::{info, warn};
 use windows_sys::Win32::Foundation::POINT;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
 use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
 
 // --- panel geometry constants ------------------------------------------------
@@ -45,6 +46,25 @@ const MIN_PANEL_W: i32 = 168;
 /// ceil for non-negative-ish operands; negatives clamp to 0 at the call site
 fn ceil_div(a: i32, b: i32) -> i32 {
     (a + b - 1) / b
+}
+
+/// Physical-pixel scale of the self-drawn icon layer (96 DPI = 1.0). The
+/// daemon and the card painter are Per-Monitor-V2 aware, so a fixed 96x116
+/// grid makes icons and labels tiny on a 125%/150% laptop screen. The painter
+/// reads the same scale from the system DPI, so geometry and drawing stay in
+/// step. Clamped to avoid absurd layouts on exotic DPI settings.
+pub fn ui_scale() -> f32 {
+    let dpi = unsafe { GetDpiForSystem() } as f32;
+    if dpi <= 0.0 {
+        1.0
+    } else {
+        (dpi / 96.0).clamp(1.0, 2.5)
+    }
+}
+
+/// Scale a 96-DPI design pixel to physical pixels.
+pub fn scaled_px(px: i32, scale: f32) -> i32 {
+    (px as f32 * scale).round().max(1.0) as i32
 }
 
 // --- classification ----------------------------------------------------------
@@ -97,6 +117,74 @@ pub struct OrganizerOptions {
 impl Default for OrganizerOptions {
     fn default() -> Self {
         Self { fill_alpha: 52, ignored: Vec::new(), overrides: Vec::new() }
+    }
+}
+
+// --- icon route transitions --------------------------------------------------
+
+/// Which icon route the daemon is currently running. `Virtual` hides
+/// Explorer's real icon layer and paints its own cards; `Real` arranges the
+/// layer in place. Kept as a plain enum so the handover is testable without a
+/// desktop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IconRoute {
+    Disabled,
+    Virtual,
+    Real,
+}
+
+impl IconRoute {
+    /// Route described by a config snapshot (what the daemon wants next).
+    pub fn from_config(enabled: bool, virtual_icons: bool) -> Self {
+        if !enabled {
+            Self::Disabled
+        } else if virtual_icons {
+            Self::Virtual
+        } else {
+            Self::Real
+        }
+    }
+}
+
+/// Side effects required when switching routes. `RestoreIcons` is the easy
+/// one to forget: `arrange_virtual` hides the ListView, so a later `Real`
+/// route would see `icons_visible() == false` and never arrange anything.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RouteAction {
+    /// Same route: no ownership change (the caller may still re-apply it).
+    None,
+    /// Bring Explorer's icon layer back (the virtual route hid it).
+    RestoreIcons,
+    /// Put our card windows away (real icons own the desktop again).
+    HideCards,
+    /// Both of the above: virtual route was switched off entirely.
+    RestoreIconsAndHideCards,
+    /// Restore icons *before* arranging the real route. Without this the
+    /// daemon's `icons_visible()` guard bails out and strands a hidden desktop.
+    RestoreIconsAndArrange,
+}
+
+impl RouteAction {
+    pub fn restores_icons(self) -> bool {
+        matches!(self, Self::RestoreIcons | Self::RestoreIconsAndHideCards | Self::RestoreIconsAndArrange)
+    }
+
+    pub fn hides_cards(self) -> bool {
+        matches!(self, Self::HideCards | Self::RestoreIconsAndHideCards)
+    }
+}
+
+/// Pure state machine for the virtual↔real↔disabled handover.
+pub fn route_transition(previous: IconRoute, next: IconRoute) -> RouteAction {
+    use IconRoute::*;
+    match (previous, next) {
+        (Virtual, Disabled) => RouteAction::RestoreIconsAndHideCards,
+        (Virtual, Real) => RouteAction::RestoreIconsAndArrange,
+        (Real, Disabled) => RouteAction::HideCards,
+        // Anything else either keeps ownership or has no virtual layer to undo.
+        // Disabled→Virtual: arrange_virtual hides the icons itself.
+        // Disabled→Real / Real→Virtual: the destination route sets its own state.
+        _ => RouteAction::None,
     }
 }
 
@@ -189,10 +277,63 @@ pub fn scan_desktop(root: &PathBuf) -> Vec<DesktopItem> {
         if name.eq_ignore_ascii_case("desktop.ini") || name.starts_with('$') {
             continue;
         }
+        // Explorer hides these by default. Without the filter the virtual
+        // layer shows a different desktop from the one the user sees (and
+        // then "opens" things they cannot click in the shell).
+        use std::os::windows::fs::MetadataExt as _;
+        const HIDDEN_OR_SYSTEM: u32 = 0x0000_0002 | 0x0000_0004;
+        if meta.file_attributes() & HIDDEN_OR_SYSTEM != 0 {
+            continue;
+        }
         let is_dir = meta.is_dir();
         items.push(DesktopItem { path, name, is_dir });
     }
     items
+}
+
+/// Fingerprint of the desktop roots for the watchdog. Uses the same skip
+/// rules as [`scan_desktop`] so `desktop.ini` churn and hidden system files
+/// cannot trigger a needless rescan. Name + mtime(ns) + size, sorted, makes
+/// add/delete/rename/replace all visible while ignoring enumeration order.
+pub fn desktop_fingerprint(roots: &[PathBuf]) -> u64 {
+    use std::os::windows::fs::MetadataExt as _;
+    let mut records: Vec<String> = Vec::new();
+    for root in roots {
+        let Ok(entries) = std::fs::read_dir(root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.eq_ignore_ascii_case("desktop.ini") || name.starts_with('$') {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.file_attributes() & 0x0000_0006 != 0 {
+                continue;
+            }
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0);
+            records.push(format!("{}|{}|{}|{}", root.display(), name, mtime, meta.len()));
+        }
+    }
+    records.sort_unstable();
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for record in &records {
+        for byte in record.as_bytes() {
+            hash ^= *byte as u64;
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        // Separator between records: ["ab", "c"] must differ from ["a", "bc"].
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
 }
 
 /// Label → card index. `None` means "leave this icon alone": a shell special,
@@ -1738,11 +1879,14 @@ pub fn arrange_virtual(
     }
 
     // Synthetic snapshot: the layout math is identical, the grid is ours.
-    // 96x116 px cells fit a 44 px icon plus a one-line label; lattice origin
-    // (0,0) makes client == screen, so no coordinate translation anywhere.
+    // 96x116 px at 96 DPI fits a 44 px icon plus a one-line label; both the
+    // grid and the painter scale with the system DPI so a 150% laptop screen
+    // gets 144x174 cells and a proportionally larger icon/label instead of
+    // the old tiny 44 px icon floating in a huge empty cell.
+    let scale = ui_scale();
     let synthetic = crate::icons::IconSnapshot {
         icons: Vec::new(),
-        spacing: (96, 116),
+        spacing: (scaled_px(96, scale), scaled_px(116, scale)),
         lattice: (0, 0),
         client: (mon.right - mon.left, mon.bottom - mon.top),
         client_origin_screen: (0, 0),
@@ -1929,6 +2073,135 @@ fn pick_monitor(monitor: u32) -> Result<MonitorRect> {
 mod tests {
     use super::*;
     use crate::icons::IconSnapshot;
+
+    #[test]
+    fn route_from_config_covers_disabled_both_icon_routes() {
+        assert_eq!(IconRoute::from_config(false, true), IconRoute::Disabled);
+        assert_eq!(IconRoute::from_config(false, false), IconRoute::Disabled);
+        assert_eq!(IconRoute::from_config(true, true), IconRoute::Virtual);
+        assert_eq!(IconRoute::from_config(true, false), IconRoute::Real);
+    }
+
+    #[test]
+    fn all_route_transitions_are_explicit() {
+        use IconRoute as R;
+        use RouteAction as A;
+        let table = [
+            ((R::Disabled, R::Disabled), A::None),
+            ((R::Disabled, R::Virtual), A::None),
+            ((R::Disabled, R::Real), A::None),
+            ((R::Virtual, R::Virtual), A::None),
+            // Regression: virtual→real must restore the ListView before the
+            // daemon's icons_visible() guard runs, or the config is dropped and
+            // the desktop ends up with neither cards nor real icons.
+            ((R::Virtual, R::Real), A::RestoreIconsAndArrange),
+            ((R::Virtual, R::Disabled), A::RestoreIconsAndHideCards),
+            ((R::Real, R::Virtual), A::None),
+            ((R::Real, R::Real), A::None),
+            ((R::Real, R::Disabled), A::HideCards),
+        ];
+        for ((prev, next), expected) in table {
+            assert_eq!(route_transition(prev, next), expected, "{prev:?} -> {next:?}");
+        }
+    }
+
+    #[test]
+    fn route_actions_describe_their_side_effects() {
+        assert!(!RouteAction::None.restores_icons());
+        assert!(!RouteAction::HideCards.restores_icons());
+        assert!(RouteAction::RestoreIcons.restores_icons());
+        assert!(RouteAction::RestoreIconsAndArrange.restores_icons());
+        assert!(RouteAction::RestoreIconsAndHideCards.restores_icons());
+
+        assert!(!RouteAction::None.hides_cards());
+        assert!(!RouteAction::RestoreIcons.hides_cards());
+        assert!(!RouteAction::RestoreIconsAndArrange.hides_cards());
+        assert!(RouteAction::HideCards.hides_cards());
+        assert!(RouteAction::RestoreIconsAndHideCards.hides_cards());
+    }
+
+    #[test]
+    fn virtual_grid_scales_at_common_dpi_steps() {
+        assert_eq!(scaled_px(96, 1.0), 96);
+        assert_eq!(scaled_px(96, 1.25), 120);
+        assert_eq!(scaled_px(96, 1.5), 144);
+        assert_eq!(scaled_px(116, 1.5), 174);
+        assert_eq!(scaled_px(116, 2.0), 232);
+        assert_eq!(scaled_px(1, 0.5), 1, "a cell dimension can never round to zero");
+    }
+
+    fn temp_scan_dir(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("nvdesk-{tag}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn scan_desktop_skips_shell_junk() {
+        let dir = temp_scan_dir("scan");
+        std::fs::write(dir.join("desktop.ini"), b"junk").unwrap();
+        std::fs::write(dir.join("$RECYCLE.BIN"), b"junk").unwrap();
+        std::fs::write(dir.join("report.txt"), b"body").unwrap();
+        std::fs::create_dir(dir.join("项目")).unwrap();
+
+        let items = scan_desktop(&dir);
+        let mut names: Vec<_> = items.iter().map(|i| i.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["report.txt", "项目"]);
+        assert!(items.iter().find(|i| i.name == "项目").unwrap().is_dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn scan_desktop_skips_hidden_files() {
+        use std::os::windows::ffi::OsStrExt as _;
+        use windows_sys::Win32::Storage::FileSystem::SetFileAttributesW;
+
+        let dir = temp_scan_dir("hidden");
+        let hidden = dir.join("secret.txt");
+        std::fs::write(&hidden, b"x").unwrap();
+        std::fs::write(dir.join("plain.txt"), b"y").unwrap();
+        let wide: Vec<u16> = hidden.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        const FILE_ATTRIBUTE_HIDDEN: u32 = 2;
+        const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
+        assert_ne!(unsafe { SetFileAttributesW(wide.as_ptr(), FILE_ATTRIBUTE_HIDDEN) }, 0);
+
+        let names: Vec<_> = scan_desktop(&dir).iter().map(|i| i.name.clone()).collect();
+        assert_eq!(names, vec!["plain.txt".to_string()]);
+
+        unsafe { SetFileAttributesW(wide.as_ptr(), FILE_ATTRIBUTE_NORMAL) };
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn desktop_fingerprint_tracks_add_rename_delete_but_not_shell_junk() {
+        let dir = temp_scan_dir("fp");
+        let roots = [dir.clone()];
+        let empty = desktop_fingerprint(&roots);
+
+        std::fs::write(dir.join("a.txt"), b"one").unwrap();
+        let added = desktop_fingerprint(&roots);
+        assert_ne!(empty, added);
+        assert_eq!(added, desktop_fingerprint(&roots), "sampling must be stable");
+
+        std::fs::write(dir.join("desktop.ini"), b"shell junk").unwrap();
+        assert_eq!(added, desktop_fingerprint(&roots), "desktop.ini must not rescan cards");
+
+        std::fs::rename(dir.join("a.txt"), dir.join("b.txt")).unwrap();
+        let renamed = desktop_fingerprint(&roots);
+        assert_ne!(added, renamed, "rename is a card change, not a no-op");
+
+        std::fs::remove_file(dir.join("b.txt")).unwrap();
+        let deleted = desktop_fingerprint(&roots);
+        assert_ne!(renamed, deleted);
+        assert_eq!(deleted, empty, "returning to an empty desktop restores the base hash");
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     fn snap(lattice: (i32, i32), spacing: (i32, i32), client: (i32, i32)) -> IconSnapshot {
         IconSnapshot {

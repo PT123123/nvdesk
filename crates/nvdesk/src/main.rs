@@ -3296,6 +3296,11 @@ static ORGANIZER_PANELS: std::sync::Mutex<Vec<nvdesk_bridge::organizer::Panel>> 
 static ORGANIZER_VIRTUAL_ITEMS: std::sync::Mutex<
     Option<HashMap<String, Vec<nvdesk_bridge::organizer::VirtualItem>>>,
 > = std::sync::Mutex::new(None);
+/// Last desktop-directory fingerprint (0 = not sampled yet). A change means
+/// files were added/removed while the virtual cards were on screen.
+#[cfg(windows)]
+static LAST_DESKTOP_FINGERPRINT: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 /// JoinHandle for the nvdesk-shell-revive thread (spawned by watchdog).
 /// Joined on shutdown to allow the thread to finish its Explorer-relaunch work.
 #[cfg(windows)]
@@ -3344,13 +3349,30 @@ fn apply_organizer_async(config: &nvdesk_core::config::OrganizerConfig) {
         ignored: config.ignore.clone(),
         overrides: nvdesk_bridge::organizer::load_overrides(),
     };
+    // Ownership of the desktop is a state machine, not a property of the NEW
+    // config: `config.virtual_icons` tells us where we are going, while the
+    // live virtual payload tells us where we are coming from. Mixing the two
+    // used to strand a hidden icon layer on virtual→real / virtual→off.
+    let previous_route = {
+        let configured = ORGANIZER_CONFIG.lock().expect("organizer config lock");
+        if configured.is_none() {
+            nvdesk_bridge::organizer::IconRoute::Disabled
+        } else if ORGANIZER_VIRTUAL_ITEMS.lock().expect("virtual items lock").is_some() {
+            nvdesk_bridge::organizer::IconRoute::Virtual
+        } else {
+            nvdesk_bridge::organizer::IconRoute::Real
+        }
+    };
+    let next_route = nvdesk_bridge::organizer::IconRoute::from_config(enabled, config.virtual_icons);
+    let transition = nvdesk_bridge::organizer::route_transition(previous_route, next_route);
     if !enabled {
-        let was_virtual = config.virtual_icons;
         ORGANIZER_CONFIG.lock().expect("organizer config lock").take();
-        nvdesk_bridge::boxbg::hide();
+        if transition.hides_cards() {
+            nvdesk_bridge::boxbg::hide();
+        }
         *ORGANIZER_VIRTUAL_ITEMS.lock().expect("virtual items lock") = None;
-        if was_virtual {
-            // Virtual mode hid the real icon layer (ADR 0002); bring it back.
+        if transition.restores_icons() {
+            // The route we are leaving hid the real icon layer (ADR 0002).
             if let Err(error) = nvdesk_bridge::icons::set_icons_visible_hardway(true) {
                 warn!(error = %error, "failed to re-show the desktop icon layer");
             }
@@ -3377,14 +3399,30 @@ fn apply_organizer_async(config: &nvdesk_core::config::OrganizerConfig) {
     if !config.virtual_icons && !nvdesk_bridge::icons::shell_available() {
         info!("organizer skipped: Explorer desktop shell is not running");
         ORGANIZER_CONFIG.lock().expect("organizer config lock").take();
+        *ORGANIZER_VIRTUAL_ITEMS.lock().expect("virtual items lock") = None;
         nvdesk_bridge::boxbg::hide();
         return;
+    }
+    // Leaving the virtual route: undo its icon hide BEFORE the visibility
+    // guard. Otherwise the guard sees the still-hidden ListView and bails out,
+    // clearing the live config and stranding a desktop with neither icons nor
+    // cards. Try the WM_COMMAND route as a fallback when the direct hide fails.
+    let restoring_for_real =
+        transition == nvdesk_bridge::organizer::RouteAction::RestoreIconsAndArrange;
+    if restoring_for_real {
+        if let Err(error) = nvdesk_bridge::icons::set_icons_visible_hardway(true) {
+            warn!(error = %error, "hard icon restore failed; trying the shell toggle");
+            if let Err(error) = nvdesk_bridge::icons::set_icons_visible(true) {
+                warn!(error = %error, "failed to re-show the desktop icon layer");
+            }
+        }
     }
     // Real-icon mode requires visible icons: in video mode the engine owns
     // the desktop and covers the panels anyway, so arranging is pointless
     // there. Virtual mode (ADR 0002) hides the icons itself and works in
-    // every wallpaper mode.
-    if !config.virtual_icons && !nvdesk_bridge::icons::icons_visible() {
+    // every wallpaper mode. An in-flight virtual→real handover is exempt:
+    // we just restored (or tried to) and must not drop the config again.
+    if !config.virtual_icons && !restoring_for_real && !nvdesk_bridge::icons::icons_visible() {
         info!("organizer skipped: desktop icons are hidden (video mode owns the desktop)");
         ORGANIZER_CONFIG.lock().expect("organizer config lock").take();
         return;
@@ -3428,6 +3466,7 @@ fn apply_organizer_async(config: &nvdesk_core::config::OrganizerConfig) {
             Err(error) => {
                 warn!(error = %error, "organizer arrange failed");
                 nvdesk_bridge::boxbg::hide();
+                *ORGANIZER_VIRTUAL_ITEMS.lock().expect("virtual items lock") = None;
                 ORGANIZER_CONFIG.lock().expect("organizer config lock").take();
             }
             }
@@ -3457,6 +3496,22 @@ fn organizer_watchdog_tick() {
             return;
         }
     }
+    // Sample BEFORE the empty-layout early return: after deleting the last
+    // desktop file there are no panels, but creating a new one must still be
+    // noticed (otherwise the cards can never come back without a manual nudge).
+    if config.virtual_icons {
+        let roots = [
+            nvdesk_core_dirs::desktop_dir().unwrap_or_default(),
+            PathBuf::from(r"C:\Users\Public\Desktop"),
+        ];
+        let fingerprint = nvdesk_bridge::organizer::desktop_fingerprint(&roots);
+        let previous = LAST_DESKTOP_FINGERPRINT.swap(fingerprint, Ordering::Relaxed);
+        if previous != 0 && previous != fingerprint && !nvdesk_bridge::boxbg::is_interacting() {
+            info!(previous, fingerprint, "desktop files changed; rescanning virtual cards");
+            apply_organizer_async(&config);
+            return;
+        }
+    }
     let panels = ORGANIZER_PANELS.lock().expect("panels lock").clone();
     if panels.is_empty() {
         return;
@@ -3478,7 +3533,8 @@ fn organizer_watchdog_tick() {
             .expect("virtual items lock")
             .clone()
             .unwrap_or_default();
-        if let Err(error) = nvdesk_bridge::boxbg::show_virtual(&panels, items) {
+        // Refresh, not show: a file arriving mid-drag must not cancel it.
+        if let Err(error) = nvdesk_bridge::boxbg::refresh_virtual(&panels, items) {
             warn!(error = %error, "virtual panel reassert failed");
         }
     } else {
