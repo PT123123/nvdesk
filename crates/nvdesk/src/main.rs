@@ -2080,9 +2080,14 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                 match box_event {
                     DesktopCardEvent::Rearrange => {
                         info!("card menu requested re-arrange");
-                        if let Some(current) = ORGANIZER_CONFIG
-                            .lock().expect("organizer config lock").clone()
-                        {
+                        // Clone the config OUT of the mutex first. The apply
+                        // call re-locks ORGANIZER_CONFIG, and an `if let`
+                        // scrutinee temporary (edition 2021) keeps the guard
+                        // alive across the whole body — a guaranteed
+                        // self-deadlock.
+                        let current = ORGANIZER_CONFIG
+                            .lock().expect("organizer config lock").clone();
+                        if let Some(current) = current {
                             apply_organizer_async(&current);
                         }
                     }
@@ -2106,9 +2111,17 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                         match nvdesk_bridge::organizer::save_offset(&group, dx_cells, dy_cells) {
                             Ok(()) => {
                                 info!(group = %group, dx = dx_cells, dy = dy_cells, "card moved");
-                                if let Some(current) = ORGANIZER_CONFIG
-                                    .lock().expect("organizer config lock").clone()
-                                {
+                                // Same as the Rearrange arm: clone out of the
+                                // mutex BEFORE applying. The old `if let`
+                                // scrutinee kept the MutexGuard alive across
+                                // apply_organizer_async — which re-locks the
+                                // same mutex — so the box-event arm blocked
+                                // forever on the first card drag: the offset
+                                // was persisted, but arrange never ran, the
+                                // icons stayed put and the glass snapped back.
+                                let current = ORGANIZER_CONFIG
+                                    .lock().expect("organizer config lock").clone();
+                                if let Some(current) = current {
                                     apply_organizer_async(&current);
                                 }
                             }

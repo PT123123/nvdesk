@@ -23,7 +23,7 @@ use crate::icons::{snapshot_icons, IconMover};
 use anyhow::{bail, Context, Result};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tracing::{info, warn};
 use windows_sys::Win32::Foundation::POINT;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
@@ -587,6 +587,300 @@ fn drop_crossing_slots(panels: &mut Vec<Panel>, moved: &HashSet<String>) -> usiz
     dropped
 }
 
+// --- live drag (icons follow the glass cell by cell) ---------------------------
+
+/// Monitor rect in list-view CLIENT coords, recorded by the last [`arrange`]
+/// pass so the live follower keeps its targets on-screen between passes.
+static LAST_MONITOR_CLIENT: std::sync::Mutex<(i32, i32, i32, i32)> =
+    std::sync::Mutex::new((0, 0, 0, 0));
+
+/// Pure planner for one live-drag step: which of the dragged card's icons may
+/// move from the `from` cell offset to the `to` cell offset (a rigid whole-cell
+/// shift), and in what order. Returns `(listview_index, x, y)` CLIENT targets.
+///
+/// The order never asks Explorer to place an icon onto a cell that still holds
+/// a neighbour: icons farthest along the motion move first (a filled block
+/// sliding over itself frees its trailing cells in exactly that order). Icons
+/// whose target would leave the monitor or land on ANOTHER card's slots stay
+/// put — the authoritative arrange on release resolves those with shoves.
+fn plan_live_shift(
+    panels: &[Panel],
+    group: &str,
+    from: (i32, i32),
+    to: (i32, i32),
+    monitor: (i32, i32, i32, i32),
+) -> Vec<(i32, i32, i32)> {
+    let Some(dragged) = panels.iter().find(|p| p.group_title == group) else {
+        return Vec::new();
+    };
+    if from == to {
+        return Vec::new();
+    }
+    let (sx, sy) = dragged.cell;
+    let (dx, dy) = (to.0 - from.0, to.1 - from.1);
+    let (m_left, m_top, m_right, m_bottom) = monitor;
+    let mut items: Vec<(i32, i32, i32)> = Vec::new();
+    for panel in panels.iter().filter(|p| p.group_title == group) {
+        for (&index, &(x, y)) in panel.indices.iter().zip(&panel.slots_client) {
+            items.push((index, x + from.0 * sx, y + from.1 * sy));
+        }
+    }
+    if items.is_empty() {
+        return Vec::new();
+    }
+    let foreign: HashSet<(i32, i32)> = panels
+        .iter()
+        .filter(|p| p.group_title != group)
+        .flat_map(|p| p.slots_client.iter().copied())
+        .collect();
+    // Move farthest along the motion direction first.
+    items.sort_by(|a, b| {
+        let ka = a.1 * dx + a.2 * dy;
+        let kb = b.1 * dx + b.2 * dy;
+        kb.cmp(&ka)
+    });
+    let mut occupied: HashSet<(i32, i32)> = items.iter().map(|&(_, x, y)| (x, y)).collect();
+    occupied.extend(foreign);
+    let mut out = Vec::with_capacity(items.len());
+    for &(index, x, y) in &items {
+        let (nx, ny) = (x + dx * sx, y + dy * sy);
+        let inside = nx >= m_left && nx <= m_right - sx && ny >= m_top && ny <= m_bottom - sy;
+        if inside && !occupied.contains(&(nx, ny)) {
+            occupied.remove(&(x, y));
+            occupied.insert((nx, ny));
+            out.push((index, nx, ny));
+        }
+        // else: the icon stays, and its old cell keeps blocking followers —
+        // exactly the cascade the simulation must reproduce.
+    }
+    out
+}
+
+/// A live drag session: holds the cross-process mover open for the whole drag
+/// and parks the drag watcher (ARRANGING) while the icons follow the glass
+/// mid-drag. Drop it when the drag ends; the release arrange takes over.
+pub struct LiveDragHandle {
+    mover: IconMover,
+    _guard: ArrangingGuard,
+}
+
+/// Start following a card drag with the real icons. `Err` when Explorer's
+/// icon list is unavailable — the caller then simply skips live following.
+pub fn begin_live_drag() -> Result<LiveDragHandle> {
+    let _guard = ArrangingGuard::acquire();
+    let mover = IconMover::open()?;
+    Ok(LiveDragHandle { mover, _guard })
+}
+
+impl LiveDragHandle {
+    /// Shift the dragged card's icons from the `from` cell offset to the `to`
+    /// cell offset (cumulative snapped cells since the drag started).
+    /// Fire-and-forget: the arrange on release re-verifies every position.
+    pub fn shift(&self, panels: &[Panel], group: &str, from: (i32, i32), to: (i32, i32)) {
+        let monitor = *LAST_MONITOR_CLIENT.lock().unwrap_or_else(|e| e.into_inner());
+        for (index, x, y) in plan_live_shift(panels, group, from, to, monitor) {
+            if self.mover.move_icon_quick(index, x, y).is_err() {
+                break; // Explorer stopped answering; the release arrange fixes up
+            }
+        }
+    }
+}
+
+/// How far one card may be shoved before it counts as pinned.
+const MAX_PUSHES_PER_PANEL: usize = 16;
+/// Upper bound for the whole push pass; keeps it finite on pathological
+/// layouts (the fallback then drops the still-colliding slots).
+const MAX_PUSH_ITERATIONS: usize = 80;
+
+/// Average slot position of a panel — the anchor for choosing a shove
+/// direction when no drag delta is known.
+fn panel_center(panel: &Panel) -> (i32, i32) {
+    let n = (panel.slots_client.len() as i32).max(1);
+    let mut x = 0i32;
+    let mut y = 0i32;
+    for &(sx, sy) in &panel.slots_client {
+        x += sx;
+        y += sy;
+    }
+    (x / n, y / n)
+}
+
+/// Shove directions for a colliding card, best first: along the drag motion
+/// (billiard — the dragged card shoves its neighbours the way the user is
+/// dragging it), then the other drag axis, then the diagonal, then the
+/// reversed axes as a last resort. Without a drag delta the card is shoved
+/// directly away from the other card's centre.
+fn push_directions(
+    drag: Option<(i32, i32)>,
+    away_from: (i32, i32),
+    center: (i32, i32),
+) -> Vec<(i32, i32)> {
+    let mut dirs: Vec<(i32, i32)> = Vec::new();
+    let mut push = |dir: (i32, i32)| {
+        if dir != (0, 0) && !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    };
+    if let Some((dc, dr)) = drag {
+        if dc != 0 {
+            push((dc.signum(), 0));
+        }
+        if dr != 0 {
+            push((0, dr.signum()));
+        }
+        if dc != 0 && dr != 0 {
+            push((dc.signum(), dr.signum()));
+        }
+        if dc != 0 {
+            push((-dc.signum(), 0));
+        }
+        if dr != 0 {
+            push((0, -dr.signum()));
+        }
+    }
+    let (ax, ay) = (away_from.0 - center.0, away_from.1 - center.1);
+    if ax.abs() >= ay.abs() && ax != 0 {
+        push((ax.signum(), 0));
+    } else if ay != 0 {
+        push((0, ay.signum()));
+    }
+    push((-ax.signum(), 0));
+    push((0, -ay.signum()));
+    dirs
+}
+
+/// Whether panel `idx` can be shoved one lattice step `(dx, dy)`: every slot
+/// must stay on the monitor (with title-strip room at the top) and off the
+/// cells of icons we never move. Overlapping the DRAGGED card is allowed —
+/// the point is to slide past it — but crashing into another stationary card
+/// is refused, so pushes never create new card-vs-card collisions.
+fn push_step_valid(
+    panels: &[Panel],
+    idx: usize,
+    dx: i32,
+    dy: i32,
+    moved: &HashSet<String>,
+    monitor: (i32, i32, i32, i32),
+    spacing: (i32, i32),
+    blocked: &HashSet<(i32, i32)>,
+) -> bool {
+    let (m_left, m_top, m_right, m_bottom) = monitor;
+    let (sx, sy) = (spacing.0.max(8), spacing.1.max(8));
+    let mut new_slots = Vec::with_capacity(panels[idx].slots_client.len());
+    for &(x, y) in &panels[idx].slots_client {
+        let (nx, ny) = (x + dx, y + dy);
+        if nx < m_left || nx > m_right - sx || ny < m_top || ny > m_bottom - sy - TITLE_H {
+            return false;
+        }
+        if blocked.contains(&(nx, ny)) {
+            return false;
+        }
+        new_slots.push((nx, ny));
+    }
+    for (j, other) in panels.iter().enumerate() {
+        if j == idx || moved.contains(&other.group_title) {
+            continue;
+        }
+        let occupied: HashSet<(i32, i32)> = other.slots_client.iter().copied().collect();
+        if new_slots.iter().any(|slot| occupied.contains(slot)) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Make room for dragged cards by SHOVING the stationary cards out of the way
+/// instead of amputating the dragged card's colliding slots. Pushed cards keep
+/// lattice alignment (whole-cell steps) and the move loop relocates their
+/// icons like any other planned move. A card pinned by the monitor edge, a
+/// blocked cell or the push limit stops being shoved. The direction order is
+/// re-derived every step, so a multi-cell shove keeps going the same way
+/// until it clears the dragged card or hits a wall; the per-panel cap and the
+/// iteration bound stop any residual ping-pong. Returns the number of slots
+/// dropped by the fallback when something still collides with a dragged card.
+fn resolve_drag_collisions(
+    panels: &mut Vec<Panel>,
+    moved: &HashSet<String>,
+    offsets: &HashMap<String, (i32, i32)>,
+    monitor: (i32, i32, i32, i32),
+    spacing: (i32, i32),
+    blocked: &HashSet<(i32, i32)>,
+) -> usize {
+    let sx = spacing.0.max(8);
+    let sy = spacing.1.max(8);
+    let mut push_counts: HashMap<usize, usize> = HashMap::new();
+    let mut shoved = 0usize;
+
+    for _ in 0..MAX_PUSH_ITERATIONS {
+        // One colliding pair and the shove to make for it. The immutable
+        // borrows all end here; the mutation happens after the loops.
+        let mut found: Option<(usize, i32, i32)> = None;
+        for a in 0..panels.len() {
+            if found.is_some() {
+                break;
+            }
+            let set_a: HashSet<(i32, i32)> = panels[a].slots_client.iter().copied().collect();
+            for b in 0..panels.len() {
+                if a == b || !panels[b].slots_client.iter().any(|slot| set_a.contains(slot)) {
+                    continue;
+                }
+                let a_moved = moved.contains(&panels[a].group_title);
+                let b_moved = moved.contains(&panels[b].group_title);
+                if a_moved && b_moved {
+                    continue; // both hold a user drop position — fallback decides
+                }
+                let target = if b_moved { a } else { b };
+                if push_counts.get(&target).copied().unwrap_or(0) >= MAX_PUSHES_PER_PANEL {
+                    continue;
+                }
+                let other = if target == b { a } else { b };
+                let drag = if moved.contains(&panels[other].group_title) {
+                    offsets.get(&panels[other].group_title).copied()
+                } else {
+                    None
+                };
+                let dirs = push_directions(
+                    drag,
+                    panel_center(&panels[other]),
+                    panel_center(&panels[target]),
+                );
+                let chosen = dirs.into_iter().find(|&(px, py)| {
+                    push_step_valid(
+                        panels,
+                        target,
+                        px * sx,
+                        py * sy,
+                        moved,
+                        monitor,
+                        spacing,
+                        blocked,
+                    )
+                });
+                if let Some((px, py)) = chosen {
+                    found = Some((target, px, py));
+                    break;
+                }
+            }
+        }
+        let Some((idx, px, py)) = found else {
+            break;
+        };
+        for slot in &mut panels[idx].slots_client {
+            slot.0 += px * sx;
+            slot.1 += py * sy;
+        }
+        *push_counts.entry(idx).or_insert(0) += 1;
+        shoved += 1;
+    }
+    if shoved > 0 {
+        info!(shoved, "shoved stationary cards out of a dragged card's way");
+    }
+    // Whatever still collides with a dragged card (pinned at an edge, or two
+    // user-dropped cards fighting for the same area) loses those slots, as
+    // before.
+    drop_crossing_slots(panels, moved)
+}
+
 /// Free lattice cells for staging a move cycle. Columns that already host an
 /// icon or a target are skipped entirely, so inserting a temp never pushes
 /// anything (Explorer pushes occupants out of an occupied cell).
@@ -766,18 +1060,27 @@ pub struct OrganizeOutput {
     pub panels: Vec<Panel>,
 }
 
-/// Set while an arrange pass is moving icons so the drag watcher cannot mistake
-/// transient positions for a user drop.
-static ARRANGING: AtomicBool = AtomicBool::new(false);
+/// Depth counter of in-flight icon-moving passes (arrange passes AND live
+/// drag following) so the drag watcher cannot mistake transient positions for
+/// a user drop. A counter, not a flag: a live drag may open while an arrange
+/// is still settling, and neither may release the other's hold.
+static ARRANGING: AtomicUsize = AtomicUsize::new(0);
 /// True once the left button was seen down since the last check: only a real
 /// user drag may rewrite card membership.
 static DRAG_SEEN: AtomicBool = AtomicBool::new(false);
 
 struct ArrangingGuard;
 
+impl ArrangingGuard {
+    fn acquire() -> Self {
+        ARRANGING.fetch_add(1, Ordering::Relaxed);
+        ArrangingGuard
+    }
+}
+
 impl Drop for ArrangingGuard {
     fn drop(&mut self) {
-        ARRANGING.store(false, Ordering::Relaxed);
+        ARRANGING.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -909,7 +1212,7 @@ fn cursor_near(x: i32, y: i32) -> bool {
 /// different card makes that card its owner. Returns the new assignments so
 /// the caller can re-arrange.
 pub fn harvest_drag_moves(panels: &[Panel]) -> Vec<(String, String)> {
-    if panels.is_empty() || ARRANGING.load(Ordering::Relaxed) {
+    if panels.is_empty() || ARRANGING.load(Ordering::Relaxed) > 0 {
         return Vec::new();
     }
     if left_button_down() {
@@ -977,8 +1280,7 @@ pub fn arrange(
     group_specs: &[GroupSpec],
     options: &OrganizerOptions,
 ) -> Result<OrganizeOutput> {
-    ARRANGING.store(true, Ordering::Relaxed);
-    let _arranging = ArrangingGuard;
+    let _arranging = ArrangingGuard::acquire();
     // classification is label-stable across passes — compute once
     let first_snap = snapshot_icons().context("icon snapshot failed")?;
     let mon = pick_monitor(monitor)?;
@@ -1015,6 +1317,9 @@ pub fn arrange(
     // occupy — not with re-deriving the grid on every pass.
     let (cox, coy) = first_snap.client_origin_screen;
     let monitor_client = (mon.left - cox, mon.top - coy, mon.right - cox, mon.bottom - coy);
+    // Recorded for the live drag follower: between arrange passes it clamps
+    // its quick-move targets to the same on-monitor range.
+    *LAST_MONITOR_CLIENT.lock().unwrap_or_else(|e| e.into_inner()) = monitor_client;
     let mut panels = compute_panels(&groups, &first_snap, monitor_client, options);
 
     // Drag-moved cards: shift their icon slots by the persisted cell offset so
@@ -1032,34 +1337,45 @@ pub fn arrange(
             if dc == 0 && dr == 0 {
                 continue;
             }
+            // Clamp the CELL shift, not the per-slot pixels: pixel clamps can
+            // compress the block and throw half the slots off the lattice,
+            // which Explorer re-snaps unpredictably. Shifting by whole cells
+            // keeps every slot lattice-exact and the card rigid.
+            let extent = |pick: fn(&(i32, i32)) -> i32| {
+                let mut lo = i32::MAX;
+                let mut hi = i32::MIN;
+                for slot in &panel.slots_client {
+                    lo = lo.min(pick(slot));
+                    hi = hi.max(pick(slot));
+                }
+                (lo, hi)
+            };
+            let (min_x, max_x) = extent(|s| s.0);
+            let (min_y, max_y) = extent(|s| s.1);
+            let max_left = if min_x > m_left { (min_x - m_left) / sx } else { 0 };
+            let max_right = if max_x <= m_right - sx { (m_right - sx - max_x) / sx } else { 0 };
+            let max_up = if min_y > m_top + TITLE_H + PANEL_EDGE {
+                (min_y - m_top - TITLE_H - PANEL_EDGE) / sy
+            } else {
+                0
+            };
+            let max_down = if max_y <= m_bottom - sy { (m_bottom - sy - max_y) / sy } else { 0 };
+            let (dc, dr) = (dc.clamp(-max_left, max_right), dr.clamp(-max_up, max_down));
+            if dc == 0 && dr == 0 {
+                continue;
+            }
             moved_groups.insert(panel.group_title.clone());
             let (dx, dy) = (dc * sx, dr * sy);
             for slot in &mut panel.slots_client {
-                // Keep a dragged card on its monitor — never strand icons
-                // off-screen because of a stale offset.
-                slot.0 = (slot.0 + dx).clamp(m_left, m_right - sx);
-                slot.1 = (slot.1 + dy).clamp(m_top, m_bottom - sy - TITLE_H);
+                slot.0 += dx;
+                slot.1 += dy;
             }
         }
     }
 
-    // A dragged card must not land on another card's cells: the two glass
-    // boxes would overlap and the icons would fight for the same cell
-    // (Explorer refuses the second move, so the icons and the glass drift
-    // apart). The colliding slots are dropped instead — the card shrinks
-    // rather than crossing its neighbour.
-    if !moved_groups.is_empty() {
-        let dropped = drop_crossing_slots(&mut panels, &moved_groups);
-        if dropped > 0 {
-            info!(dropped, "dropped slots of a dragged card that crossed another card");
-        }
-    }
-
-    // Slots already occupied by icons we will NOT move (shell specials such
-    // as 回收站/此电脑, and overflow icons) can never host a panel icon:
-    // Explorer snaps the move away from the occupied cell, which is what left
-    // stray icons at the screen top and stretched panel rects. Drop those
-    // slots and leave their icons unplaced.
+    // Cells of icons we will NOT move (shell specials such as 回收站/此电脑,
+    // and overflow icons): computed BEFORE the resolver so a shoved card can
+    // steer around them, and re-checked afterwards.
     let assigned: HashSet<i32> =
         panels.iter().flat_map(|p| p.indices.iter().copied()).collect();
     let blocked: HashSet<(i32, i32)> = first_snap
@@ -1068,17 +1384,35 @@ pub fn arrange(
         .filter(|icon| !assigned.contains(&icon.index))
         .map(|icon| (icon.x, icon.y))
         .collect();
+
+    // A dragged card must not land on another card's cells: the two glass
+    // boxes would overlap and the icons would fight for the same cell
+    // (Explorer refuses the second move, so the icons and the glass drift
+    // apart). The stationary cards are SHOVED out of the way now — the old
+    // behaviour dropped the dragged card's colliding slots, which stranded
+    // those icons outside their card: the user dragged, the glass moved, the
+    // icons stayed behind. Whatever no shove can clear still falls back to
+    // dropping the slots.
+    if !moved_groups.is_empty() {
+        let dropped = resolve_drag_collisions(
+            &mut panels,
+            &moved_groups,
+            &saved_offsets,
+            monitor_client,
+            (first_snap.spacing.0.max(8), first_snap.spacing.1.max(8)),
+            &blocked,
+        );
+        if dropped > 0 {
+            info!(dropped, "dropped slots no shove could clear off a dragged card");
+        }
+    }
+
+    // Slots already occupied by icons we will NOT move can never host a panel
+    // icon: Explorer snaps the move away from the occupied cell, which is
+    // what left stray icons at the screen top and stretched panel rects.
     let dropped = drop_blocked_slots(&mut panels, &blocked);
     if dropped > 0 {
         info!(dropped, "organizer slots blocked by non-movable icons");
-    }
-    for p in &mut panels {
-        p.rect_screen = (
-            p.rect_client.0 + cox,
-            p.rect_client.1 + coy,
-            p.rect_client.2 + cox,
-            p.rect_client.3 + coy,
-        );
     }
 
     // Stable per-icon targets: ListView index → lattice slot.
@@ -1502,6 +1836,130 @@ mod tests {
         };
         let cards = classify_labels(&["报告".to_string()], &scan, &groups, &options);
         assert_eq!(cards[0], Some(3), "a drag into 其他 outranks include/extension");
+    }
+
+    #[test]
+    fn dragged_card_shoves_stationary_card_out_of_the_way() {
+        // 2560×1440 packs cards side by side: 文件夹 cols 13-14, 其他 cols 9-10.
+        let s = snap((22, 171), (150, 244), (2560, 1440));
+        let g = groups(&[("文件夹", 6), ("其他", 6)]);
+        let mut panels = compute_panels(&g, &s, (0, 0, 2560, 1440), &opts());
+        assert_eq!(panels.len(), 2);
+        let (sx, sy) = panels[0].cell;
+        // Drag 文件夹 left until it sits exactly on 其他's slot block.
+        let dx_cells = (panels[0].slots_client[0].0 - panels[1].slots_client[0].0) / sx;
+        assert!(dx_cells > 0, "fixture expects horizontal neighbours");
+        for slot in &mut panels[0].slots_client {
+            slot.0 -= dx_cells * sx;
+        }
+        let dropped_position = panels[0].slots_client.clone();
+        let moved: HashSet<String> = [panels[0].group_title.clone()].into_iter().collect();
+        let offsets: HashMap<String, (i32, i32)> =
+            [(panels[0].group_title.clone(), (-dx_cells, 0))].into_iter().collect();
+        let dropped = resolve_drag_collisions(
+            &mut panels,
+            &moved,
+            &offsets,
+            (0, 0, 2560, 1440),
+            (sx, sy),
+            &HashSet::new(),
+        );
+        assert_eq!(dropped, 0, "an open desktop always finds a shove");
+        assert_eq!(panels[0].slots_client, dropped_position, "the dropped card never moves again");
+        assert_eq!(panels[0].indices.len(), 6);
+        assert_eq!(panels[1].indices.len(), 6, "the shoved card keeps every icon");
+        let dragged_cells: HashSet<(i32, i32)> =
+            panels[0].slots_client.iter().copied().collect();
+        for &(x, y) in &panels[1].slots_client {
+            assert!(!dragged_cells.contains(&(x, y)), "stationary slot still collides");
+            assert_eq!((x - 22) % sx, 0, "shoved slot off the lattice");
+            assert_eq!((y - 171) % sy, 0, "shoved slot off the lattice");
+        }
+    }
+
+    #[test]
+    fn pinned_stationary_card_falls_back_to_dropping_slots() {
+        let s = snap((22, 171), (150, 244), (2560, 1440));
+        let g = groups(&[("文件夹", 6), ("其他", 6)]);
+        let mut panels = compute_panels(&g, &s, (0, 0, 2560, 1440), &opts());
+        let (sx, sy) = panels[0].cell;
+        let dx_cells = (panels[0].slots_client[0].0 - panels[1].slots_client[0].0) / sx;
+        for slot in &mut panels[0].slots_client {
+            slot.0 -= dx_cells * sx;
+        }
+        // Every lattice cell that is not one of the two cards' own slots is
+        // occupied by an unmovable icon: no shove can end on a free cell, so
+        // the resolver must stop and the fallback drops the colliding slots.
+        let mut blocked: HashSet<(i32, i32)> = HashSet::new();
+        for c in 0..17i32 {
+            for r in 0..6i32 {
+                let cell = (22 + c * sx, 171 + r * sy);
+                if !panels.iter().any(|p| p.slots_client.contains(&cell)) {
+                    blocked.insert(cell);
+                }
+            }
+        }
+        let moved: HashSet<String> = [panels[0].group_title.clone()].into_iter().collect();
+        let offsets: HashMap<String, (i32, i32)> =
+            [(panels[0].group_title.clone(), (-dx_cells, 0))].into_iter().collect();
+        let dropped = resolve_drag_collisions(
+            &mut panels,
+            &moved,
+            &offsets,
+            (0, 0, 2560, 1440),
+            (sx, sy),
+            &blocked,
+        );
+        let stationary = panels
+            .iter()
+            .find(|p| p.group_title == "其他")
+            .expect("stationary card survives the fallback");
+        assert_eq!(stationary.indices.len(), 6, "stationary card keeps every icon");
+        assert!(dropped >= 6, "all six colliding slots are dropped, got {dropped}");
+        let stationary_cells: HashSet<(i32, i32)> =
+            stationary.slots_client.iter().copied().collect();
+        if let Some(dragged) = panels.iter().find(|p| p.group_title == "文件夹") {
+            for slot in &dragged.slots_client {
+                assert!(!stationary_cells.contains(slot), "dropped slot still collides");
+            }
+        }
+    }
+
+    #[test]
+    fn live_shift_carries_the_block_cell_by_cell() {
+        let s = snap((22, 171), (150, 244), (2560, 1440));
+        let g = groups(&[("文件夹", 6), ("其他", 6)]);
+        let panels = compute_panels(&g, &s, (0, 0, 2560, 1440), &opts());
+        // 文件夹 sits at cols 13-14 rows 0-2; one lattice step left is open space.
+        let moves = plan_live_shift(&panels, "文件夹", (0, 0), (-1, 0), (0, 0, 2560, 1440));
+        assert_eq!(moves.len(), 6, "open space: every icon follows");
+        let mut seen = HashSet::new();
+        for (index, x, y) in moves {
+            let slot = panels[0]
+                .indices
+                .iter()
+                .position(|&i| i == index)
+                .and_then(|k| panels[0].slots_client.get(k))
+                .copied()
+                .expect("moved index belongs to the dragged card");
+            assert_eq!((x, y), (slot.0 - 150, slot.1), "one exact lattice step left");
+            assert!(seen.insert((index, x, y)), "duplicate live target");
+            assert!(!panels[1].slots_client.contains(&(x, y)), "target hits another card");
+        }
+    }
+
+    #[test]
+    fn live_shift_stalls_at_a_foreign_card() {
+        let s = snap((22, 171), (150, 244), (2560, 1440));
+        let g = groups(&[("文件夹", 6), ("其他", 6)]);
+        let panels = compute_panels(&g, &s, (0, 0, 2560, 1440), &opts());
+        // From -2 cells the icons sit at cols 11-12; -3 would push the leftmost
+        // column onto 其他's col 10, which cascade-blocks the whole shift.
+        let stalled = plan_live_shift(&panels, "文件夹", (-2, 0), (-3, 0), (0, 0, 2560, 1440));
+        assert!(stalled.is_empty(), "no icon may enter another card's slots");
+        // But the step BEFORE it moves freely.
+        let approach = plan_live_shift(&panels, "文件夹", (-1, 0), (-2, 0), (0, 0, 2560, 1440));
+        assert_eq!(approach.len(), 6);
     }
 
     #[test]
