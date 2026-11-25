@@ -308,7 +308,14 @@ void DCompTree::release_video_swapchain() {
 }
 
 bool DCompTree::ensure_video_swapchain() {
-    if (swapchain_) return true;
+    if (swapchain_) {
+        // Stale-size guard: a boot-time race can create the swapchain at the
+        // 100x100 pre-geometry size (media opens before the display geometry
+        // lands, 3ms later). Rebuild at the current size or the video renders
+        // into a swapchain nothing ever displays.
+        if (swapchain_width_ == width_ && swapchain_height_ == height_) return true;
+        release_video_swapchain();
+    }
     if (!dxgi_factory_ || !device_ || !dcomp_ || !video_visual_) return false;
     DXGI_SWAP_CHAIN_DESC1 scd{};
     scd.Width = width_;
@@ -328,6 +335,8 @@ bool DCompTree::ensure_video_swapchain() {
     ComPtr<IDXGISwapChain2> sc2;
     if (SUCCEEDED(swapchain_.As(&sc2))) sc2->SetMaximumFrameLatency(1);
     video_visual_->SetContent(swapchain_.Get());
+    swapchain_width_ = width_;
+    swapchain_height_ = height_;
     commit();
     return true;
 }

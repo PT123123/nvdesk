@@ -313,6 +313,10 @@ private:
     wrl::ComPtr<IDXGISwapChain1> swapchain_;
     wrl::ComPtr<ID3D11Texture2D> back_buffer_;
     wrl::ComPtr<IDCompositionVisual> video_visual_;
+    /// Size the swapchain was created at — ensure_video_swapchain rebuilds it
+    /// when the tree size moved (boot-time 100x100 → full-desktop race).
+    int swapchain_width_ = 0;
+    int swapchain_height_ = 0;
 
     // image/gif/demo surface (D2D painted)
     wrl::ComPtr<IDCompositionSurface> media_surface_;
