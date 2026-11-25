@@ -6,7 +6,7 @@
 
 #![cfg(windows)]
 
-use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, RECT};
+use windows_sys::Win32::Foundation::{COLORREF, HWND, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, CreateSolidBrush, DrawTextW, EndPaint, FillRect, InvalidateRect, SetBkMode,
     SetTextColor, UpdateWindow, PAINTSTRUCT,

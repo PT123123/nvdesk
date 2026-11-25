@@ -594,6 +594,43 @@ fn drop_crossing_slots(panels: &mut Vec<Panel>, moved: &HashSet<String>) -> usiz
 static LAST_MONITOR_CLIENT: std::sync::Mutex<(i32, i32, i32, i32)> =
     std::sync::Mutex::new((0, 0, 0, 0));
 
+/// Everything one live-drag step needs, cloned out of the panel list so the
+/// follower thread never touches shared state.
+struct ShiftPayload {
+    /// (listview index, slot x, slot y) of the dragged card's icons, at the
+    /// BASE plan (no offset applied — the follower tracks the offset itself).
+    positions: Vec<(i32, i32, i32)>,
+    /// Other cards' slots — targets that must never be entered mid-drag.
+    foreign: HashSet<(i32, i32)>,
+    monitor: (i32, i32, i32, i32),
+    cell: (i32, i32),
+}
+
+impl ShiftPayload {
+    fn build(panels: &[Panel], group: &str) -> Option<Self> {
+        let dragged = panels.iter().find(|p| p.group_title == group)?;
+        Some(Self {
+            positions: panels
+                .iter()
+                .filter(|p| p.group_title == group)
+                .flat_map(|p| {
+                    p.indices
+                        .iter()
+                        .zip(&p.slots_client)
+                        .map(|(&index, &(x, y))| (index, x, y))
+                })
+                .collect(),
+            foreign: panels
+                .iter()
+                .filter(|p| p.group_title != group)
+                .flat_map(|p| p.slots_client.iter().copied())
+                .collect(),
+            monitor: *LAST_MONITOR_CLIENT.lock().unwrap_or_else(|e| e.into_inner()),
+            cell: dragged.cell,
+        })
+    }
+}
+
 /// Pure planner for one live-drag step: which of the dragged card's icons may
 /// move from the `from` cell offset to the `to` cell offset (a rigid whole-cell
 /// shift), and in what order. Returns `(listview_index, x, y)` CLIENT targets.
@@ -603,35 +640,21 @@ static LAST_MONITOR_CLIENT: std::sync::Mutex<(i32, i32, i32, i32)> =
 /// sliding over itself frees its trailing cells in exactly that order). Icons
 /// whose target would leave the monitor or land on ANOTHER card's slots stay
 /// put — the authoritative arrange on release resolves those with shoves.
-fn plan_live_shift(
-    panels: &[Panel],
-    group: &str,
+fn plan_live_shift_payload(
+    payload: &ShiftPayload,
     from: (i32, i32),
     to: (i32, i32),
-    monitor: (i32, i32, i32, i32),
 ) -> Vec<(i32, i32, i32)> {
-    let Some(dragged) = panels.iter().find(|p| p.group_title == group) else {
-        return Vec::new();
-    };
-    if from == to {
+    if from == to || payload.positions.is_empty() {
         return Vec::new();
     }
-    let (sx, sy) = dragged.cell;
+    let (sx, sy) = payload.cell;
     let (dx, dy) = (to.0 - from.0, to.1 - from.1);
-    let (m_left, m_top, m_right, m_bottom) = monitor;
-    let mut items: Vec<(i32, i32, i32)> = Vec::new();
-    for panel in panels.iter().filter(|p| p.group_title == group) {
-        for (&index, &(x, y)) in panel.indices.iter().zip(&panel.slots_client) {
-            items.push((index, x + from.0 * sx, y + from.1 * sy));
-        }
-    }
-    if items.is_empty() {
-        return Vec::new();
-    }
-    let foreign: HashSet<(i32, i32)> = panels
+    let (m_left, m_top, m_right, m_bottom) = payload.monitor;
+    let mut items: Vec<(i32, i32, i32)> = payload
+        .positions
         .iter()
-        .filter(|p| p.group_title != group)
-        .flat_map(|p| p.slots_client.iter().copied())
+        .map(|&(index, x, y)| (index, x + from.0 * sx, y + from.1 * sy))
         .collect();
     // Move farthest along the motion direction first.
     items.sort_by(|a, b| {
@@ -640,7 +663,7 @@ fn plan_live_shift(
         kb.cmp(&ka)
     });
     let mut occupied: HashSet<(i32, i32)> = items.iter().map(|&(_, x, y)| (x, y)).collect();
-    occupied.extend(foreign);
+    occupied.extend(payload.foreign.iter().copied());
     let mut out = Vec::with_capacity(items.len());
     for &(index, x, y) in &items {
         let (nx, ny) = (x + dx * sx, y + dy * sy);
@@ -656,32 +679,81 @@ fn plan_live_shift(
     out
 }
 
-/// A live drag session: holds the cross-process mover open for the whole drag
-/// and parks the drag watcher (ARRANGING) while the icons follow the glass
-/// mid-drag. Drop it when the drag ends; the release arrange takes over.
-pub struct LiveDragHandle {
-    mover: IconMover,
-    _guard: ArrangingGuard,
+/// Panel-list convenience wrapper — used by the unit tests; production
+/// callers snapshot a ShiftPayload per queued step (one card's positions plus
+/// the foreign slots — a cheap clone) and the follower thread coalesces the
+/// stream down to the latest target.
+#[cfg(test)]
+fn plan_live_shift(
+    panels: &[Panel],
+    group: &str,
+    from: (i32, i32),
+    to: (i32, i32),
+    monitor: (i32, i32, i32, i32),
+) -> Vec<(i32, i32, i32)> {
+    let Some(mut payload) = ShiftPayload::build(panels, group) else {
+        return Vec::new();
+    };
+    payload.monitor = monitor;
+    plan_live_shift_payload(&payload, from, to)
 }
 
-/// Start following a card drag with the real icons. `Err` when Explorer's
-/// icon list is unavailable — the caller then simply skips live following.
-pub fn begin_live_drag() -> Result<LiveDragHandle> {
-    let _guard = ArrangingGuard::acquire();
-    let mover = IconMover::open()?;
-    Ok(LiveDragHandle { mover, _guard })
+/// A live drag session: a follower thread owns the cross-process mover and
+/// streams the dragged card's icons cell by cell, COALESCING to the latest
+/// requested offset — the UI thread never waits on Explorer, which is what
+/// made dragging feel sluggish before. The thread holds ARRANGING (the drag
+/// watcher is parked) for its whole life; dropping the handle lets it drain
+/// the last batch and release the hold before the release arrange starts.
+pub struct LiveDrag {
+    tx: std::sync::mpsc::Sender<LiveJob>,
 }
 
-impl LiveDragHandle {
-    /// Shift the dragged card's icons from the `from` cell offset to the `to`
-    /// cell offset (cumulative snapped cells since the drag started).
-    /// Fire-and-forget: the arrange on release re-verifies every position.
-    pub fn shift(&self, panels: &[Panel], group: &str, from: (i32, i32), to: (i32, i32)) {
-        let monitor = *LAST_MONITOR_CLIENT.lock().unwrap_or_else(|e| e.into_inner());
-        for (index, x, y) in plan_live_shift(panels, group, from, to, monitor) {
-            if self.mover.move_icon_quick(index, x, y).is_err() {
-                break; // Explorer stopped answering; the release arrange fixes up
+struct LiveJob {
+    payload: std::sync::Arc<ShiftPayload>,
+    to: (i32, i32),
+}
+
+/// Start following a card drag with the real icons. `Err` when the follower
+/// thread cannot be spawned — the caller then simply skips live following.
+pub fn begin_live_drag() -> Result<LiveDrag> {
+    let (tx, rx) = std::sync::mpsc::channel::<LiveJob>();
+    let guard = ArrangingGuard::acquire();
+    std::thread::Builder::new()
+        .name("nvdesk-icon-follow".into())
+        .spawn(move || {
+            let _guard = guard;
+            let Ok(mut mover) = IconMover::open() else {
+                return; // no Explorer icon list: nothing to follow
+            };
+            // The icons start at the BASE plan; the follower tracks what it
+            // has actually streamed so far.
+            let mut applied = (0i32, 0i32);
+            while let Ok(mut job) = rx.recv() {
+                // Coalesce: only the latest target matters.
+                while let Ok(next) = rx.try_recv() {
+                    job = next;
+                }
+                if applied == job.to {
+                    continue;
+                }
+                let batch = plan_live_shift_payload(&job.payload, applied, job.to);
+                if mover.post_positions(&batch).is_err() {
+                    break; // Explorer stopped answering
+                }
+                applied = job.to;
             }
+        })
+        .map_err(|error| anyhow::anyhow!("spawn icon-follow thread: {error}"))?;
+    Ok(LiveDrag { tx })
+}
+
+impl LiveDrag {
+    /// Queue one whole-cell step (absolute cumulative cells since the drag
+    /// started). Never blocks: the payload is cloned out of the panels here
+    /// and the follower streams the moves from its own thread.
+    pub fn shift(&self, panels: &[Panel], group: &str, to: (i32, i32)) {
+        if let Some(payload) = ShiftPayload::build(panels, group) {
+            let _ = self.tx.send(LiveJob { payload: std::sync::Arc::new(payload), to });
         }
     }
 }

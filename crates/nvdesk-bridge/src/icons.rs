@@ -21,7 +21,7 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     FindWindowExW, FindWindowW, GetClientRect, GetWindowLongPtrW, GetWindowThreadProcessId,
-    IsWindowVisible, SendMessageTimeoutW, SMTO_ABORTIFHUNG, SW_HIDE, SW_SHOW,
+    IsWindowVisible, PostMessageW, SendMessageTimeoutW, SMTO_ABORTIFHUNG, SW_HIDE, SW_SHOW,
 };
 
 const WM_COMMAND: u32 = 0x0111;
@@ -299,6 +299,11 @@ struct RemoteProcess {
     buffer: *mut c_void,
     /// remote staging: [0..88) = LVITEMW, [128..) = label text buffer
     text_buf: *mut c_void,
+    /// Bulk POINT array for the live drag follower's posted batches (grown
+    /// on demand; one slot per icon so concurrent posted messages never
+    /// share a cell).
+    bulk: *mut c_void,
+    bulk_cap: usize,
 }
 
 const TEXT_BUF_SIZE: usize = 2048;
@@ -344,7 +349,7 @@ impl RemoteProcess {
                 CloseHandle(process);
                 anyhow::bail!("VirtualAllocEx(text) failed");
             }
-            Ok(Self { process, buffer, text_buf })
+            Ok(Self { process, buffer, text_buf, bulk: std::ptr::null_mut(), bulk_cap: 0 })
         }
     }
 
@@ -469,6 +474,9 @@ impl Drop for RemoteProcess {
             }
             if !self.text_buf.is_null() {
                 VirtualFreeEx(self.process, self.text_buf, 0, MEM_RELEASE);
+            }
+            if !self.bulk.is_null() {
+                VirtualFreeEx(self.process, self.bulk, 0, MEM_RELEASE);
             }
             if !self.process.is_null() {
                 CloseHandle(self.process);
@@ -933,30 +941,61 @@ impl IconMover {
         self.remote.set_position(self.list, index, x, y).map(|(pos, _)| pos)
     }
 
-    /// Fire-and-forget move for the live drag follower: no settle sleep, no
-    /// read-back. The organizer pass on release re-verifies every position,
-    /// so a refused quick move only costs a moment of visual lag.
-    pub fn move_icon_quick(&self, index: i32, x: i32, y: i32) -> Result<()> {
-        let point = [x, y];
+    /// Fire-and-forget BULK move for the live drag follower: writes every
+    /// (index, x, y) into one remote array and POSTS one message per icon —
+    /// no round-trips, so a 30-icon card streams out in microseconds and
+    /// Explorer applies the batch on its own queue. The organizer pass on
+    /// release re-verifies every position.
+    pub fn post_positions(&mut self, batch: &[(i32, i32, i32)]) -> Result<usize> {
+        if batch.is_empty() {
+            return Ok(0);
+        }
         unsafe {
+            if self.remote.bulk_cap < batch.len() {
+                if !self.remote.bulk.is_null() {
+                    VirtualFreeEx(self.remote.process, self.remote.bulk, 0, MEM_RELEASE);
+                    self.remote.bulk = std::ptr::null_mut();
+                }
+                let cap = (batch.len() + 63) / 64 * 64;
+                let alloc = VirtualAllocEx(
+                    self.remote.process,
+                    std::ptr::null(),
+                    cap * 8,
+                    MEM_RESERVE | MEM_COMMIT,
+                    PAGE_READWRITE,
+                );
+                if alloc.is_null() {
+                    anyhow::bail!("VirtualAllocEx(bulk) failed");
+                }
+                self.remote.bulk = alloc;
+                self.remote.bulk_cap = cap;
+            }
+            let mut points: Vec<[i32; 2]> = batch.iter().map(|&(_, x, y)| [x, y]).collect();
             if WriteProcessMemory(
                 self.remote.process,
-                self.remote.buffer,
-                point.as_ptr() as *const c_void,
-                8,
+                self.remote.bulk,
+                points.as_mut_ptr() as *const c_void,
+                points.len() * 8,
                 std::ptr::null_mut(),
             ) == 0
             {
-                anyhow::bail!("WriteProcessMemory failed win32={}", GetLastError());
+                anyhow::bail!("WriteProcessMemory(bulk) failed win32={}", GetLastError());
             }
+            let base = self.remote.bulk as isize;
+            let mut posted = 0usize;
+            for (i, &(index, _, _)) in batch.iter().enumerate() {
+                if PostMessageW(
+                    self.list,
+                    LVM_SETITEMPOSITION32,
+                    index as usize,
+                    base + (i * 8) as isize,
+                ) != 0
+                {
+                    posted += 1;
+                }
+            }
+            Ok(posted)
         }
-        list_message_delivered(
-            self.list,
-            LVM_SETITEMPOSITION32,
-            index as usize,
-            self.remote.buffer as isize,
-        );
-        Ok(())
     }
 }
 
