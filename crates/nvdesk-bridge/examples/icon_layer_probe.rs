@@ -11,33 +11,42 @@
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
+use windows_sys::core::{GUID, HRESULT, PCWSTR};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_APARTMENTTHREADED};
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW,
+    BeginPaint, BitBlt, ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW,
     CreateRoundRectRgn, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect,
-    HFONT, InvalidateRect, ScreenToClient, SelectObject, SetBkMode, SetTextColor,
+    InvalidateRect, ScreenToClient, SelectObject, SetBkMode, SetTextColor,
     SetWindowRgn, UpdateWindow, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DT_END_ELLIPSIS,
     DT_SINGLELINE, DT_VCENTER, DEFAULT_CHARSET, DEFAULT_PITCH, FF_DONTCARE, FW_NORMAL,
-    OUT_DEFAULT_PRECIS, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
+    HFONT, OUT_DEFAULT_PRECIS, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::HiDpi::{
     GetDpiForSystem, GetDpiForWindow, SetProcessDpiAwarenessContext,
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
+use windows_sys::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows_sys::Win32::UI::Shell::{
-    ShellExecuteW, SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON,
+    ShellExecuteW, SHBindToParent, SHGetDesktopFolder, SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON,
+    SHGFI_LARGEICON,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, DestroyIcon, DestroyWindow, DrawIconEx,
-    GetClientRect, GetCursorPos, GetMessageW, GetWindowLongPtrW, HICON, KillTimer, LoadCursorW,
-    PostQuitMessage, RegisterClassW, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, DI_NORMAL, GWLP_USERDATA,
-    HTCAPTION, HTCLIENT, IDC_ARROW, LWA_ALPHA, SW_SHOWNORMAL, SW_SHOW, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOZORDER, WNDCLASSW, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_TIMER,
-    WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
+    CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW, DestroyIcon,
+    DestroyWindow, DrawIconEx, GetClientRect, GetCursorPos, GetMessageW, GetWindowLongPtrW,
+    HICON, HMENU, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW,
+    SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, TrackPopupMenuEx, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
+    DI_NORMAL, GWLP_USERDATA, HTCAPTION, HTCLIENT, IDC_ARROW, LWA_ALPHA, SW_SHOWNORMAL,
+    SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    WNDCLASSW, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_TIMER, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
+    WS_POPUP, WS_VISIBLE,
 };
+
+/// WM_NULL is 0 and windows-sys does not export it by name.
+const WM_NULL: u32 = 0;
 
 /// Grid pitch: cells per row and the slot metrics (design px @96 DPI).
 const COLS: usize = 3;
@@ -211,6 +220,186 @@ unsafe fn draw_text(hdc: CardDC, text: &str, rect: &mut RECT, flags: u32) {
 /// Alias so the paint code reads naturally; both are just HDC.
 type CardDC = *mut std::ffi::c_void;
 
+// ——— Native shell context menu (right-click) —————————————————————————————————
+// windows-sys 0.61 exposes no shell COM interfaces (same situation as DXGI in
+// engine probes), so we hand-roll the two vtables we need, exactly like the
+// project's dxgi slot probe. Unused slots are usize placeholders that only
+// keep the field offsets aligned with the real memory layout.
+
+const IID_ISHELLFOLDER: GUID = GUID {
+    data1: 0x0002_14E6,
+    data2: 0,
+    data3: 0,
+    data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+};
+const IID_ICONTEXTMENU: GUID = GUID {
+    data1: 0x0002_14E4,
+    data2: 0,
+    data3: 0,
+    data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+};
+
+#[repr(C)]
+struct ShellFolderVtbl {
+    query_interface: usize,
+    add_ref: usize,
+    release: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32,
+    parse_display_name: unsafe extern "system" fn(
+        *mut std::ffi::c_void,
+        HWND,
+        PCWSTR,
+        *mut u32,
+        *mut *mut ITEMIDLIST,
+        *mut u32,
+    ) -> HRESULT,
+    enum_objects: usize,
+    bind_to_object: usize,
+    bind_to_storage: usize,
+    compare_ids: usize,
+    create_view_object: usize,
+    get_attributes_of: usize,
+    get_ui_object_of: unsafe extern "system" fn(
+        *mut std::ffi::c_void,
+        HWND,
+        u32,
+        *const *const ITEMIDLIST,
+        *const GUID,
+        *mut u32,
+        *mut *mut std::ffi::c_void,
+    ) -> HRESULT,
+}
+
+/// Minimal CMINVOKECOMMANDINFO (56 bytes on x64 — matches the real layout).
+#[repr(C)]
+struct InvokeCommandInfo {
+    cb_size: u32,
+    f_mask: u32,
+    hwnd: HWND,
+    lp_verb: *const u8, // MAKEINTRESOURCEA: the command id as a pointer
+    lp_parameters: *const u8,
+    lp_directory: PCWSTR,
+    n_show: i32,
+    dw_hot_key: u32,
+    hicon: *mut std::ffi::c_void,
+}
+
+#[repr(C)]
+struct ContextMenuVtbl {
+    query_interface: usize,
+    add_ref: usize,
+    release: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32,
+    query_context_menu: unsafe extern "system" fn(
+        *mut std::ffi::c_void,
+        HMENU,
+        u32,
+        u32,
+        u32,
+        u32,
+    ) -> HRESULT,
+    invoke_command: unsafe extern "system" fn(
+        *mut std::ffi::c_void,
+        *const InvokeCommandInfo,
+    ) -> HRESULT,
+}
+
+/// Pop Explorer's own context menu for one item. Returns true when a command
+/// was invoked. Everything else (open, rename later, delete to recycle bin,
+/// properties...) is the shell's native behaviour — that is the fidelity the
+/// virtual layer buys with COM plumbing.
+unsafe fn com_release(obj: *mut std::ffi::c_void) {
+    if obj.is_null() {
+        return;
+    }
+    let vtbl = *(obj as *mut *mut ShellFolderVtbl);
+    ((*vtbl).release)(obj);
+}
+
+unsafe fn show_context_menu(hwnd: HWND, path: &Path, cursor_client: POINT) -> bool {
+    let mut desktop: *mut std::ffi::c_void = std::ptr::null_mut();
+    if SHGetDesktopFolder(&mut desktop) != 0 || desktop.is_null() {
+        return false;
+    }
+    let desktop_vtbl = *(desktop as *mut *mut ShellFolderVtbl);
+    let wide_path = wide(&path.to_string_lossy());
+    let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
+    let mut eaten: u32 = 0;
+    let parsed = ((*desktop_vtbl).parse_display_name)(
+        desktop,
+        std::ptr::null_mut(),
+        wide_path.as_ptr(),
+        &mut eaten,
+        &mut pidl,
+        std::ptr::null_mut(),
+    );
+    if parsed != 0 || pidl.is_null() {
+        com_release(desktop);
+        return false;
+    }
+    let mut parent: *mut std::ffi::c_void = std::ptr::null_mut();
+    let mut child: *mut ITEMIDLIST = std::ptr::null_mut();
+    if SHBindToParent(pidl, &IID_ISHELLFOLDER, &mut parent, &mut child) != 0 || parent.is_null() {
+        CoTaskMemFree(pidl as *const std::ffi::c_void);
+        com_release(desktop);
+        return false;
+    }
+    let parent_vtbl = *(parent as *mut *mut ShellFolderVtbl);
+    let mut menu_obj: *mut std::ffi::c_void = std::ptr::null_mut();
+    let got = ((*parent_vtbl).get_ui_object_of)(
+        parent,
+        hwnd,
+        1,
+        std::ptr::addr_of!(child) as *const *const ITEMIDLIST,
+        &IID_ICONTEXTMENU,
+        std::ptr::null_mut(),
+        &mut menu_obj,
+    );
+    // `child` aliases into `pidl`; the whole pidl list is freed once here.
+    CoTaskMemFree(pidl as *const std::ffi::c_void);
+    if got != 0 || menu_obj.is_null() {
+        com_release(parent);
+        com_release(desktop);
+        return false;
+    }
+    let menu_vtbl = *(menu_obj as *mut *mut ContextMenuVtbl);
+
+    let hmenu = CreatePopupMenu();
+    ((*menu_vtbl).query_context_menu)(
+        menu_obj,
+        hmenu,
+        0,
+        1,
+        0x7FFF,
+        0, // CMF_NORMAL
+    );
+    let mut pt = cursor_client;
+    ClientToScreen(hwnd, &mut pt);
+    // TrackPopupMenu needs a foreground owner or it won't dismiss on outside click.
+    SetForegroundWindow(hwnd);
+    let cmd = TrackPopupMenuEx(hmenu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, hwnd, std::ptr::null());
+    PostMessageW(hwnd, WM_NULL, 0, 0);
+    let mut invoked = false;
+    if cmd > 0 {
+        let info = InvokeCommandInfo {
+            cb_size: std::mem::size_of::<InvokeCommandInfo>() as u32,
+            f_mask: 0,
+            hwnd,
+            lp_verb: (cmd as usize - 1) as *const u8,
+            lp_parameters: std::ptr::null(),
+            lp_directory: std::ptr::null(),
+            n_show: SW_SHOWNORMAL,
+            dw_hot_key: 0,
+            hicon: std::ptr::null_mut(),
+        };
+        ((*menu_vtbl).invoke_command)(menu_obj, &info);
+        invoked = true;
+    }
+    DestroyMenu(hmenu);
+    ((*menu_vtbl).release)(menu_obj);
+    com_release(parent);
+    com_release(desktop);
+    invoked
+}
+
 unsafe fn paint(hwnd: HWND, card: &mut Card) {
     let mut ps: PAINTSTRUCT = std::mem::zeroed();
     let hdc = BeginPaint(hwnd, &mut ps);
@@ -330,8 +519,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             DestroyWindow(hwnd);
             0
         }
-        WM_RBUTTONUP => {
-            DestroyWindow(hwnd);
+        WM_RBUTTONUP if !state.is_null() => {
+            let card = &mut *state;
+            let mut pt = POINT { x: 0, y: 0 };
+            GetCursorPos(&mut pt);
+            let screen = pt;
+            ScreenToClient(hwnd, &mut pt);
+            if let Some(index) = index_at(card, pt.x, pt.y) {
+                // Explorer's own menu for this item: open-with, properties,
+                // delete-to-recycle-bin — the fidelity a virtual layer must keep.
+                show_context_menu(hwnd, &card.items[index].path, screen);
+                card.hover = None;
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+            } else {
+                DestroyWindow(hwnd);
+            }
             0
         }
         WM_NCHITTEST if !state.is_null() => {
@@ -367,6 +569,7 @@ fn main() {
     // (same reasoning as engine ADR 0001).
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
     }
 
     let paths = collect_items(MAX_ITEMS);
