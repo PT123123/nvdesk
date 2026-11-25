@@ -932,6 +932,32 @@ impl IconMover {
     pub fn move_icon(&self, index: i32, x: i32, y: i32) -> Result<(i32, i32)> {
         self.remote.set_position(self.list, index, x, y).map(|(pos, _)| pos)
     }
+
+    /// Fire-and-forget move for the live drag follower: no settle sleep, no
+    /// read-back. The organizer pass on release re-verifies every position,
+    /// so a refused quick move only costs a moment of visual lag.
+    pub fn move_icon_quick(&self, index: i32, x: i32, y: i32) -> Result<()> {
+        let point = [x, y];
+        unsafe {
+            if WriteProcessMemory(
+                self.remote.process,
+                self.remote.buffer,
+                point.as_ptr() as *const c_void,
+                8,
+                std::ptr::null_mut(),
+            ) == 0
+            {
+                anyhow::bail!("WriteProcessMemory failed win32={}", GetLastError());
+            }
+        }
+        list_message_delivered(
+            self.list,
+            LVM_SETITEMPOSITION32,
+            index as usize,
+            self.remote.buffer as isize,
+        );
+        Ok(())
+    }
 }
 
 #[cfg(test)]

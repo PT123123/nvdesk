@@ -749,11 +749,11 @@ pub struct DesktopGroupConfig {
 /// The cards a fresh config starts with — same categories the hard-coded
 /// organizer used to have, now editable.
 pub fn default_desktop_groups() -> Vec<DesktopGroupConfig> {
-    let ext = |title: &str, extensions: &[&str]| DesktopGroupConfig {
+    let ext = |title: &str, extensions: &[&str], color: [u8; 3]| DesktopGroupConfig {
         title: title.to_string(),
         kind: DesktopGroupKind::Ext,
         extensions: extensions.iter().map(|e| e.to_string()).collect(),
-        color: None,
+        color: Some(color),
         include: Vec::new(),
         enabled: true,
     };
@@ -761,18 +761,43 @@ pub fn default_desktop_groups() -> Vec<DesktopGroupConfig> {
         ext(
             "文档",
             &["doc", "docx", "xls", "xlsx", "ppt", "pptx", "pdf", "txt", "md", "rtf", "csv", "epub", "wps"],
+            [127, 180, 255],
         ),
-        ext("图片", &["png", "jpg", "jpeg", "gif", "bmp", "webp", "heic", "tif", "tiff", "svg", "ico"]),
-        ext("视频", &["mp4", "mkv", "avi", "mov", "wmv", "flv", "webm", "m4v", "ts"]),
-        ext("音乐", &["mp3", "wav", "flac", "m4a", "aac", "ogg", "wma"]),
-        ext("压缩包", &["zip", "rar", "7z", "tar", "gz", "bz2", "xz", "iso"]),
-        ext("安装包", &["exe", "msi", "msix", "appx", "bat", "cmd", "ps1"]),
-        ext("快捷方式", &["lnk", "url"]),
+        ext(
+            "图片",
+            &["png", "jpg", "jpeg", "gif", "bmp", "webp", "heic", "tif", "tiff", "svg", "ico"],
+            [127, 224, 138],
+        ),
+        ext(
+            "视频",
+            &["mp4", "mkv", "avi", "mov", "wmv", "flv", "webm", "m4v", "ts"],
+            [255, 159, 127],
+        ),
+        ext(
+            "音乐",
+            &["mp3", "wav", "flac", "m4a", "aac", "ogg", "wma"],
+            [199, 159, 255],
+        ),
+        ext(
+            "压缩包",
+            &["zip", "rar", "7z", "tar", "gz", "bz2", "xz", "iso"],
+            [255, 217, 127],
+        ),
+        ext(
+            "安装包",
+            &["exe", "msi", "msix", "appx", "bat", "cmd", "ps1"],
+            [127, 212, 255],
+        ),
+        ext(
+            "快捷方式",
+            &["lnk", "url"],
+            [184, 196, 208],
+        ),
         DesktopGroupConfig {
             title: "文件夹".to_string(),
             kind: DesktopGroupKind::Dirs,
             extensions: Vec::new(),
-            color: None,
+            color: Some([255, 180, 127]),
             include: Vec::new(),
             enabled: true,
         },
@@ -780,7 +805,7 @@ pub fn default_desktop_groups() -> Vec<DesktopGroupConfig> {
             title: "其他".to_string(),
             kind: DesktopGroupKind::Other,
             extensions: Vec::new(),
-            color: None,
+            color: Some([216, 216, 224]),
             include: Vec::new(),
             enabled: true,
         },
