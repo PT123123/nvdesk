@@ -701,9 +701,13 @@ fn plan_live_shift(
 /// A live drag session: a follower thread owns the cross-process mover and
 /// streams the dragged card's icons cell by cell, COALESCING to the latest
 /// requested offset — the UI thread never waits on Explorer, which is what
-/// made dragging feel sluggish before. The thread holds ARRANGING (the drag
-/// watcher is parked) for its whole life; dropping the handle lets it drain
-/// the last batch and release the hold before the release arrange starts.
+/// made dragging feel sluggish before. Batches are applied with SENT (not
+/// posted) moves on the follower thread: `applied` therefore always equals
+/// what Explorer actually shows, and the last batch is fully applied before
+/// the thread exits. The thread holds ARRANGING (the drag watcher is parked)
+/// for its whole life; dropping the handle lets it finish the last batch and
+/// release the hold before the release arrange starts — nothing can land
+/// behind that arrange.
 pub struct LiveDrag {
     tx: std::sync::mpsc::Sender<LiveJob>,
 }
@@ -722,11 +726,12 @@ pub fn begin_live_drag() -> Result<LiveDrag> {
         .name("nvdesk-icon-follow".into())
         .spawn(move || {
             let _guard = guard;
-            let Ok(mut mover) = IconMover::open() else {
+            let Ok(mover) = IconMover::open() else {
                 return; // no Explorer icon list: nothing to follow
             };
             // The icons start at the BASE plan; the follower tracks what it
-            // has actually streamed so far.
+            // has actually applied. Synchronous batches keep that tracker
+            // exact: when a batch returns, Explorer is already there.
             let mut applied = (0i32, 0i32);
             while let Ok(mut job) = rx.recv() {
                 // Coalesce: only the latest target matters.
@@ -737,7 +742,7 @@ pub fn begin_live_drag() -> Result<LiveDrag> {
                     continue;
                 }
                 let batch = plan_live_shift_payload(&job.payload, applied, job.to);
-                if mover.post_positions(&batch).is_err() {
+                if mover.send_positions(&batch).is_err() {
                     break; // Explorer stopped answering
                 }
                 applied = job.to;

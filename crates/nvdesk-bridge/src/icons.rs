@@ -997,6 +997,25 @@ impl IconMover {
             Ok(posted)
         }
     }
+
+    /// Synchronous bulk move: every icon is moved with a SENT (not posted)
+    /// message, so when this returns Explorer has already processed the whole
+    /// batch and no earlier queued batch can land after it. The live-drag
+    /// follower uses this so the release arrange can never be overwritten by
+    /// one of our batches still sitting in Explorer's posted queue. Packed
+    /// LVM_SETITEMPOSITION coordinates: no remote buffer, no WriteProcessMemory.
+    pub fn send_positions(&self, batch: &[(i32, i32, i32)]) -> Result<usize> {
+        let mut sent = 0usize;
+        for &(index, x, y) in batch {
+            let packed = (((y as u32) & 0xFFFF) << 16 | (x as u32) & 0xFFFF) as isize;
+            if list_message_delivered(self.list, LVM_SETITEMPOSITION, index as usize, packed) {
+                sent += 1;
+            } else {
+                anyhow::bail!("LVM_SETITEMPOSITION timed out for icon {index}");
+            }
+        }
+        Ok(sent)
+    }
 }
 
 #[cfg(test)]
