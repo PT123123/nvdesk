@@ -463,7 +463,7 @@ fn worker_loop(rx: std::sync::mpsc::Receiver<BgCmd>) {
                     let is_virtual = state
                         .panels
                         .get(card)
-                        .map(|p| state.items.get(&p.group_title).is_some_and(|i| !i.is_empty()))
+                        .map(|p| state.items.get(&p.title).is_some_and(|i| !i.is_empty()))
                         .unwrap_or(false);
                     if is_virtual {
                         // ADR 0002 route A: virtual cards own their icons —
@@ -616,7 +616,7 @@ fn show_on_worker(
                     p.show_title.then(|| p.title.clone()),
                     p.color,
                     p.fill_alpha,
-                    state.items.get(&p.group_title).map(|i| i.len()).unwrap_or(usize::MAX),
+                    state.items.get(&p.title).map(|i| i.len()).unwrap_or(usize::MAX),
                 )
             })
             .collect(),
@@ -770,7 +770,7 @@ fn apply_regions(
         let t = panel.rect_screen.1 - oy;
         let r = panel.rect_screen.2 - ox;
         let b = panel.rect_screen.3 - oy;
-        let panel_items = items.get(&panel.group_title);
+        let panel_items = items.get(&panel.title);
         let is_virtual = panel_items.map(|i| !i.is_empty()).unwrap_or(false);
         match kind {
             Kind::Fill => {
