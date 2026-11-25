@@ -29,7 +29,8 @@ use std::os::windows::ffi::OsStrExt;
 use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, ClientToScreen, CombineRgn, CreateFontW, CreateRectRgn, CreateRoundRectRgn,
-    CreateSolidBrush, DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect, GetDC, RedrawWindow, ReleaseDC,
+    CreateSolidBrush, DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect, FrameRect, GetDC,
+    RedrawWindow, ReleaseDC,
     SelectObject, SetBkMode, SetTextColor, SetWindowRgn, DT_END_ELLIPSIS, DT_SINGLELINE,
     DT_VCENTER, InvalidateRect, RGN_DIFF, RGN_OR, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW,
 };
@@ -41,8 +42,9 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
-    DrawIconEx, FindWindowW, GetClientRect, GetCursorPos, GetWindow, GetWindowLongPtrW,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
+    DispatchMessageW, DrawIconEx, FindWindowW, GetClientRect, GetCursorPos, GetWindow,
+    GetWindowLongPtrW,
     HTCLIENT, HTTRANSPARENT,
     HICON, IDC_ARROW, IsIconic, IsWindow, LoadCursorW, PeekMessageW, PM_REMOVE, PostMessageW,
     RegisterClassW, SetCursor, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos,
@@ -141,16 +143,43 @@ struct IconCell {
 /// the window — the paint itself highlights the right cell, no re-layout).
 static HOVER_ITEM: Mutex<Option<(usize, usize)>> = Mutex::new(None);
 
-/// Process-wide shell icon cache (path → 32px HICON). Icons stay loaded for
-/// the daemon's lifetime; desktop files churn slowly, so this stays tiny.
-static ICON_CACHE: OnceLock<Mutex<HashMap<String, isize>>> = OnceLock::new();
+/// Single-click selection. Distinct from hover: hover follows the pointer and
+/// vanishes on leave, while selection persists until another cell (or empty
+/// desktop) is clicked. Gives the virtual cards a real "I picked this" state
+/// instead of a highlight that disappears the moment the mouse moves away.
+static SELECTED_ITEM: Mutex<Option<(usize, usize)>> = Mutex::new(None);
+
+/// Process-wide shell icon cache (path → (last-write tick, 32px HICON)).
+/// The write timestamp is part of the cache entry: without it a replaced file
+/// (or a file deleted and recreated with the same name) keeps showing the
+/// stale icon for the whole daemon lifetime — especially visible after the
+/// native context menu's "delete to recycle bin".
+static ICON_CACHE: OnceLock<Mutex<HashMap<String, (u64, isize)>>> = OnceLock::new();
+
+fn file_stamp(path: &std::path::Path) -> u64 {
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
 
 fn cached_icon(path: &std::path::Path) -> HICON {
     let key = path.to_string_lossy().to_string();
+    let stamp = file_stamp(path);
     let cache = ICON_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(&icon) = guard.get(&key) {
-        return icon as isize as HICON;
+    if let Some(&(old_stamp, icon)) = guard.get(&key) {
+        if old_stamp == stamp {
+            return icon as isize as HICON;
+        }
+        // File changed under us: drop the old HICON before replacing it.
+        if icon != 0 {
+            unsafe {
+                DestroyIcon(icon as isize as HICON);
+            }
+        }
     }
     let wide_path: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
     let mut info: SHFILEINFOW = unsafe { std::mem::zeroed() };
@@ -164,7 +193,7 @@ fn cached_icon(path: &std::path::Path) -> HICON {
         )
     };
     let icon = if ok != 0 && !info.hIcon.is_null() { info.hIcon as isize } else { 0 };
-    guard.insert(key, icon);
+    guard.insert(key, (stamp, icon));
     icon as isize as HICON
 }
 
@@ -1082,22 +1111,11 @@ fn panels_with_drag(base: &[Panel], drag: &Option<Drag>) -> Vec<Panel> {
     panels
 }
 
-/// Open a card item by its label: resolve against the real desktop scan so
-/// hidden extensions don't matter, then ShellExecute it.
-fn open_card_item(label: &str) {
-    let Some(dir) = dirs::desktop_dir() else { return };
-    let lower = label.trim().to_lowercase();
-    let items = crate::organizer::scan_desktop(&dir);
-    let found = items.iter().find(|it| {
-        let name = it.name.to_lowercase();
-        let stem = std::path::Path::new(&it.name)
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_lowercase();
-        name == lower || stem == lower
-    });
-    let path = found.map(|it| it.path.clone()).unwrap_or_else(|| dir.join(label.trim()));
+/// Open a card item by its exact path. The virtual scanner already resolved
+/// the real file (including Public Desktop and duplicate stems like 报告.docx
+/// vs 报告.pdf), so the menu passes that path straight through instead of
+/// re-guessing from the display label.
+fn open_card_item(path: &std::path::Path) {
     let file = wide(&path.to_string_lossy());
     let verb = wide("open");
     unsafe {
@@ -1124,13 +1142,29 @@ unsafe fn show_card_menu(hwnd: HWND, data: &PaintData, idx: usize, x: i32, y: i3
     AppendMenuW(menu, MF_STRING, MENU_REARRANGE, wide("重新整理桌面").as_ptr());
     AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
     AppendMenuW(menu, MF_STRING, MENU_HIDE, wide("隐藏卡片（显示图标）").as_ptr());
-    // Real item list: opening one launches the file/folder via ShellExecute.
-    if let Some(panel) = data.panels.get(idx) {
-        if !panel.labels.is_empty() {
-            AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
-            for (i, label) in panel.labels.iter().take(64).enumerate() {
-                AppendMenuW(menu, MF_STRING, MENU_ITEM_BASE + i, wide(label).as_ptr());
-            }
+    // Real item list: each row carries the exact path from the virtual scan.
+    // Prefer icon_cells (path-resolved) and fall back to labels only for the
+    // classic real-icon route, which has no self-drawn cells.
+    let menu_paths: Vec<(String, Option<std::path::PathBuf>)> = {
+        let from_cells: Vec<_> = data
+            .icon_cells
+            .iter()
+            .filter(|c| c.panel == idx)
+            .map(|c| (c.label.clone(), Some(c.path.clone())))
+            .collect();
+        if !from_cells.is_empty() {
+            from_cells.into_iter().take(64).collect()
+        } else {
+            data.panels
+                .get(idx)
+                .map(|p| p.labels.iter().take(64).map(|l| (l.clone(), None)).collect())
+                .unwrap_or_default()
+        }
+    };
+    if !menu_paths.is_empty() {
+        AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+        for (i, (label, _)) in menu_paths.iter().enumerate() {
+            AppendMenuW(menu, MF_STRING, MENU_ITEM_BASE + i, wide(label).as_ptr());
         }
     }
     let cmd = TrackPopupMenu(
@@ -1150,9 +1184,29 @@ unsafe fn show_card_menu(hwnd: HWND, data: &PaintData, idx: usize, x: i32, y: i3
         MENU_REARRANGE => emit(BoxEvent::Rearrange),
         MENU_HIDE => emit(BoxEvent::HideCards),
         n if n >= MENU_ITEM_BASE => {
-            if let Some(panel) = data.panels.get(idx) {
-                if let Some(label) = panel.labels.get(n - MENU_ITEM_BASE) {
-                    open_card_item(label);
+            if let Some((_, path)) = menu_paths.get(n - MENU_ITEM_BASE) {
+                match path {
+                    Some(p) => open_card_item(p),
+                    None => {
+                        // Classic route: re-scan the real desktop by label.
+                        if let (Some(dir), Some((label, _))) =
+                            (dirs::desktop_dir(), menu_paths.get(n - MENU_ITEM_BASE))
+                        {
+                            let lower = label.trim().to_lowercase();
+                            let items = crate::organizer::scan_desktop(&dir);
+                            if let Some(found) = items.iter().find(|it| {
+                                let name = it.name.to_lowercase();
+                                let stem = std::path::Path::new(&it.name)
+                                    .file_stem()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("")
+                                    .to_lowercase();
+                                name == lower || stem == lower
+                            }) {
+                                open_card_item(&found.path);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1206,9 +1260,17 @@ unsafe extern "system" fn boxbg_wnd_proc(hwnd: HWND, msg: u32, wp: usize, lp: is
             // on a VIRTUAL item never drags the card: the icon owns the
             // gesture (double-click opens, right-click context-menus).
             if kind == Some(Kind::Fill) && !ptr.is_null() {
-                if item_under(&*ptr, mx, my).is_some() {
+                if let Some(cell) = item_under(&*ptr, mx, my) {
+                    // Select on press so the state is visible immediately;
+                    // double-click still opens (WM_LBUTTONDBLCLK) and the
+                    // right button still shows the native menu.
+                    let key = Some((cell.panel, cell.slot));
+                    *SELECTED_ITEM.lock().unwrap_or_else(|e| e.into_inner()) = key;
+                    repaint_cards();
                     return 0;
                 }
+                // Clicking empty card space clears the selection.
+                *SELECTED_ITEM.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 if let Some(idx) = card_at(&*ptr, mx, my) {
                     SetCapture(hwnd);
                     *ui().lock().unwrap_or_else(|e| e.into_inner()) = UiState {
@@ -1483,9 +1545,22 @@ unsafe extern "system" fn boxbg_wnd_proc(hwnd: HWND, msg: u32, wp: usize, lp: is
                         SelectObject(ps.hdc, data.font);
                         SetBkMode(ps.hdc, 1); // TRANSPARENT
                     }
+                    let selection = SELECTED_ITEM.lock().unwrap_or_else(|e| e.into_inner()).clone();
                     for cell in &data.icon_cells {
-                        let hovered = hover_slot.as_ref() == Some(&(cell.panel, cell.slot));
-                        if hovered {
+                        let key = (cell.panel, cell.slot);
+                        let hovered = hover_slot.as_ref() == Some(&key);
+                        let selected = selection.as_ref() == Some(&key);
+                        if selected {
+                            // Selected: brighter wash + a 2px accent border so
+                            // the choice stays visible even with the pointer
+                            // parked somewhere else.
+                            let brush = CreateSolidBrush(0x0046_3424);
+                            FillRect(ps.hdc, &cell.rect, brush);
+                            DeleteObject(brush);
+                            let edge = CreateSolidBrush(0x00D9_8B4A);
+                            FrameRect(ps.hdc, &cell.rect, edge);
+                            DeleteObject(edge);
+                        } else if hovered {
                             let brush = CreateSolidBrush(0x0032_2818);
                             FillRect(ps.hdc, &cell.rect, brush);
                             DeleteObject(brush);

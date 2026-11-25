@@ -2195,6 +2195,12 @@ void DCompTree::resize(int width, int height) {
     if (swapchain_) {
         back_buffer_.Reset();
         swapchain_->ResizeBuffers(0, width_, height_, DXGI_FORMAT_UNKNOWN, 0);
+        // ResizeBuffers reallocates the back buffer at the new size; keep the
+        // tracked creation size in sync or ensure_video_swapchain() sees a
+        // stale value and tears down a perfectly good swapchain on the next
+        // pause/resume (a black frame on every unlock across multi-monitor).
+        swapchain_width_ = width_;
+        swapchain_height_ = height_;
     }
     if (dcomp_ && media_visual_) {
         media_surface_.Reset();

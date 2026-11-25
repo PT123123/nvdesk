@@ -122,11 +122,29 @@ bool DesktopHost::mount(HWND window) {
         // Desktop icons end up covered — the shell hides them while the
         // wallpaper runs and restores them on unmount.
         topmost_target_ = true;
+        // The window starts as WS_POPUP/top-level, but a previous mount on a
+        // classic topology reparented it into WorkerW and flipped it to
+        // WS_CHILD. Explorer restarts and OS upgrades can flip the topology
+        // between mounts, so normalise back to a top-level popup before using
+        // virtual-screen coordinates: for a child, vx/vy would be interpreted
+        // relative to the parent's client area and the whole wallpaper band
+        // shifts by the parent's screen origin (the classic "wallpaper lands
+        // on the wrong monitor" symptom on multi-display laptops).
+        if (GetAncestor(window, GA_PARENT) != nullptr) {
+            SetParent(window, nullptr);
+        }
+        LONG_PTR style = GetWindowLongPtrW(window, GWL_STYLE);
+        if ((style & WS_CHILD) != 0) {
+            style &= ~WS_CHILD;
+            style |= WS_POPUP;
+            SetWindowLongPtrW(window, GWL_STYLE, style);
+        }
         int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
         int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
         int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
         int vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
-        SetWindowPos(window, HWND_BOTTOM, vx, vy, vw, vh, SWP_NOACTIVATE);
+        SetWindowPos(window, HWND_BOTTOM, vx, vy, vw, vh,
+                     SWP_NOACTIVATE | SWP_NOZORDER);
         ShowWindow(window, SW_SHOW);
         // NVDESK_CAPTURE_VISIBLE=1 skips the exclusion so CopyFromScreen can
         // verify engine pixels (organizer boxes etc.); the exclusion stays on
