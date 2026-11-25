@@ -99,8 +99,9 @@ impl Kind {
 /// Painted data owned by one window (freed on WM_NCDESTROY / replacement).
 struct PaintData {
     kind: Kind,
-    /// (pill rect, label, accent colour) — Title window only.
-    pills: Vec<(RECT, String, u32)>,
+    /// (pill rect, label, accent colour, owning panel index) — Title only.
+    /// The panel index lets the pill drive the same drag state as the body.
+    pills: Vec<(RECT, String, u32, usize)>,
     font: windows_sys::Win32::Graphics::Gdi::HFONT,
     /// Per-panel fill rect (client coords) and its accent colour.
     fills: Vec<(RECT, u32)>,
@@ -205,6 +206,9 @@ struct Drag {
     start_y: i32,
     dx: i32,
     dy: i32,
+    /// Started on the title pill: a plain release stays silent (the pill's
+    /// gestures are drag and double-click, not the body's click menu).
+    from_pill: bool,
 }
 
 static UI: OnceLock<Mutex<UiState>> = OnceLock::new();
@@ -602,7 +606,7 @@ fn ensure_window(slot: &mut Option<HWND>, kind: Kind) -> Result<HWND> {
 fn apply_regions(hwnd: HWND, kind: Kind, panels: &[Panel], offset: (i32, i32)) {
     let (ox, oy) = offset;
     let region = unsafe { CreateRectRgn(0, 0, 0, 0) };
-    let mut pills: Vec<(RECT, String, u32)> = Vec::new();
+    let mut pills: Vec<(RECT, String, u32, usize)> = Vec::new();
     let mut fills: Vec<(RECT, u32)> = Vec::new();
     let mut cards: Vec<RECT> = Vec::new();
 
@@ -622,7 +626,7 @@ fn apply_regions(hwnd: HWND, kind: Kind, panels: &[Panel], offset: (i32, i32)) {
         unsafe { SelectObject(measure_dc, font) }
     };
 
-    for panel in panels {
+    for (panel_index, panel) in panels.iter().enumerate() {
         let l = panel.rect_screen.0 - ox;
         let t = panel.rect_screen.1 - oy;
         let r = panel.rect_screen.2 - ox;
@@ -728,7 +732,12 @@ fn apply_regions(hwnd: HWND, kind: Kind, panels: &[Panel], offset: (i32, i32)) {
                     CombineRgn(region, region, piece, RGN_OR);
                     DeleteObject(piece);
                 }
-                pills.push((pill, panel.title.clone(), panel.color.unwrap_or(GLASS_TINT_RGB)));
+                pills.push((
+                    pill,
+                    panel.title.clone(),
+                    panel.color.unwrap_or(GLASS_TINT_RGB),
+                    panel_index,
+                ));
             }
         }
     }
@@ -741,7 +750,13 @@ fn apply_regions(hwnd: HWND, kind: Kind, panels: &[Panel], offset: (i32, i32)) {
     }
 
     // Publish the new paint data (drop the previous box, free its font).
-    let panels = if kind == Kind::Fill { panels.to_vec() } else { Vec::new() };
+    // Title carries the panels too: its pills drive the same drag state as
+    // the card body, and the release handler reads panel info from here.
+    let panels = if matches!(kind, Kind::Fill | Kind::Title) {
+        panels.to_vec()
+    } else {
+        Vec::new()
+    };
     let data = Box::new(PaintData {
         kind,
         pills,
@@ -867,6 +882,16 @@ fn open_settings_window() {
             SW_SHOWNORMAL,
         );
     }
+}
+
+/// Which card's title pill contains this window-local point? Returns the
+/// owning panel index (pills remember their panel so the pill can drive the
+/// same drag state as the card body).
+fn pill_at(data: &PaintData, x: i32, y: i32) -> Option<usize> {
+    data.pills
+        .iter()
+        .find(|(r, _, _, _)| x >= r.left && x < r.right && y >= r.top && y < r.bottom)
+        .map(|p| p.3)
 }
 
 /// Which card rect contains this window-local point?
@@ -1015,13 +1040,53 @@ unsafe extern "system" fn boxbg_wnd_proc(hwnd: HWND, msg: u32, wp: usize, lp: is
                 DefWindowProcW(hwnd, msg, wp, lp)
             }
         }
+        WM_SETCURSOR => {
+            // Card body AND title pill are drag handles: show the move cursor
+            // over them. Icon holes sit outside the window region, so the
+            // icons under them keep Explorer's own cursor.
+            if matches!(kind, Some(Kind::Fill) | Some(Kind::Title))
+                && (wp & 0xFFFF) == HTCLIENT as usize
+            {
+                SetCursor(LoadCursorW(std::ptr::null_mut(), IDC_SIZEALL as _));
+                1
+            } else {
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+        }
         WM_LBUTTONDOWN => {
+            // Card body drags the card; the title pill drags it too (Fences
+            // style) — both share the same drag state and the worker loop
+            // does the rest. The rim stays click-through.
             if kind == Some(Kind::Fill) && !ptr.is_null() {
                 if let Some(idx) = card_at(&*ptr, mx, my) {
                     SetCapture(hwnd);
                     *ui().lock().unwrap_or_else(|e| e.into_inner()) = UiState {
                         hover: Some(idx),
-                        drag: Some(Drag { card: idx, start_x: mx, start_y: my, dx: 0, dy: 0 }),
+                        drag: Some(Drag {
+                            card: idx,
+                            start_x: mx,
+                            start_y: my,
+                            dx: 0,
+                            dy: 0,
+                            from_pill: false,
+                        }),
+                        ..Default::default()
+                    };
+                    SetCursor(LoadCursorW(std::ptr::null_mut(), IDC_SIZEALL as _));
+                }
+            } else if kind == Some(Kind::Title) && !ptr.is_null() {
+                if let Some(idx) = pill_at(&*ptr, mx, my) {
+                    SetCapture(hwnd);
+                    *ui().lock().unwrap_or_else(|e| e.into_inner()) = UiState {
+                        hover: Some(idx),
+                        drag: Some(Drag {
+                            card: idx,
+                            start_x: mx,
+                            start_y: my,
+                            dx: 0,
+                            dy: 0,
+                            from_pill: true,
+                        }),
                         ..Default::default()
                     };
                     SetCursor(LoadCursorW(std::ptr::null_mut(), IDC_SIZEALL as _));
@@ -1068,12 +1133,15 @@ unsafe extern "system" fn boxbg_wnd_proc(hwnd: HWND, msg: u32, wp: usize, lp: is
                                 start_y: d.start_y,
                                 dx: dx_cells * cw,
                                 dy: dy_cells * ch,
+                                from_pill: d.from_pill,
                             });
                             state.pending_at = Some(std::time::Instant::now());
                         }
                     }
-                } else {
-                    // No movement → a click: open the detail menu.
+                } else if !d.from_pill {
+                    // No movement → a click on the card BODY: open the detail
+                    // menu. (A plain release on the pill stays silent — the
+                    // pill's gestures are drag and double-click.)
                     let mut pt = POINT { x: mx, y: my };
                     let (ox, oy) = data.origin;
                     if ClientToScreen(hwnd, &mut pt) != 0 {
@@ -1087,8 +1155,14 @@ unsafe extern "system" fn boxbg_wnd_proc(hwnd: HWND, msg: u32, wp: usize, lp: is
             0
         }
         WM_RBUTTONDOWN => {
-            if kind == Some(Kind::Fill) && !ptr.is_null() {
-                if let Some(idx) = card_at(&*ptr, mx, my) {
+            // Body and pill both open the card menu on right-click.
+            if !ptr.is_null() && matches!(kind, Some(Kind::Fill) | Some(Kind::Title)) {
+                let idx = if kind == Some(Kind::Fill) {
+                    card_at(&*ptr, mx, my)
+                } else {
+                    pill_at(&*ptr, mx, my)
+                };
+                if let Some(idx) = idx {
                     let mut pt = POINT { x: mx, y: my };
                     let (ox, oy) = (*ptr).origin;
                     if ClientToScreen(hwnd, &mut pt) != 0 {
@@ -1194,7 +1268,7 @@ unsafe extern "system" fn boxbg_wnd_proc(hwnd: HWND, msg: u32, wp: usize, lp: is
                     SelectObject(ps.hdc, data.font);
                     SetBkMode(ps.hdc, 1); // TRANSPARENT
                     SetTextColor(ps.hdc, TITLE_TEXT_RGB);
-                    for (pill, text, accent) in &data.pills {
+                    for (pill, text, accent, _) in &data.pills {
                         // Tinted capsule + full-colour dot: the card's accent
                         // stays legible even when the tint reads as white.
                         let brush = CreateSolidBrush(mix(0x00FF_FFFF, *accent, 0.18));

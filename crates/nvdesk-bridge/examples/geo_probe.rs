@@ -74,6 +74,30 @@ fn main() {
 
         // Map one icon client point through the list view into physical screen.
         let args: Vec<i32> = std::env::args().skip(1).filter_map(|a| a.parse().ok()).collect();
+        if args.len() == 5 && std::env::args().nth(1).as_deref() == Some("scan") {
+            // args: scan x0 y0 x1 y1 step — report every point that hits a
+            // card window (useful when user windows cover parts of them).
+            let (x0, y0, x1, y1, step) =
+                (args[0], args[1], args[2], args[3], args[4].max(1));
+            let mut y = y0;
+            while y <= y1 {
+                let mut x = x0;
+                while x <= x1 {
+                    let pt = POINT { x, y };
+                    let hit = windows_sys::Win32::UI::WindowsAndMessaging::WindowFromPoint(pt);
+                    let mut cls = [0u16; 64];
+                    windows_sys::Win32::UI::WindowsAndMessaging::GetClassNameW(hit, cls.as_mut_ptr(), 64);
+                    let len = cls.iter().position(|&c| c == 0).unwrap_or(64);
+                    let class = String::from_utf16_lossy(&cls[..len]);
+                    if class.starts_with("nvdesk_box") {
+                        println!("[geo] ({x},{y}) {class}");
+                    }
+                    x += step;
+                }
+                y += step;
+            }
+            return;
+        }
         if args.len() == 4 && std::env::args().nth(1).as_deref() == Some("drag") {
             // args: drag x0 y0 x1 y1 — all PHYSICAL screen px. Verifies the
             // grab point hits the glass card window, then synthesizes a drag.
