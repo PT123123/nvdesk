@@ -1775,7 +1775,9 @@ pub fn arrange_virtual(
     }
 
     // Attach the real file items (slot order) — the background painter draws
-    // these instead of punching holes for Explorer's icons.
+    // these instead of punching holes for Explorer's icons. Key = panel TITLE
+    // (unique, split chunks carry "(1/3)"): group_title collides across the
+    // chunks of one split group and would keep only the last chunk's items.
     let mut virtual_items: HashMap<String, Vec<VirtualItem>> = HashMap::new();
     let mut claimed = 0usize;
     for panel in &panels {
@@ -1786,7 +1788,33 @@ pub fn arrange_virtual(
             .map(|item| VirtualItem { path: item.path.clone(), label: display_label(&item.name) })
             .collect();
         claimed += items.len();
-        virtual_items.insert(panel.group_title.clone(), items);
+        virtual_items.insert(panel.title.clone(), items);
+    }
+
+    // Derive the card rects from the FINAL slots (mirrors the real path's
+    // post-offset derivation). compute_panels filled rect_screen with (0,0,0,0)
+    // — it only gets meaning after the real path's client→screen pass, which
+    // virtual mode skips (client == screen here).
+    for panel in &mut panels {
+        let (mut min_x, mut min_y) = (i32::MAX, i32::MAX);
+        let (mut max_x, mut max_y) = (i32::MIN, i32::MIN);
+        for &(sx, sy) in &panel.slots_client {
+            min_x = min_x.min(sx);
+            min_y = min_y.min(sy);
+            max_x = max_x.max(sx);
+            max_y = max_y.max(sy);
+        }
+        if min_x > max_x {
+            continue;
+        }
+        let rect = (
+            min_x - PANEL_PAD_X,
+            min_y - TITLE_H - PANEL_EDGE,
+            max_x + panel.cell.0 + PANEL_PAD_X,
+            max_y + panel.cell.1 - 6,
+        );
+        panel.rect_client = rect;
+        panel.rect_screen = rect;
     }
 
     // The real icon layer is hidden: the cards ARE the desktop now.
