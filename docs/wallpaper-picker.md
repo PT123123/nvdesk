@@ -68,6 +68,46 @@ rotating the shared pool. Key facts:
   collection falls back to the shared queue — "prefer the collection", not
   "only the collection".
 
+## Every display rotates on its own clock
+
+The strip is backed by `crates/nvdesk-core/src/slots.rs`: each display owns a
+`RotationManager`, so two screens never advance each other's sequence and one
+screen draining its collections cannot starve another. What the picker records
+is unchanged — a manual apply puts the image in that display's history and moves
+its collection to the front of the bindings, and a bound display prefers those
+collections while falling back to the shared pool when they hold nothing usable
+(`next_for_display`). The difference is that the cursor now belongs to the
+display, and so does the schedule: the daemon arms one clock per display and its
+one-second heartbeat advances only the displays that are due, applying a single
+wallpaper through `set_wallpaper_for_monitor` for a partial pass instead of
+re-batching the whole desktop. The cursors persist in `state.json`
+(`slots[].remaining_queue` / `shown_ids`), and unbinding a display keeps its
+queue — it only widens what rotation may pick.
+
+A manual pick (context menu, footer button, `下一张`) goes through one helper,
+`apply_manual_wallpaper`, for both renderers: it puts that exact file on the
+target displays without consuming any rotation queue, records the switch in the
+display's history/collections, and restarts that display's clock. Addressing one
+display leaves the others alone.
+
+Where the picked image goes depends on the renderer:
+
+- `renderer = "image"` — the shell's own `IDesktopWallpaper`, one path per
+  monitor; no engine involved, icons stay visible, screenshots show the live
+  wallpaper.
+- still-wallpaper media mode (`renderer = "video"` with `video.sources` empty,
+  i.e. picture + optional cloud drift) — one `NV_SET_MEDIA_SLOT` per display,
+  addressed by the same 1-based `EnumDisplayMonitors` index the widget anchors
+  use (`WallpaperBackend::monitor_slots()`). Each slot carries its own clouds
+  flag and drift speed; the engine draws every slot into its monitor rect on one
+  shared surface.
+- a configured video playlist rotates per display too: `video_playlist.rs`
+  keeps one queue and one rotation clock per monitor, and each display gets its
+  own swapchain + Media Foundation engine through the same slot command (the
+  screens start at different offsets so two monitors do not open on the same
+  frame). Multiple engines share one `IMFDXGIDeviceManager`; that sharing is
+  the part still waiting for a real-machine run.
+
 ## Display order (drag to re-order)
 
 The display chips in the `应用到` row are draggable: press a chip, move past

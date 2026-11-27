@@ -72,14 +72,21 @@ impl RotationManager {
     }
 
     pub fn restore_state(&mut self, state: &PersistedState) {
-        self.remaining = state
-            .remaining_queue
+        self.restore_queue(&state.remaining_queue, &state.shown_ids);
+    }
+
+    /// Restore only the queue cursor, so a per-display slot can be rebuilt from
+    /// its own persisted slice instead of the whole state file.
+    ///
+    /// Entries the current pool no longer contains are dropped: a stale id must
+    /// not pin a slot's queue forever.
+    pub fn restore_queue(&mut self, remaining: &[String], shown: &[String]) {
+        self.remaining = remaining
             .iter()
             .filter(|id| self.pool.contains_key(id.as_str()))
             .cloned()
             .collect();
-        self.shown_current_cycle = state
-            .shown_ids
+        self.shown_current_cycle = shown
             .iter()
             .filter(|id| self.pool.contains_key(id.as_str()))
             .cloned()
@@ -101,7 +108,16 @@ impl RotationManager {
             monitor_order: Vec::new(),
             wallpaper_order: Vec::new(),
             wallpaper_usage: Vec::new(),
+            slots: Vec::new(),
         }
+    }
+
+    /// The queue cursor as plain data, for the per-display slot state file.
+    pub fn export_queue(&self) -> (Vec<String>, Vec<String>) {
+        (
+            self.remaining.iter().cloned().collect(),
+            self.shown_current_cycle.iter().cloned().collect(),
+        )
     }
 
     pub fn next(&mut self) -> Option<ImageCandidate> {
@@ -177,18 +193,16 @@ impl RotationManager {
         let removed_ids: Vec<String> = self
             .pool
             .iter()
-            .filter_map(|(id, candidate)| {
-                match candidate.local_path() {
-                    Ok(Some(path)) => {
-                        let comparable = path.canonicalize().unwrap_or_else(|_| path);
-                        if comparable == target {
-                            Some(id.clone())
-                        } else {
-                            None
-                        }
+            .filter_map(|(id, candidate)| match candidate.local_path() {
+                Ok(Some(path)) => {
+                    let comparable = path.canonicalize().unwrap_or_else(|_| path);
+                    if comparable == target {
+                        Some(id.clone())
+                    } else {
+                        None
                     }
-                    _ => None,
                 }
+                _ => None,
             })
             .collect();
 
@@ -352,6 +366,7 @@ mod tests {
             monitor_order: Vec::new(),
             wallpaper_order: Vec::new(),
             wallpaper_usage: Vec::new(),
+            slots: Vec::new(),
         });
 
         let picked = rotation
@@ -361,12 +376,16 @@ mod tests {
         assert_eq!(rotation.upcoming(10).len(), 2, "b left the queue");
 
         // Nothing else matches, and the queue still holds a and c untouched.
-        assert!(rotation.next_matching(|candidate| candidate.id == "z").is_none());
+        assert!(rotation
+            .next_matching(|candidate| candidate.id == "z")
+            .is_none());
         let order: Vec<String> = rotation.upcoming(10).into_iter().map(|c| c.id).collect();
         assert_eq!(order, vec!["a".to_string(), "c".to_string()]);
 
         // A consumed entry is marked shown, so it cannot be matched again
         // before the cycle resets.
-        assert!(rotation.next_matching(|candidate| candidate.id == "b").is_none());
+        assert!(rotation
+            .next_matching(|candidate| candidate.id == "b")
+            .is_none());
     }
 }

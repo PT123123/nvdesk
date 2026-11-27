@@ -28,6 +28,7 @@ pub mod monitor_collections;
 pub mod renderer;
 pub mod rotation;
 pub mod scheduler;
+pub mod slots;
 pub mod sources;
 pub mod state;
 pub mod stocks;

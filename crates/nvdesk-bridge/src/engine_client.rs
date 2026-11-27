@@ -46,6 +46,13 @@ struct PipeFile(File);
 
 impl PipeFile {
     fn connect() -> Result<Self> {
+        Self::try_connect().map_err(|_| anyhow!("engine pipe not available"))
+    }
+
+    /// Connect and report the raw Win32 error instead of a generic failure.
+    /// The caller needs to tell "no engine at all" (ERROR_FILE_NOT_FOUND) from
+    /// "the engine is alive but busy" (ERROR_PIPE_BUSY).
+    fn try_connect() -> Result<Self, u32> {
         let handle = unsafe {
             CreateFileW(
                 PIPE_NAME.as_ptr(),
@@ -58,7 +65,7 @@ impl PipeFile {
             )
         };
         if handle.is_null() || handle == INVALID_HANDLE_VALUE {
-            bail!("engine pipe not available");
+            return Err(unsafe { GetLastError() });
         }
         // SAFETY: handle is an owned pipe handle from CreateFileW.
         Ok(PipeFile(unsafe { File::from_raw_handle(handle as RawHandle) }))
@@ -89,6 +96,8 @@ pub struct EngineClient {
     engine_path: PathBuf,
     pipe: Option<PipeFile>,
     child_pid: Option<u32>,
+    /// `shutdown()` already ran; keeps the exit path idempotent.
+    shut_down: bool,
 }
 
 impl EngineClient {
@@ -97,6 +106,7 @@ impl EngineClient {
             engine_path: engine_executable(),
             pipe: None,
             child_pid: None,
+            shut_down: false,
         }
     }
 
@@ -214,19 +224,41 @@ impl EngineClient {
     /// mutex frees either way. But a live takeover showed the graceful
     /// message can be missed, leaving the engine running as an orphan that
     /// still owns the desktop layers and the pipe — so wait a moment and
-    /// hard-kill a child that ignores the request. Engines this process did
-    /// not spawn (adopted over the pipe) are left alone: they belong to
-    /// someone else's lifecycle.
+    /// hard-kill a child that ignores the request. An engine this process
+    /// did not spawn (adopted over the pipe) has no PID to kill, so it is
+    /// only asked to leave; the engine's own orphan watchdog stops it when
+    /// it does not.
+    ///
+    /// Idempotent: calling it twice does not send a second `NV_EXIT`.
     pub fn shutdown(&mut self) {
+        self.shutdown_with(ENGINE_EXIT_GRACE);
+    }
+
+    /// Same as [`EngineClient::shutdown`], with an explicit grace window.
+    pub fn shutdown_with(&mut self, grace: Duration) {
+        if self.shut_down {
+            return;
+        }
+        self.shut_down = true;
         let exit = NvCmd::new(NV_EXIT);
         if let Err(error) = self.write_through(&exit, false) {
             warn!(error = %error, "NV_EXIT failed (engine already gone?)");
         }
         self.pipe = None;
-        if let Some(pid) = self.child_pid.take() {
-            if !wait_for_process_exit(pid, ENGINE_EXIT_GRACE) {
-                warn!(pid, "engine ignored NV_EXIT; killing it so it cannot orphan");
-                kill_process(pid);
+        match self.child_pid.take() {
+            Some(pid) => {
+                if !wait_for_process_exit(pid, grace) {
+                    warn!(pid, "engine ignored NV_EXIT; killing it so it cannot orphan");
+                    kill_process(pid);
+                }
+            }
+            None => {
+                // Adopted engine: no PID to kill. Wait for its pipe to go
+                // away — the pipe instance lives and dies with the engine, so
+                // a missing pipe means the engine let go of the desktop.
+                if !wait_for_engine_pipe_gone(grace) {
+                    warn!("adopted engine still holds the engine pipe; leaving it to its orphan watchdog");
+                }
             }
         }
     }
@@ -236,6 +268,30 @@ impl EngineClient {
 const ENGINE_EXIT_GRACE: Duration = Duration::from_secs(3);
 /// WaitForSingleObject success (WAIT_OBJECT_0 in the SDK headers).
 const WAIT_OBJECT_0: u32 = 0;
+/// CreateFileW on a named pipe that no server owns.
+const ERROR_FILE_NOT_FOUND: u32 = 2;
+
+/// Poll until the engine pipe stops accepting clients.
+///
+/// The pipe instance is created and destroyed with the engine process, so
+/// `ERROR_FILE_NOT_FOUND` means the engine is gone (or on its way out). Any
+/// other error (a busy pipe, a transient failure) still means "alive".
+fn wait_for_engine_pipe_gone(timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match PipeFile::try_connect() {
+            // The engine accepted us: hang up at once so it does not keep
+            // counting us as a live client session.
+            Ok(pipe) => drop(pipe),
+            Err(ERROR_FILE_NOT_FOUND) => return true,
+            Err(_) => {}
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
 
 /// Poll-free wait for `pid` to exit; false when it is still running after
 /// `timeout`. A process that cannot be opened counts as gone — it already
@@ -273,4 +329,34 @@ impl Drop for EngineClient {
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shutdown_is_idempotent() {
+        let mut client = EngineClient::new();
+        // No engine is attached here, so the first call is a no-op beyond
+        // flipping the guard; the second one must not do any work at all.
+        client.shutdown_with(Duration::from_millis(50));
+        assert!(client.shut_down);
+        client.shutdown_with(Duration::from_millis(50));
+        assert!(client.shut_down);
+    }
+
+    #[test]
+    fn engine_pipe_is_reported_gone_only_when_no_engine_listens() {
+        match PipeFile::try_connect() {
+            Err(ERROR_FILE_NOT_FOUND) => {
+                assert!(wait_for_engine_pipe_gone(Duration::from_millis(300)));
+            }
+            _ => {
+                // An engine is up (or busy): the probe must never claim the
+                // engine let go of the desktop.
+                assert!(!wait_for_engine_pipe_gone(Duration::from_millis(300)));
+            }
+        }
+    }
 }

@@ -23,7 +23,8 @@ const LEGACY_SHADER_NAME: &str = "gradient_shader";
 const DEFAULT_SHADER_COLOR_SPACE: ShaderColorSpace = ShaderColorSpace::Unorm;
 const DEFAULT_MAX_CACHE_MB: u64 = 1024;
 const DEFAULT_MAX_CACHE_AGE_DAYS: u64 = 30;
-const DEFAULT_UPDATER_FEED_URL: &str = "https://github.com/hmerritt/nvdesk/releases/latest/download";
+const DEFAULT_UPDATER_FEED_URL: &str =
+    "https://github.com/hmerritt/nvdesk/releases/latest/download";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -284,6 +285,23 @@ struct RawVideoConfig {
     /// Minutes between automatic playlist advances; 0 disables the timer.
     #[serde(rename = "rotateMin", alias = "rotate_min")]
     rotate_min: Option<Lenient<u32>>,
+    /// Prefer real video files over the still images that ride the same
+    /// playlist. Stills stay reachable as a fallback (and through manual
+    /// applies), so a folder of photos does not freeze the desktop.
+    #[serde(rename = "preferMotion", alias = "prefer_motion")]
+    prefer_motion: Option<Lenient<bool>>,
+    /// Overlay effect drawn on top of the still wallpaper: "none" |
+    /// "clouds" | "rain" | "snow" | "dust".
+    effect: Option<Lenient<String>>,
+    /// Per-screen overrides of `effect`, listed by the 1-based display index in
+    /// `EnumDisplayMonitors` order (the same numbering the engine slots and the
+    /// widgets' `monitor = N` use). An entry replaces `effect` for that screen;
+    /// screens past the end keep the global value.
+    #[serde(rename = "screenEffects", alias = "screen_effects")]
+    screen_effects: Option<Lenient<Vec<Lenient<String>>>>,
+    /// Effect drift speed in permille (1000 = 1.0x reference speed).
+    #[serde(rename = "effectSpeed", alias = "effect_speed")]
+    effect_speed: Option<Lenient<u32>>,
     #[serde(flatten)]
     extra: hcl::Map<String, hcl::Value>,
 }
@@ -423,7 +441,13 @@ struct RawDesktopWidgetConfig {
     font_scale: Option<Lenient<u32>>,
     monitor: Option<Lenient<u32>>,
     refresh_sec: Option<Lenient<u64>>,
-    #[serde(alias = "style", alias = "target", alias = "format", alias = "symbols", alias = "codes")]
+    #[serde(
+        alias = "style",
+        alias = "target",
+        alias = "format",
+        alias = "symbols",
+        alias = "codes"
+    )]
     value: Option<Lenient<String>>,
     #[serde(flatten)]
     extra: hcl::Map<String, hcl::Value>,
@@ -571,10 +595,7 @@ pub struct ShaderConfig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VideoSourceConfig {
     /// A local directory of video files.
-    Directory {
-        path: PathBuf,
-        recursive: bool,
-    },
+    Directory { path: PathBuf, recursive: bool },
     /// The Pixabay video API (`/api/videos/`), pulled over the network.
     Pixabay {
         query: Option<String>,
@@ -587,6 +608,58 @@ pub enum VideoSourceConfig {
         max_items: usize,
         api_key: Option<String>,
     },
+}
+
+/// Overlay effect drawn on top of the still wallpaper.
+///
+/// The picture itself never moves; the effect is a separate layer painted
+/// over it. `Clouds` is a procedural, seamlessly tileable cloud texture that
+/// drifts slowly across the frame (engine-side, pure D2D — no decoder, no
+/// shader runtime, no XML).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VideoEffect {
+    /// No effect: the wallpaper is a completely static picture.
+    #[default]
+    None,
+    /// Slow drifting clouds over the static picture.
+    Clouds,
+    /// Falling rain streaks.
+    Rain,
+    /// Slowly drifting snow flakes.
+    Snow,
+    /// Soft out-of-focus dust motes in the light.
+    Dust,
+}
+
+impl VideoEffect {
+    /// Parses the HCL value. Unknown names fall back to `None`.
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "none" | "off" | "false" => Some(Self::None),
+            "clouds" | "cloud" => Some(Self::Clouds),
+            "rain" | "rainfall" => Some(Self::Rain),
+            "snow" | "snowfall" => Some(Self::Snow),
+            "dust" | "bokeh" | "motes" => Some(Self::Dust),
+            _ => None,
+        }
+    }
+
+    /// Canonical name used in warnings and the README.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Clouds => "clouds",
+            Self::Rain => "rain",
+            Self::Snow => "snow",
+            Self::Dust => "dust",
+        }
+    }
+
+    /// True when this effect paints something at all — i.e. the screen is not a
+    /// deliberately still frame.
+    pub fn is_motion(self) -> bool {
+        !matches!(self, Self::None)
+    }
 }
 
 /// `renderer = "video"` settings, pushed to the C++ engine over the pipe.
@@ -613,6 +686,16 @@ pub struct VideoConfig {
     pub sources: Vec<VideoSourceConfig>,
     /// Minutes between automatic playlist advances; 0 disables the timer.
     pub rotate_min: u32,
+    /// Prefer real video files when the pool holds both videos and stills.
+    /// Stills remain a fallback so a photo-only folder keeps rotating.
+    pub prefer_motion: bool,
+    /// Overlay effect painted over the still wallpaper.
+    pub effect: VideoEffect,
+    /// Per-screen overrides, 1-based display index in `EnumDisplayMonitors`
+    /// order; missing entries fall back to [`VideoConfig::effect`].
+    pub screen_effects: Vec<VideoEffect>,
+    /// Effect drift speed in permille (1000 = 1.0x reference speed).
+    pub effect_speed: u32,
 }
 
 impl Default for VideoConfig {
@@ -629,6 +712,15 @@ impl Default for VideoConfig {
             force_raised_render: false,
             sources: Vec::new(),
             rotate_min: 0,
+            // No tilt either way: the rotation plays what is next, while every
+            // still carries the procedural overlay so it is never a dead
+            // frame. Set `preferMotion = true` to give real videos priority.
+            prefer_motion: false,
+            // The still wallpaper ships with the cloud overlay on: the picture
+            // is static, the drifting clouds supply the motion.
+            effect: VideoEffect::Clouds,
+            screen_effects: Vec::new(),
+            effect_speed: 1000,
         }
     }
 }
@@ -668,7 +760,12 @@ pub struct ClockConfig {
 
 impl Default for ClockConfig {
     fn default() -> Self {
-        Self { enabled: false, align: WidgetAlign::TopRight, font_scale: 1000, monitor: 0 }
+        Self {
+            enabled: false,
+            align: WidgetAlign::TopRight,
+            font_scale: 1000,
+            monitor: 0,
+        }
     }
 }
 
@@ -710,7 +807,9 @@ pub struct OrganizerConfig {
     /// Editable cards: title + what belongs in it. Order here is the order the
     /// cards are laid out on the desktop.
     pub groups: Vec<DesktopGroupConfig>,
-    /// Card fill opacity in percent (clamped to 0..=80).
+    /// Card fill opacity in percent (clamped to 0..=90). The cards are dark
+    /// graphite glass now; at the old 45 % a photo wallpaper washed them out,
+    /// so the default is 70 % — still translucent, but text/icons keep contrast.
     pub opacity: u8,
     /// Names/extensions the organizer must leave alone (`*.tmp`, `desktop.ini`).
     pub ignore: Vec<String>,
@@ -726,7 +825,7 @@ impl Default for OrganizerConfig {
             enabled: false,
             monitor: 0,
             groups: default_desktop_groups(),
-            opacity: 20,
+            opacity: 70,
             ignore: Vec::new(),
             virtual_icons: true,
         }
@@ -774,17 +873,24 @@ pub fn default_desktop_groups() -> Vec<DesktopGroupConfig> {
     vec![
         ext(
             "文档",
-            &["doc", "docx", "xls", "xlsx", "ppt", "pptx", "pdf", "txt", "md", "rtf", "csv", "epub", "wps"],
+            &[
+                "doc", "docx", "xls", "xlsx", "ppt", "pptx", "pdf", "txt", "md", "rtf", "csv",
+                "epub", "wps",
+            ],
             [127, 180, 255],
         ),
         ext(
             "图片",
-            &["png", "jpg", "jpeg", "gif", "bmp", "webp", "heic", "tif", "tiff", "svg", "ico"],
+            &[
+                "png", "jpg", "jpeg", "gif", "bmp", "webp", "heic", "tif", "tiff", "svg", "ico",
+            ],
             [127, 224, 138],
         ),
         ext(
             "视频",
-            &["mp4", "mkv", "avi", "mov", "wmv", "flv", "webm", "m4v", "ts"],
+            &[
+                "mp4", "mkv", "avi", "mov", "wmv", "flv", "webm", "m4v", "ts",
+            ],
             [255, 159, 127],
         ),
         ext(
@@ -802,11 +908,7 @@ pub fn default_desktop_groups() -> Vec<DesktopGroupConfig> {
             &["exe", "msi", "msix", "appx", "bat", "cmd", "ps1"],
             [127, 212, 255],
         ),
-        ext(
-            "快捷方式",
-            &["lnk", "url"],
-            [184, 196, 208],
-        ),
+        ext("快捷方式", &["lnk", "url"], [184, 196, 208]),
         DesktopGroupConfig {
             title: "文件夹".to_string(),
             kind: DesktopGroupKind::Dirs,
@@ -1082,6 +1184,16 @@ shader = {{
 #	pause_monitor_off = true         # pause when the monitor power is off
 #	pause_battery = false            # pause below 25% on battery
 #	pause_remote = true              # pause inside remote sessions
+#	sources = [ {{ type = "directory", path = "C:/Videos" }} ]
+#	rotateMin = 30                   # minutes between clips, 0 = stay on one
+#	preferMotion = false             # opt-in: give real videos priority over
+#	                                 # stills in a mixed pool (default: no tilt,
+#	                                 # every still carries the cloud overlay)
+#	effect = "clouds"                # overlay motion on a still picture:
+#	                                 # none | clouds | rain | snow | dust
+#	                                 # (the picture itself never moves)
+#	screenEffects = ["rain", "clouds"]  # optional per-screen overrides,
+#	                                 # 1-based EnumDisplayMonitors order
 #}}
 
 # Lyrics widget (nvdesk engine): SMTC → LRCLIB, drawn on the desktop layer.
@@ -1124,7 +1236,7 @@ shader = {{
 #organizer = {{
 #	enabled = false
 #	monitor = 0                      # 0 = primary monitor, 1..N = that monitor
-#	opacity = 20                     # card fill opacity, 0..80 %
+#	opacity = 70                     # card fill opacity, 0..90 %
 #	ignore = "*.tmp, desktop.ini"    # names/extensions left where they are
 #	groups = [
 #		{{ title = "文件夹", kind = "dirs" }},
@@ -1636,26 +1748,114 @@ fn parse_video_config(
     if let Some(volume) = take_lenient("video.volume", raw.volume, warnings, "using volume=300") {
         config.volume = volume.min(1000);
     }
-    if let Some(v) = take_lenient("video.pause_fullscreen", raw.pause_fullscreen, warnings, "default true") {
+    if let Some(v) = take_lenient(
+        "video.pause_fullscreen",
+        raw.pause_fullscreen,
+        warnings,
+        "default true",
+    ) {
         config.pause_fullscreen = v;
     }
     if let Some(v) = take_lenient("video.pause_lock", raw.pause_lock, warnings, "default true") {
         config.pause_lock = v;
     }
-    if let Some(v) = take_lenient("video.pause_monitor_off", raw.pause_monitor_off, warnings, "default true") {
+    if let Some(v) = take_lenient(
+        "video.pause_monitor_off",
+        raw.pause_monitor_off,
+        warnings,
+        "default true",
+    ) {
         config.pause_monitor_off = v;
     }
-    if let Some(v) = take_lenient("video.pause_battery", raw.pause_battery, warnings, "default false") {
+    if let Some(v) = take_lenient(
+        "video.pause_battery",
+        raw.pause_battery,
+        warnings,
+        "default false",
+    ) {
         config.pause_battery = v;
     }
-    if let Some(v) = take_lenient("video.pause_remote", raw.pause_remote, warnings, "default true") {
+    if let Some(v) = take_lenient(
+        "video.pause_remote",
+        raw.pause_remote,
+        warnings,
+        "default true",
+    ) {
         config.pause_remote = v;
     }
-    if let Some(v) = take_lenient("video.force_raised_render", raw.force_raised_render, warnings, "default false") {
+    if let Some(v) = take_lenient(
+        "video.force_raised_render",
+        raw.force_raised_render,
+        warnings,
+        "default false",
+    ) {
         config.force_raised_render = v;
     }
-    if let Some(minutes) = take_lenient("video.rotate_min", raw.rotate_min, warnings, "default 0 (no rotation)") {
+    if let Some(minutes) = take_lenient(
+        "video.rotate_min",
+        raw.rotate_min,
+        warnings,
+        "default 0 (no rotation)",
+    ) {
         config.rotate_min = minutes;
+    }
+    if let Some(prefer_motion) = take_lenient(
+        "video.prefer_motion",
+        raw.prefer_motion,
+        warnings,
+        "default false (rotation plays what is next)",
+    ) {
+        config.prefer_motion = prefer_motion;
+    }
+    if let Some(entries) = take_lenient(
+        "video.screen_effects",
+        raw.screen_effects,
+        warnings,
+        "every screen uses video.effect",
+    ) {
+        for entry in entries {
+            let name = match entry {
+                Lenient::Valid(name) => name,
+                Lenient::Invalid(_) => {
+                    warnings.push(ConfigWarning::invalid_value(
+                        "video.screenEffects",
+                        "not an effect name",
+                        "that screen keeps video.effect",
+                        None,
+                    ));
+                    continue;
+                }
+            };
+            match VideoEffect::from_name(&name) {
+                Some(effect) => config.screen_effects.push(effect),
+                None => warnings.push(ConfigWarning::invalid_value(
+                    "video.screenEffects",
+                    "unknown effect name",
+                    "that screen keeps video.effect",
+                    None,
+                )),
+            }
+        }
+    }
+    if let Some(name) = take_lenient("video.effect", raw.effect, warnings, "default clouds") {
+        match VideoEffect::from_name(&name) {
+            Some(effect) => config.effect = effect,
+            None => warnings.push(ConfigWarning::invalid_value(
+                "video.effect",
+                "unknown effect name",
+                "using effect = \"clouds\"",
+                None,
+            )),
+        }
+    }
+    if let Some(speed) = take_lenient(
+        "video.effect_speed",
+        raw.effect_speed,
+        warnings,
+        "default 1000 (1.0x)",
+    ) {
+        // 0 would freeze the drift, so treat it as "use the default speed".
+        config.effect_speed = if speed == 0 { 1000 } else { speed.min(4000) };
     }
     if let Some(sources) = raw.sources {
         let mut parsed = Vec::new();
@@ -1673,7 +1873,8 @@ fn parse_video_config(
         };
         for (index, source) in source_list.into_iter().enumerate() {
             let field = format!("video.sources[{index}]");
-            let Some(source) = take_lenient(&field, Some(source), warnings, "dropping source entry")
+            let Some(source) =
+                take_lenient(&field, Some(source), warnings, "dropping source entry")
             else {
                 continue;
             };
@@ -1734,7 +1935,9 @@ fn parse_video_source_config(
         } => {
             warn_unknown_keys(&format!("video.sources[{index}]"), &extra, warnings);
             Ok(VideoSourceConfig::Pixabay {
-                query: query.map(|query| query.trim().to_string()).filter(|query| !query.is_empty()),
+                query: query
+                    .map(|query| query.trim().to_string())
+                    .filter(|query| !query.is_empty()),
                 order: normalize_video_order(order.as_deref()),
                 video_type: normalize_video_type(video_type.as_deref()),
                 category: category
@@ -1743,7 +1946,9 @@ fn parse_video_source_config(
                 purity: normalize_video_purity(purity.as_deref()),
                 min_width: min_width.unwrap_or(0),
                 max_items: max_items.unwrap_or(20).clamp(1, 100),
-                api_key: api_key.map(|key| key.trim().to_string()).filter(|key| !key.is_empty()),
+                api_key: api_key
+                    .map(|key| key.trim().to_string())
+                    .filter(|key| !key.is_empty()),
             })
         }
     }
@@ -1779,7 +1984,10 @@ fn normalize_video_purity(raw: Option<&str>) -> String {
     }
 }
 
-fn parse_lyrics_config(raw: Option<RawLyricsConfig>, warnings: &mut Vec<ConfigWarning>) -> LyricsConfig {
+fn parse_lyrics_config(
+    raw: Option<RawLyricsConfig>,
+    warnings: &mut Vec<ConfigWarning>,
+) -> LyricsConfig {
     let Some(raw) = raw else {
         return LyricsConfig::default();
     };
@@ -1804,7 +2012,10 @@ fn parse_lyrics_config(raw: Option<RawLyricsConfig>, warnings: &mut Vec<ConfigWa
     config
 }
 
-fn parse_clock_config(raw: Option<RawClockConfig>, warnings: &mut Vec<ConfigWarning>) -> ClockConfig {
+fn parse_clock_config(
+    raw: Option<RawClockConfig>,
+    warnings: &mut Vec<ConfigWarning>,
+) -> ClockConfig {
     let Some(raw) = raw else {
         return ClockConfig::default();
     };
@@ -1842,10 +2053,20 @@ fn parse_weather_config(
     if let Some(align) = take_lenient("weather.align", raw.align, warnings, "top_left") {
         config.align = align;
     }
-    if let Some(location) = take_lenient("weather.location", raw.location, warnings, "empty = no fetch") {
+    if let Some(location) = take_lenient(
+        "weather.location",
+        raw.location,
+        warnings,
+        "empty = no fetch",
+    ) {
         config.location = location.trim().to_string();
     }
-    if let Some(refresh) = take_lenient("weather.refresh_min", raw.refresh_min, warnings, "default 30") {
+    if let Some(refresh) = take_lenient(
+        "weather.refresh_min",
+        raw.refresh_min,
+        warnings,
+        "default 30",
+    ) {
         config.refresh_min = refresh.clamp(5, 720);
     }
     if let Some(scale) = take_lenient("weather.font_scale", raw.font_scale, warnings, "1000") {
@@ -1867,29 +2088,38 @@ fn parse_organizer_config(
     warn_unknown_keys("organizer", &raw.extra, warnings);
 
     let mut config = OrganizerConfig::default();
-    if let Some(enabled) = take_lenient("organizer.enabled", raw.enabled, warnings, "default false") {
+    if let Some(enabled) = take_lenient("organizer.enabled", raw.enabled, warnings, "default false")
+    {
         config.enabled = enabled;
     }
-    if let Some(virtual_icons) =
-        take_lenient("organizer.virtual_icons", raw.virtual_icons, warnings, "default true (virtual cards)")
-    {
+    if let Some(virtual_icons) = take_lenient(
+        "organizer.virtual_icons",
+        raw.virtual_icons,
+        warnings,
+        "default true (virtual cards)",
+    ) {
         config.virtual_icons = virtual_icons;
     }
-    if let Some(monitor) = take_lenient("organizer.monitor", raw.monitor, warnings, "default 0 (primary)") {
+    if let Some(monitor) = take_lenient(
+        "organizer.monitor",
+        raw.monitor,
+        warnings,
+        "default 0 (primary)",
+    ) {
         config.monitor = monitor.clamp(0, 9);
     }
-    if let Some(groups) =
-        take_lenient("organizer.groups", raw.groups, warnings, "using default desktop groups")
-    {
+    if let Some(groups) = take_lenient(
+        "organizer.groups",
+        raw.groups,
+        warnings,
+        "using default desktop groups",
+    ) {
         config.groups = parse_desktop_groups(groups, warnings);
     }
-    if let Some(opacity) =
-        take_lenient("organizer.opacity", raw.opacity, warnings, "default 20")
-    {
-        config.opacity = opacity.min(80);
+    if let Some(opacity) = take_lenient("organizer.opacity", raw.opacity, warnings, "default 70") {
+        config.opacity = opacity.min(90);
     }
-    if let Some(ignore) =
-        take_lenient("organizer.ignore", raw.ignore, warnings, "nothing ignored")
+    if let Some(ignore) = take_lenient("organizer.ignore", raw.ignore, warnings, "nothing ignored")
     {
         config.ignore = parse_name_list(&ignore);
     }
@@ -1971,7 +2201,14 @@ fn parse_desktop_groups(
             Some(Lenient::Valid(enabled)) => enabled,
             _ => true,
         };
-        groups.push(DesktopGroupConfig { title, kind, extensions, color, include, enabled });
+        groups.push(DesktopGroupConfig {
+            title,
+            kind,
+            extensions,
+            color,
+            include,
+            enabled,
+        });
     }
     groups
 }
@@ -2043,7 +2280,9 @@ fn parse_sysmon_config(
     if let Some(align) = take_lenient("sysmon.align", raw.align, warnings, "top_right") {
         config.align = align;
     }
-    if let Some(refresh) = take_lenient("sysmon.refresh_sec", raw.refresh_sec, warnings, "default 2") {
+    if let Some(refresh) =
+        take_lenient("sysmon.refresh_sec", raw.refresh_sec, warnings, "default 2")
+    {
         config.refresh_sec = refresh.clamp(1, 60);
     }
     if let Some(scale) = take_lenient("sysmon.font_scale", raw.font_scale, warnings, "1000") {
@@ -2078,9 +2317,12 @@ fn parse_desktop_widget(
     ) {
         config.enabled = enabled;
     }
-    if let Some(align) =
-        take_lenient(&format!("{name}.align"), raw.align, warnings, "default align")
-    {
+    if let Some(align) = take_lenient(
+        &format!("{name}.align"),
+        raw.align,
+        warnings,
+        "default align",
+    ) {
         config.align = align;
     }
     if let Some(scale) = take_lenient(
@@ -2107,9 +2349,12 @@ fn parse_desktop_widget(
     ) {
         config.refresh_sec = refresh.clamp(1, 3600);
     }
-    if let Some(value) =
-        take_lenient(&format!("{name}.value"), raw.value, warnings, "widget default")
-    {
+    if let Some(value) = take_lenient(
+        &format!("{name}.value"),
+        raw.value,
+        warnings,
+        "widget default",
+    ) {
         config.value = value;
     }
     config
@@ -2755,14 +3000,20 @@ image = {{
         let path = tmp.path().join("nvdesk.hcl");
 
         let cfg = parse_from_str("organizer = { enabled = true }\n", &path).unwrap();
-        assert!(cfg.organizer.virtual_icons, "route A (virtual cards) is the default");
+        assert!(
+            cfg.organizer.virtual_icons,
+            "route A (virtual cards) is the default"
+        );
 
         let cfg = parse_from_str(
             "organizer = {\n  enabled = true\n  virtual_icons = false\n}\n",
             &path,
         )
         .unwrap();
-        assert!(!cfg.organizer.virtual_icons, "HCL must be able to select real icons");
+        assert!(
+            !cfg.organizer.virtual_icons,
+            "HCL must be able to select real icons"
+        );
     }
 
     #[test]
@@ -2791,7 +3042,10 @@ organizer = {
         assert_eq!(groups.len(), 3);
         assert_eq!(groups[0].title, "项目");
         assert_eq!(groups[0].kind, DesktopGroupKind::Ext);
-        assert_eq!(groups[0].extensions, vec!["psd".to_string(), "ai".to_string()]);
+        assert_eq!(
+            groups[0].extensions,
+            vec!["psd".to_string(), "ai".to_string()]
+        );
         assert_eq!(groups[1].kind, DesktopGroupKind::Dirs);
         assert!(!groups[2].enabled);
 
@@ -2913,7 +3167,8 @@ image = {{
 "#,
                 expected
             );
-            let parsed = parse_from_str_with_warnings(&raw, &tmp.path().join("nvdesk.hcl")).unwrap();
+            let parsed =
+                parse_from_str_with_warnings(&raw, &tmp.path().join("nvdesk.hcl")).unwrap();
             assert!(
                 parsed.warnings.is_empty(),
                 "{key} should be a recognised field, got {:?}",
@@ -3148,7 +3403,8 @@ shader = {{
                 resolution
             );
 
-            let parsed = parse_from_str_with_warnings(&raw, &tmp.path().join("nvdesk.hcl")).unwrap();
+            let parsed =
+                parse_from_str_with_warnings(&raw, &tmp.path().join("nvdesk.hcl")).unwrap();
             let shader = parsed.config.shader.expect("shader config should exist");
             assert_eq!(shader.resolution, DEFAULT_SHADER_RESOLUTION_PERCENT);
             assert!(has_warning(&parsed.warnings, "shader.resolution"));
@@ -3223,7 +3479,8 @@ image = {{
                 timer,
                 hcl_path(&dir)
             );
-            let parsed = parse_from_str_with_warnings(&raw, &tmp.path().join("nvdesk.hcl")).unwrap();
+            let parsed =
+                parse_from_str_with_warnings(&raw, &tmp.path().join("nvdesk.hcl")).unwrap();
             assert_eq!(
                 parsed.config.image.timer.as_secs(),
                 DEFAULT_TIMER_SECS,
@@ -3659,5 +3916,158 @@ rssFeeds = [
         // Absent block means no feeds, and it must not warn either.
         let bare = parse_from_str("renderer = \"image\"", &tmp.path().join("nvdesk.hcl")).unwrap();
         assert!(bare.rss_feeds.is_empty());
+    }
+
+    /// Screens can carry their own weather: `screenEffects[i]` replaces `effect`
+    /// for display i+1 (EnumDisplayMonitors order); missing entries fall back to
+    /// the global value, and an unknown name is skipped with a warning.
+    #[test]
+    fn screen_effects_override_the_global_effect_in_order() {
+        let tmp = tempdir().unwrap();
+        let path = tmp.path().join("nvdesk.hcl");
+
+        let parsed = parse_from_str_with_warnings(
+            "renderer = \"video\"\nvideo = { effect = \"clouds\", screenEffects = [\"rain\", \"none\"] }",
+            &path,
+        )
+        .unwrap();
+        assert_eq!(parsed.config.video.effect, VideoEffect::Clouds);
+        assert_eq!(
+            parsed.config.video.screen_effects,
+            vec![VideoEffect::Rain, VideoEffect::None]
+        );
+
+        let bogus = parse_from_str_with_warnings(
+            "renderer = \"video\"\nvideo = { screenEffects = [\"fireworks\"] }",
+            &path,
+        )
+        .unwrap();
+        assert!(bogus.config.video.screen_effects.is_empty());
+        assert!(has_warning(&bogus.warnings, "video.screenEffects"));
+
+        // Snake_case alias works too.
+        let alias = parse_from_str_with_warnings(
+            "renderer = \"video\"\nvideo = { screen_effects = [\"snow\"] }",
+            &path,
+        )
+        .unwrap();
+        assert_eq!(alias.config.video.screen_effects, vec![VideoEffect::Snow]);
+    }
+
+    /// The rotation does not tilt towards video by default — motion comes from
+    /// the overlay on every screen. `preferMotion` is an opt-in for people who
+    /// want real videos to win over stills in a mixed pool.
+    #[test]
+    fn motion_is_not_prioritised_by_default() {
+        let tmp = tempdir().unwrap();
+        let path = tmp.path().join("nvdesk.hcl");
+
+        let default = parse_from_str_with_warnings("renderer = \"video\"", &path).unwrap();
+        assert!(!default.config.video.prefer_motion);
+
+        let videos_first = parse_from_str_with_warnings(
+            "renderer = \"video\"\nvideo = { preferMotion = true }",
+            &path,
+        )
+        .unwrap();
+        assert!(videos_first.config.video.prefer_motion);
+
+        // Snake_case alias works; a wrong type falls back to the default.
+        let alias = parse_from_str_with_warnings(
+            "renderer = \"video\"\nvideo = { prefer_motion = true }",
+            &path,
+        )
+        .unwrap();
+        assert!(alias.config.video.prefer_motion);
+        let bogus = parse_from_str_with_warnings(
+            "renderer = \"video\"\nvideo = { preferMotion = \"yes\" }",
+            &path,
+        )
+        .unwrap();
+        assert!(!bogus.config.video.prefer_motion);
+        assert!(has_warning(&bogus.warnings, "video.prefer_motion"));
+    }
+
+    /// The still wallpaper keeps the picture static and drifts a procedural
+    /// cloud layer over it. The effect is opt-out through the config, and an
+    /// unknown name must not silently disable it.
+    #[test]
+    fn parses_the_video_overlay_effect() {
+        let tmp = tempdir().unwrap();
+        let path = tmp.path().join("nvdesk.hcl");
+
+        let default = parse_from_str_with_warnings("renderer = \"video\"", &path).unwrap();
+        assert_eq!(default.config.video.effect, VideoEffect::Clouds);
+        assert_eq!(default.config.video.effect_speed, 1000);
+
+        let clouds = parse_from_str_with_warnings(
+            "renderer = \"video\"\nvideo = { effect = \"clouds\", effectSpeed = 1500 }",
+            &path,
+        )
+        .unwrap();
+        assert_eq!(clouds.config.video.effect, VideoEffect::Clouds);
+        assert_eq!(clouds.config.video.effect_speed, 1500);
+
+        let off = parse_from_str_with_warnings(
+            "renderer = \"video\"\nvideo = { effect = \"none\" }",
+            &path,
+        )
+        .unwrap();
+        assert_eq!(off.config.video.effect, VideoEffect::None);
+
+        // Snake_case alias works too.
+        let alias = parse_from_str_with_warnings(
+            "renderer = \"video\"\nvideo = { effect = \"cloud\", effect_speed = 800 }",
+            &path,
+        )
+        .unwrap();
+        assert_eq!(alias.config.video.effect, VideoEffect::Clouds);
+        assert_eq!(alias.config.video.effect_speed, 800);
+
+        // The full procedural set: every effect is an overlay on the picture,
+        // none of them moves the artwork itself.
+        for (name, expected) in [
+            ("rain", VideoEffect::Rain),
+            ("rainfall", VideoEffect::Rain),
+            ("snow", VideoEffect::Snow),
+            ("dust", VideoEffect::Dust),
+            ("bokeh", VideoEffect::Dust),
+        ] {
+            let parsed = parse_from_str_with_warnings(
+                &format!("renderer = \"video\"\nvideo = {{ effect = \"{name}\" }}"),
+                &path,
+            )
+            .unwrap();
+            assert_eq!(parsed.config.video.effect, expected, "{name}");
+            assert!(parsed.config.video.effect.is_motion());
+        }
+        assert!(!VideoEffect::None.is_motion());
+
+        // An unknown name keeps the default and reports the mistake.
+        let bogus = parse_from_str_with_warnings(
+            "renderer = \"video\"\nvideo = { effect = \"fireworks\" }",
+            &path,
+        )
+        .unwrap();
+        assert_eq!(bogus.config.video.effect, VideoEffect::Clouds);
+        assert!(has_warning(&bogus.warnings, "video.effect"));
+
+        // A zero speed would freeze the drift: fall back to the default.
+        let zero = parse_from_str_with_warnings(
+            "renderer = \"video\"\nvideo = { effectSpeed = 0 }",
+            &path,
+        )
+        .unwrap();
+        assert_eq!(zero.config.video.effect_speed, 1000);
+    }
+
+    #[test]
+    fn video_effect_names_round_trip() {
+        assert_eq!(VideoEffect::from_name("clouds"), Some(VideoEffect::Clouds));
+        assert_eq!(VideoEffect::from_name("CLOUDS"), Some(VideoEffect::Clouds));
+        assert_eq!(VideoEffect::from_name(" none "), Some(VideoEffect::None));
+        assert_eq!(VideoEffect::from_name("fireworks"), None);
+        assert_eq!(VideoEffect::Clouds.as_str(), "clouds");
+        assert_eq!(VideoEffect::None.as_str(), "none");
     }
 }

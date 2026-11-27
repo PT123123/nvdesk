@@ -35,6 +35,23 @@ Win11 24H2+ raised-desktop 分层挂载、Explorer 自愈、歌词/时钟与图�
    任何时刻只有一个进程持有桌面窗口；video→其它模式时发 `NV_SET_MEDIA("")`
    引擎解挂但保持常驻，daemon 退出时发 `NV_EXIT`。
 
+## 引擎的宿主关系：桌面组件跟着托盘走
+
+引擎画的两样东西都在用户桌面上：壁纸条带 + 桌面组件卡片（资源热点 / 时钟 /
+天气…）。它们只有托盘图标这一个控制入口，所以生命周期必须跟着托盘：
+
+* **托盘是总闸**：没有托盘图标（`--no-tray`）就不启动引擎，桌面上一件
+  nvdesk 的东西都不出现。
+* **引擎不能比 daemon 活得久**：`EngineClient` 藏在 `Arc` 里（歌词 / 天气 /
+  行情服务也持有引用），daemon 退出时 `Drop` 往往跑不到，`NV_EXIT` 发不出去，
+  引擎就成了孤儿——继续挂着桌面条带、继续画组件卡。退出路径因此显式调用
+  `EngineClient::shutdown()`：发 `NV_EXIT` → 等引擎真的消失（自己 spawn 的
+  可以按 PID 杀，接管的只能等管道实例消失）→ 再退。
+* **孤儿看门狗（引擎侧兜底）**：daemon 被强杀 / 崩溃时没人能说再见，引擎
+  在管道上连续 10s 没有客户端就自己退出（`--demo` 独立冒烟模式豁免）。
+
+规则一句话：**托盘图标不在，桌面组件就不在。**
+
 ## 为什么不是其它方案
 
 * fork Lively/FeatherWall：.NET/WebView2，违反硬指标，排除（仅作数据对照）。
@@ -134,7 +151,73 @@ Win11 24H2+ raised-desktop 分层挂载、Explorer 自愈、歌词/时钟与图�
 
 **widget 显示器锚定**（`NvCmd.monitor` 启用）：0 = 整个虚拟桌面（兼容旧行为），
 1..N = 渲染线程 `EnumDisplayMonitors` 枚举的显示器矩形。时钟/歌词/天气可分屏放置。
-逐屏**异源媒体**（逐屏独立交换链/独立 MediaPlayer）仍是 v0.7。
+
+**逐屏壁纸槽位**（ABI v12 起，`NV_SET_MEDIA_SLOT = 22`）：一个物理显示器一份
+壁纸。命令按同一套 1..N 编号寻址（`monitor` 字段），`path` 是该屏的图片，
+`flags` 的 `CLOUDS`/速度按槽位生效；`monitor = 0` + 空 path = 清空全部槽位、
+回到整桌单一来源。引擎侧是 `std::map<int, MediaSlot>`（每槽一个 `ImagePlayer`
++ 自己的云层开关/速度），绘制仍是**一块共享 DComp 面**：每槽裁到自己的显示器
+矩形内 cover 绘制——没有 N 块交换链，也没有 N 次 commit。daemon 侧每个显示器
+一个 `RotationManager`（`crates/nvdesk-core/src/slots.rs`），因此各屏队列与
+轮换时钟都独立（`PersistedState.slots` 存游标）。混合路径是有意为之：
+`renderer = "image"` 继续用 Windows `IDesktopWallpaper`（零成本、图标可见、
+截图正常），只有引擎媒体模式走槽位——因为 25H2 raised 拓扑下引擎的任何不透明
+内容都会盖住图标并触发 `WDA_EXCLUDEFROMCAPTURE`（见 desktop_host.cpp 的实测
+注释）。
+
+**raised 条带几何看门狗（2026-11-27 真机发现）**：渲染循环对顶层条带的校验
+原来**只看原点**，不看尺寸。窗口若被 Explorer 重启之类的路径改成 Progman 客户区
+大小（本机 3480x1085，横跨两块带图标的屏），原点会被反复"修好"而尺寸永远短一截，
+于是**主显示器一直露在引擎之外**（实测主屏区域静态，另两屏正常动）。现在按虚拟屏
+四项（x/y/w/h）全部校验并强制 `SetWindowPos(HWND_BOTTOM, vx, vy, vw, vh)`。
+
+**真机验证方式**：必须 `NVDESK_CAPTURE_VISIBLE=1` 起调试实例，否则 BitBlt/CopyFromScreen
+截到的是 shell 静态壁纸（引擎条带被 WDA_EXCLUDEFROMCAPTURE 排除，这是设计行为）。
+验证脚本：`tools/mon_layout.ps1`（物理屏布局）、`tools/region_probe.ps1`（逐屏内容指纹 +
+帧间变化）、`tools/motion_probe.ps1`（细粒度运动检测）。
+
+**背景图固定，结构上不可移动（2026-11-26）**：`ImagePlayer::cover_rect()` 的
+zoom/pan 参数已删除——居中 cover 裁剪是唯一行为，调用点无法再"缓慢推轨"。同
+一批修复还包括**跨屏分配顺序**：`switch_pass` 与 `apply_manual_wallpaper` 必须用
+backend 自己的枚举序（`monitor_ids()`），而不是用户拖拽后的 chip 序
+（`monitor_keys_for`）；本机两种顺序不同，用错会把每屏的图放到隔壁屏上。
+
+**特效是叠加层，不是运镜（2026-11-26 用户要求）**：动效只画在图片之上，画面
+本身永不缩放/平移/摇晃。引擎有 `CloudLayer`（云层）与 `ParticleLayer`
+（`engine/src/particle_layer.cpp`：rain/snow/dust，粒子位置是「墙钟 + 每颗粒子
+种子 hash」的纯函数，无需跨帧状态）。效果 id 走 `NV_SET_MEDIA_SLOT` 的 `rgba`
+字段（`NV_EFFECT_NONE/CLOUDS/RAIN/SNOW/DUST`），`a[3]` 仍是速度；云层同时保留
+旧的 CLOUDS 标志位兼容旧调用方。效果是全局配置（所有槽同一种），粒子层在首帧
+按需构建、逐帧 ~15fps 重绘。
+
+**「默认全动态」的实现方式（2026-11-26）**：动效不属于内容而属于渲染——静图
+在引擎里永远带程序化动效（默认云层），因此每块屏默认都在动；只有显式
+`video.effect = "none"` 才是纯静止帧。**所有**往槽位发图的路径都必须带上效果标
+志（轮换 `push_display_slots`、手动 `apply_manual_wallpaper`、自愈
+`heal_engine_slots`、播放列表 `apply_playlist_action`）——后者曾经漏掉，导致
+「静图目录 + 云层」配置下每屏都是死图。真视频不参与优先级倾斜：
+`video.preferMotion` 默认 false（要开才让混合池里的 mp4 跳过照片），
+`VideoCandidate::is_motion()` 按扩展名区分动/静。
+
+逐屏**视频**用同一套命令：每个视频槽是自己的 composition swapchain
+（`DCompTree::ensure_slot_layer`，尺寸/偏移对齐该显示器矩形，visual 位于整桌
+视频层之上、media surface 之下），自己的 `MediaPlayer` + `EngineNotify`，
+全部共享同一个 `IMFDXGIDeviceManager`（多实例共享未实测）。playlist 侧
+`video_playlist.rs` 给每块屏一份队列与计时（`PlaylistState.monitors`），新增屏
+从不同偏移开始，避免两屏 opening 在同一帧。
+
+**两套显示器编号必须显式翻译**：引擎的槽位序号 = `EnumDisplayMonitors` 序，
+daemon 的稳定 key = `IDesktopWallpaper` 序——本机实测两者**不一致**
+（前者 [DISPLAY1, 主屏, DISPLAY3]，后者 [DISPLAY1, DISPLAY3, 主屏]）。所以
+`WindowsWallpaperBackend::monitor_slots()` 按**虚拟屏矩形配对**（同进程内两
+种枚举坐标系一致），而不是按位置；镜像屏共享矩形时用「匹配即消费」保证唯一。
+矩形配对的测试必须先置 Per-Monitor-V2（否则 DPI 虚拟化的矩形对不上）。引擎
+进程被替换（崩溃/更新）后槽位随之消失，daemon 的 2s tick 会用
+`heal_engine_slots()` 依据自己记录的 `last_path` 重推（30s 冷却，判定抽成
+`should_heal()` 单测）。视频槽的交换链每帧由 `fit_slot_layer()` 对照当前显示器
+矩形校准——分辨率/DPI 变化不会让画面一直拉伸。各屏时钟在武装时按
+`interval × index / N` **错峰**，所以「独立轮播」不只是队列独立，切换时机也
+不再齐步走。
 
 **图标网格整理**（bridge `icons.rs`）：跨进程 SysListView32 操作
 （VirtualAllocEx + LVM_GETITEMPOSITION 读、LVM_SETITEMPOSITION/32 写）。

@@ -93,3 +93,17 @@ D2D1_RECT_F ImagePlayer::fit_rect(float win_w, float win_h) const {
     float y = (win_h - h) / 2.f;
     return D2D1_RECT_F{x, y, x + w, y + h};
 }
+
+// Fixed centred cover: the image fills the rect and the overflow is cropped
+// symmetrically. There is deliberately no zoom/pan here — see the header.
+D2D1_RECT_F ImagePlayer::cover_rect(float win_w, float win_h) const {
+    if (img_w_ <= 0 || img_h_ <= 0 || win_w <= 0 || win_h <= 0) {
+        return D2D1_RECT_F{0, 0, win_w, win_h};
+    }
+    float scale = std::max(win_w / img_w_, win_h / img_h_);
+    float w = img_w_ * scale;
+    float h = img_h_ * scale;
+    float x = -(w - win_w) / 2.f;
+    float y = -(h - win_h) / 2.f;
+    return D2D1_RECT_F{x, y, x + w, y + h};
+}

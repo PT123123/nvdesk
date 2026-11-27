@@ -41,6 +41,17 @@ public:
     bool ensure_video_swapchain();           // recreate after release (pause/resume)
     bool video_swapchain_alive() const { return swapchain_ != nullptr; }
 
+    // Per-display video layers (`NV_SET_MEDIA_SLOT` with a video path). Each is
+    // its own composition swapchain sized and offset to one monitor's rect, so
+    // the still-image path above stays untouched. Index 0 is the first slot.
+    bool ensure_slot_layer(size_t index, UINT width, UINT height);
+    ID3D11Texture2D* slot_layer_back_buffer(size_t index);
+    void present_slot_layer(size_t index, int sync_interval);
+    void release_slot_layer(size_t index);
+    void release_all_slot_layers();
+    size_t slot_layer_count() const { return slot_layers_.size(); }
+    void set_slot_layer_offset(size_t index, float x, float y);
+
     // --- image / gif / demo path ------------------------------------------
     // Draw callback receives a D2D context targeted at the media surface sized
     // (width, height).
@@ -317,6 +328,17 @@ private:
     /// when the tree size moved (boot-time 100x100 → full-desktop race).
     int swapchain_width_ = 0;
     int swapchain_height_ = 0;
+
+    // One composition swapchain per display that plays a video. `visual` is
+    // positioned at the monitor's window-local origin and sits directly above
+    // the whole-desktop video visual, below the media surface.
+    struct SlotVideoLayer {
+        wrl::ComPtr<IDXGISwapChain1> swapchain;
+        wrl::ComPtr<IDCompositionVisual> visual;
+        int width = 0;
+        int height = 0;
+    };
+    std::vector<SlotVideoLayer> slot_layers_;
 
     // image/gif/demo surface (D2D painted)
     wrl::ComPtr<IDCompositionSurface> media_surface_;
