@@ -42,6 +42,36 @@ pub struct PersistedState {
     /// picker's "最常用" sort. Sorted by path so the state file stays stable.
     #[serde(default)]
     pub wallpaper_usage: Vec<UsageEntry>,
+    /// Per-display rotation cursors. A display the user personalised (or that
+    /// simply keeps its own queue) advances independently of the shared pool,
+    /// which stays in `remaining_queue` above for the displays that follow it.
+    #[serde(default)]
+    pub slots: Vec<PersistedSlot>,
+}
+
+/// One display's own rotation queue, persisted between runs.
+///
+/// The queue is what makes a display rotate independently: its cursor says
+/// which wallpapers it has already shown this cycle, so two displays never
+/// advance each other's sequence.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedSlot {
+    /// Stable display id (the Windows device path), matching
+    /// [`MonitorProfile::monitor_key`].
+    pub monitor_key: String,
+    /// Human-readable display name as last seen, for display only.
+    #[serde(default)]
+    pub monitor_name: String,
+    /// Queued candidate ids still to show this cycle, front first.
+    #[serde(default)]
+    pub remaining_queue: Vec<String>,
+    /// Candidate ids already shown this cycle.
+    #[serde(default)]
+    pub shown_ids: Vec<String>,
+    /// The wallpaper currently on that display, so a restart does not have to
+    /// guess what is on screen.
+    #[serde(default)]
+    pub last_path: Option<String>,
 }
 
 /// One wallpaper's usage counter for the state file.
@@ -214,8 +244,7 @@ fn monitor_profiles_guard() -> std::sync::RwLockWriteGuard<'static, Vec<MonitorP
 /// Keyed by display name, applied everywhere the backend's enumeration order
 /// reaches the user or the rotation: the chip row, the per-monitor apply, and
 /// the per-display wallpaper assignment in a switch.
-pub static MONITOR_ORDER: LazyLock<RwLock<Vec<String>>> =
-    LazyLock::new(|| RwLock::new(Vec::new()));
+pub static MONITOR_ORDER: LazyLock<RwLock<Vec<String>>> = LazyLock::new(|| RwLock::new(Vec::new()));
 
 pub fn load_monitor_order(order: &[String]) {
     let mut guard = monitor_order_guard();
@@ -464,7 +493,10 @@ mod tests {
         record_wallpaper_use(Path::new("c.png"));
         let snapshot = usage_snapshot();
         assert_eq!(
-            snapshot.iter().map(|entry| entry.path.as_str()).collect::<Vec<_>>(),
+            snapshot
+                .iter()
+                .map(|entry| entry.path.as_str())
+                .collect::<Vec<_>>(),
             ["a.png", "b.png", "c.png"],
             "the snapshot is path-sorted for a stable state file"
         );
@@ -505,12 +537,19 @@ mod tests {
         store.save(&state).unwrap();
 
         let loaded = store.load().unwrap();
-        assert_eq!(loaded.blocked_cache_keys, vec!["b".repeat(64), "a".repeat(64)]);
+        assert_eq!(
+            loaded.blocked_cache_keys,
+            vec!["b".repeat(64), "a".repeat(64)]
+        );
 
-        let legacy = r#"{"remaining_queue":[],"shown_ids":[],"last_image_id":null,"favorites":["x"]}"#;
+        let legacy =
+            r#"{"remaining_queue":[],"shown_ids":[],"last_image_id":null,"favorites":["x"]}"#;
         fs::write(store.path.clone(), legacy).unwrap();
         let loaded = store.load().unwrap();
-        assert!(loaded.blocked_cache_keys.is_empty(), "missing field must default");
+        assert!(
+            loaded.blocked_cache_keys.is_empty(),
+            "missing field must default"
+        );
         assert_eq!(loaded.favorites, vec!["x".to_string()]);
     }
 
@@ -593,7 +632,10 @@ mod tests {
         let legacy = r#"{"remaining_queue":[],"shown_ids":[],"last_image_id":null}"#;
         fs::write(store.path.clone(), legacy).unwrap();
         let loaded = store.load().unwrap();
-        assert!(loaded.monitor_profiles.is_empty(), "missing field must default");
+        assert!(
+            loaded.monitor_profiles.is_empty(),
+            "missing field must default"
+        );
     }
 
     /// The display order is keyed by name, survives a save/load round trip,
@@ -612,7 +654,10 @@ mod tests {
         let legacy = r#"{"remaining_queue":[],"shown_ids":[],"last_image_id":null}"#;
         fs::write(store.path.clone(), legacy).unwrap();
         let loaded = store.load().unwrap();
-        assert!(loaded.monitor_order.is_empty(), "missing field must default");
+        assert!(
+            loaded.monitor_order.is_empty(),
+            "missing field must default"
+        );
 
         load_monitor_order(&["B".to_string(), "A".to_string()]);
         let pairs = reorder_display_pairs(vec![
@@ -643,19 +688,29 @@ mod tests {
         );
 
         // Duplicate names: each stored name consumes only the first unused pair.
-        load_monitor_order(&["显示器 2".to_string(), "显示器 2".to_string(), "A".to_string()]);
+        load_monitor_order(&[
+            "显示器 2".to_string(),
+            "显示器 2".to_string(),
+            "A".to_string(),
+        ]);
         let pairs = reorder_display_pairs(vec![
             ("key-a".to_string(), "A".to_string()),
             ("key-1".to_string(), "显示器 2".to_string()),
             ("key-2".to_string(), "显示器 2".to_string()),
         ]);
         assert_eq!(
-            pairs.iter().map(|(_, name)| name.as_str()).collect::<Vec<_>>(),
+            pairs
+                .iter()
+                .map(|(_, name)| name.as_str())
+                .collect::<Vec<_>>(),
             vec!["显示器 2", "显示器 2", "A"],
             "both duplicates move ahead of A, in their enumeration order"
         );
         assert_eq!(
-            pairs.iter().map(|(key, _)| key.as_str()).collect::<Vec<_>>(),
+            pairs
+                .iter()
+                .map(|(key, _)| key.as_str())
+                .collect::<Vec<_>>(),
             vec!["key-1", "key-2", "key-a"],
             "keys stay glued to their own name"
         );
@@ -672,17 +727,39 @@ mod tests {
         let key = format!("monitor-test-{}", std::process::id());
         load_monitor_profiles(&[]);
 
-        assert!(monitor_binding(&key).is_empty(), "no profile means no binding");
+        assert!(
+            monitor_binding(&key).is_empty(),
+            "no profile means no binding"
+        );
 
-        record_monitor_apply(&key, "显示器 1", "C:/pics/a.jpg", Some("dir:c:/pics".into()));
-        record_monitor_apply(&key, "显示器 1", "C:/pics/b.jpg", Some("dir:c:/pics".into()));
-        record_monitor_apply(&key, "显示器 1", "C:/online/c.jpg", Some("remote:c:/online".into()));
+        record_monitor_apply(
+            &key,
+            "显示器 1",
+            "C:/pics/a.jpg",
+            Some("dir:c:/pics".into()),
+        );
+        record_monitor_apply(
+            &key,
+            "显示器 1",
+            "C:/pics/b.jpg",
+            Some("dir:c:/pics".into()),
+        );
+        record_monitor_apply(
+            &key,
+            "显示器 1",
+            "C:/online/c.jpg",
+            Some("remote:c:/online".into()),
+        );
 
         let snapshot = monitor_profiles_snapshot();
         let profile = snapshot.iter().find(|p| p.monitor_key == key).unwrap();
         assert_eq!(profile.monitor_name, "显示器 1");
         assert_eq!(
-            profile.history.iter().map(|e| e.path.as_str()).collect::<Vec<_>>(),
+            profile
+                .history
+                .iter()
+                .map(|e| e.path.as_str())
+                .collect::<Vec<_>>(),
             vec!["C:/online/c.jpg", "C:/pics/b.jpg", "C:/pics/a.jpg"],
             "history is newest first"
         );
@@ -697,13 +774,22 @@ mod tests {
         );
 
         // Re-recording the newest wallpaper must refresh it, not duplicate it.
-        record_monitor_apply(&key, "显示器 1", "C:/online/c.jpg", Some("remote:c:/online".into()));
+        record_monitor_apply(
+            &key,
+            "显示器 1",
+            "C:/online/c.jpg",
+            Some("remote:c:/online".into()),
+        );
         let profile = monitor_profiles_snapshot()
             .into_iter()
             .find(|p| p.monitor_key == key)
             .unwrap();
         assert_eq!(profile.history.len(), 3, "duplicate apply collapses");
-        assert_eq!(profile.collections.len(), 2, "binding twice must not duplicate");
+        assert_eq!(
+            profile.collections.len(),
+            2,
+            "binding twice must not duplicate"
+        );
 
         // Unbinding keeps the history; clearing the history keeps the profile.
         assert!(forget_monitor_collections(&key));

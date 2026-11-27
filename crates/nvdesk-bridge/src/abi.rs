@@ -1,7 +1,7 @@
 //! Byte-exact mirror of engine/src/nvdesk_abi.h — keep the two files in sync
 //! (CI should diff them; the const asserts below catch drift at compile time).
 
-pub const NVDESK_ABI_VERSION: u32 = 11;
+pub const NVDESK_ABI_VERSION: u32 = 12;
 
 pub const NV_SET_MEDIA: u32 = 1;
 pub const NV_PAUSE: u32 = 2;
@@ -44,6 +44,13 @@ pub const NV_PROCTOP_ROW_MAX: usize = 64;
 pub const NV_PROCTOP_STAT: u32 = 20;
 /// Per-core CPU load: a[0]=start index, a[1]=count, path words = percent.
 pub const NV_PROCTOP_CORES: u32 = 21;
+/// Per-display media slot: one physical monitor gets its own wallpaper.
+/// `monitor` is the 1-based display index in `EnumDisplayMonitors` order (the
+/// same numbering the widget anchors use). `monitor == 0` with an empty path
+/// clears every slot and returns to the whole-desktop single source.
+/// `flags` accepts `NV_SET_MEDIA_FLAGS_CLOUDS` per slot; `a[0]` = loop,
+/// `a[1]` = muted, `a[2]` = volume permille, `a[3]` = drift speed.
+pub const NV_SET_MEDIA_SLOT: u32 = 22;
 
 pub const NV_WIDGET_CLOCK: i32 = 0;
 pub const NV_WIDGET_LYRICS: i32 = 1;
@@ -101,6 +108,19 @@ pub const NV_SET_MEDIA_FLAGS_DEMO: u32 = 0x01;
 /// painting on top of the shell's own wallpaper).
 pub const NV_SET_MEDIA_FLAGS_OVERLAY: u32 = 0x02;
 
+/// NV_SET_MEDIA flags: draw the procedural cloud layer over the still image.
+/// The picture itself stays completely static; only the clouds drift.
+/// `a[3]` carries the drift speed in permille (1000 = 1.0x).
+pub const NV_SET_MEDIA_FLAGS_CLOUDS: u32 = 0x04;
+
+/// Overlay effect ids, carried in `NvCmd.rgba` by `NV_SET_MEDIA_SLOT`.
+/// Every effect paints on top of the artwork; the picture never moves.
+pub const NV_EFFECT_NONE: u32 = 0;
+pub const NV_EFFECT_CLOUDS: u32 = 1;
+pub const NV_EFFECT_RAIN: u32 = 2;
+pub const NV_EFFECT_SNOW: u32 = 3;
+pub const NV_EFFECT_DUST: u32 = 4;
+
 /// Fixed-size pipe command (4136 bytes). POD only — see nvdesk_abi.h.
 /// `path` is large enough for multi-line widget panels (proctop), not just
 /// filesystem paths.
@@ -134,6 +154,9 @@ pub struct NvStats {
     pub cpu_permille: u32,
     pub media_kind: u32,
     pub decoder: [u16; 64],
+    /// Per-display slots currently holding a wallpaper. Occupies the tail
+    /// padding, so the struct stays 176 bytes.
+    pub slots_active: u32,
 }
 const _: () = assert!(size_of::<NvStats>() == 176);
 
@@ -151,6 +174,7 @@ impl Default for NvStats {
             cpu_permille: 0,
             media_kind: 0,
             decoder: [0; 64],
+            slots_active: 0,
         }
     }
 }
@@ -187,7 +211,10 @@ impl NvCmd {
         let text = path.as_ref();
         const MAX: usize = 2047;
         let mut chars = text.encode_utf16().take(MAX).collect::<Vec<_>>();
-        if chars.last().is_some_and(|unit| (0xD800..=0xDBFF).contains(unit)) {
+        if chars
+            .last()
+            .is_some_and(|unit| (0xD800..=0xDBFF).contains(unit))
+        {
             chars.pop();
         }
         chars.push(0);
@@ -228,13 +255,21 @@ impl NvCmd {
     }
 
     pub fn path_str(&self) -> String {
-        let len = self.path.iter().position(|&c| c == 0).unwrap_or(self.path.len());
+        let len = self
+            .path
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(self.path.len());
         String::from_utf16_lossy(&self.path[..len])
     }
 
     /// A HUD/decoder label from NvStats as a Rust string.
     pub fn decoder_str(stats: &NvStats) -> String {
-        let len = stats.decoder.iter().position(|&c| c == 0).unwrap_or(stats.decoder.len());
+        let len = stats
+            .decoder
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(stats.decoder.len());
         String::from_utf16_lossy(&stats.decoder[..len])
     }
 }
@@ -269,7 +304,7 @@ pub fn describe_stats(stats: &NvStats) -> String {
         }
     }
     format!(
-        "hooked={} topology={} fps={} frames={} dropped={} priv_mb={} cpu={}‰ media={} decoder={} paused=[{}]",
+        "hooked={} topology={} fps={} frames={} dropped={} priv_mb={} cpu={}‰ media={} decoder={} slots_active={} paused=[{}]",
         stats.hooked,
         topo,
         stats.fps,
@@ -279,6 +314,7 @@ pub fn describe_stats(stats: &NvStats) -> String {
         stats.cpu_permille,
         kind,
         NvCmd::decoder_str(stats),
+        stats.slots_active,
         pauses.join(",")
     )
 }
@@ -309,7 +345,10 @@ mod tests {
         assert_eq!(NV_WIDGET_PROCTOP, NV_WIDGET_TEXT + 10);
         assert_eq!(NV_WIDGET_WEATHER, NV_WIDGET_TEXT + 11);
         assert_eq!(NV_WIDGET_LAST_GENERIC, NV_WIDGET_WEATHER);
-        assert_eq!(NV_WIDGET_LAST_GENERIC - NV_WIDGET_TEXT + 1, NVDESK_TEXT_SLOT_COUNT as i32);
+        assert_eq!(
+            NV_WIDGET_LAST_GENERIC - NV_WIDGET_TEXT + 1,
+            NVDESK_TEXT_SLOT_COUNT as i32
+        );
     }
 
     #[test]
@@ -331,8 +370,37 @@ mod tests {
         let cmd = NvCmd::new(NV_SET_MEDIA).with_path(&text);
         let decoded = cmd.path_str();
         assert_eq!(decoded.chars().count(), 2046);
-        assert!(!decoded.contains('\u{FFFD}'), "lone surrogate decoded: {decoded:?}");
+        assert!(
+            !decoded.contains('\u{FFFD}'),
+            "lone surrogate decoded: {decoded:?}"
+        );
         assert!(decoded.chars().all(|c| c == 'x'));
+    }
+
+    /// The per-display slot command is the only addition in v12, and it must not
+    /// have moved any existing command code (the daemon and engine would agree
+    /// on a different verb otherwise).
+    #[test]
+    fn the_per_display_slot_command_keeps_its_own_code() {
+        assert_eq!(NVDESK_ABI_VERSION, 12);
+        assert_eq!(NV_SET_MEDIA_SLOT, 22);
+        assert!(NV_SET_MEDIA_SLOT > NV_PROCTOP_CORES);
+        // A slot command with no display and no path means "clear every slot".
+        let clear = NvCmd::new(NV_SET_MEDIA_SLOT);
+        assert_eq!(clear.monitor, 0);
+        assert_eq!(clear.path_str(), "");
+    }
+
+    #[test]
+    fn stats_carry_the_active_slot_count() {
+        let mut stats = NvStats::default();
+        assert_eq!(stats.slots_active, 0, "no slot is active at boot");
+        stats.slots_active = 3;
+        let text = describe_stats(&stats);
+        assert!(
+            text.contains("slots_active=3"),
+            "the daemon log must show it: {text}"
+        );
     }
 
     #[test]

@@ -462,6 +462,19 @@ impl VideoRenderer {
             info!(reason, "video renderer stopped (engine idle, resident)");
         }
     }
+
+    /// Make sure the engine process is really gone.
+    ///
+    /// `EngineClient` lives in an `Arc` that the lyrics / weather / stocks
+    /// services also hold, so dropping the renderer does NOT drop the client
+    /// — its `Drop` impl (which sends `NV_EXIT`) usually never runs. Without
+    /// this the engine outlives the daemon: it keeps the desktop band
+    /// mounted and keeps painting the widget cards, which is exactly the
+    /// "the tray icon is gone but the desktop still shows nvdesk" state.
+    fn terminate_engine(&mut self) {
+        let mut engine = self.engine.lock().expect("nvdesk engine lock poisoned");
+        engine.shutdown();
+    }
 }
 
 /// Shared state of the weather text widget (written by config reloads,
@@ -1400,6 +1413,21 @@ fn stop_engine_session(video: &mut Option<VideoRenderer>, reason: &str) {
     *video = None;
 }
 
+/// Shut a session down AND take the engine process with it.
+///
+/// Used on the daemon's exit paths only: the desktop components belong to the
+/// tray icon, so when the daemon goes away the engine has to go away too.
+/// The mode-switch paths keep using `stop_engine_session`, where the engine
+/// must survive for the next session.
+#[cfg(windows)]
+fn terminate_engine_session(video: &mut Option<VideoRenderer>, reason: &str) {
+    if let Some(renderer) = video.as_mut() {
+        renderer.stop(reason);
+        renderer.terminate_engine();
+    }
+    *video = None;
+}
+
 /// Wait at most 2s for a blocking shutdown thread.
 ///
 /// A stuck organizer / shell watchdog / playlist thread used to hold the
@@ -1529,6 +1557,17 @@ fn desktop_widgets_enabled(config: &nvdesk_core::config::NvdeskConfig) -> bool {
         || config.proctop.enabled
 }
 
+/// May the desktop engine run?
+///
+/// The engine paints the wallpaper band and the widget cards (资源热点, clock,
+/// weather, ...). All of that is nvdesk furniture on somebody's desktop, and
+/// the only way to control it is the tray icon — so the components follow the
+/// tray: no tray icon, no desktop components.
+#[cfg(windows)]
+fn desktop_engine_allowed(tray_enabled: bool) -> bool {
+    tray_enabled
+}
+
 /// Keep exactly ONE engine session alive: the video wallpaper when the video
 /// renderer owns the desktop, otherwise the overlay session that carries the
 /// desktop widgets. The two share one engine pipe, so they are exclusive.
@@ -1538,7 +1577,19 @@ fn reconcile_engine_sessions(
     overlay: &mut Option<VideoRenderer>,
     active_mode: ActiveMode,
     config: &nvdesk_core::config::NvdeskConfig,
+    allow_engine: bool,
 ) {
+    if !allow_engine {
+        // No tray icon → no desktop components. The engine owns the widget
+        // cards (资源热点, clock, weather, ...), so it must not run at all.
+        if overlay.is_some() {
+            stop_engine_session(overlay, "no tray icon: the desktop components stay off");
+        }
+        if video.is_some() {
+            stop_engine_session(video, "no tray icon: the desktop components stay off");
+        }
+        return;
+    }
     if active_mode == ActiveMode::Video {
         if overlay.is_some() {
             stop_engine_session(overlay, "video mode took over the engine");
@@ -2007,17 +2058,25 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
 
     let mut video_renderer: Option<VideoRenderer> = None;
     if config.renderer == RendererMode::Video {
-        match VideoRenderer::start(&config) {
-            Ok(video) => {
-                video_renderer = Some(video);
-                active_mode = ActiveMode::Video;
+        if desktop_engine_allowed(options.tray_enabled) {
+            match VideoRenderer::start(&config) {
+                Ok(video) => {
+                    video_renderer = Some(video);
+                    active_mode = ActiveMode::Video;
+                }
+                Err(error) => {
+                    warn!(
+                        error = %error,
+                        "video renderer startup failed, falling back to image mode"
+                    );
+                }
             }
-            Err(error) => {
-                warn!(
-                    error = %error,
-                    "video renderer startup failed, falling back to image mode"
-                );
-            }
+        } else {
+            // The desktop engine is what draws the wallpaper band and the
+            // widget cards. Without a tray icon there is no way to control
+            // any of it, so the daemon stays headless instead of leaving
+            // unattended nvdesk furniture on the desktop.
+            info!("no tray icon: the desktop engine stays off (video wallpaper skipped)");
         }
     }
 
@@ -2050,6 +2109,7 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
         &mut overlay_session,
         active_mode,
         &config,
+        desktop_engine_allowed(options.tray_enabled),
     );
 
     if rotates_per_display(active_mode, &config) && !initial_image_applied {
@@ -2106,8 +2166,8 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                     warn!(error = %error, "failed to persist state during shutdown");
                 }
                 stop_renderer(&mut renderer, "ctrl-c shutdown").await;
-                stop_engine_session(&mut video_renderer, "ctrl-c shutdown");
-                stop_engine_session(&mut overlay_session, "ctrl-c shutdown");
+                terminate_engine_session(&mut video_renderer, "ctrl-c shutdown");
+                terminate_engine_session(&mut overlay_session, "ctrl-c shutdown");
                 playlist_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
                 if let Some(handle) = ORGANIZER_JOIN_HANDLE.lock().expect("organizer join-handle lock").take() {
                     join_shutdown_thread("organizer", handle);
@@ -2662,18 +2722,21 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                                 active_mode = ActiveMode::Image;
                                 session_stats.set_shader_active(false);
                                 session_stats.set_shader_name(String::new());
-                                match VideoRenderer::start(&config) {
-                                    Ok(video) => {
-                                        video_renderer = Some(video);
-                                        active_mode = ActiveMode::Video;
-                                        info!("settings reload switched runtime to video mode");
-                                    }
-                                    Err(error) => {
-                                        warn!(error = %error, "failed to start video mode from reloaded settings");
+                                if !desktop_engine_allowed(options.tray_enabled) {
+                                    info!("no tray icon: the desktop engine stays off (video wallpaper skipped)");
+                                } else {
+                                    match VideoRenderer::start(&config) {
+                                        Ok(video) => {
+                                            video_renderer = Some(video);
+                                            active_mode = ActiveMode::Video;
+                                            info!("settings reload switched runtime to video mode");
+                                        }
+                                        Err(error) => {
+                                            warn!(error = %error, "failed to start video mode from reloaded settings");
+                                        }
                                     }
                                 }
-                            }
-                            ReloadRendererAction::StopVideo => {
+                            }                            ReloadRendererAction::StopVideo => {
                                 stop_engine_session(&mut video_renderer, "settings reload switched runtime to image mode");
                                 active_mode = ActiveMode::Image;
                                 info!("settings reload switched runtime to image mode");
@@ -2688,6 +2751,7 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                             &mut overlay_session,
                             active_mode,
                             &config,
+                            desktop_engine_allowed(options.tray_enabled),
                         );
 
                         if active_mode == ActiveMode::Image {
@@ -2982,8 +3046,8 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                             warn!(error = %error, "failed to persist state during exit");
                         }
                         stop_renderer(&mut renderer, "tray exit").await;
-                        stop_engine_session(&mut video_renderer, "tray exit");
-                        stop_engine_session(&mut overlay_session, "tray exit");
+                        terminate_engine_session(&mut video_renderer, "tray exit");
+                        terminate_engine_session(&mut overlay_session, "tray exit");
                         if let Some(handle) = ORGANIZER_JOIN_HANDLE.lock().expect("organizer join-handle lock").take() {
                             join_shutdown_thread("organizer", handle);
                         }
@@ -2999,8 +3063,8 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                             warn!(error = %error, "failed to persist state during shutdown");
                         }
                         stop_renderer(&mut renderer, "tray event channel closed").await;
-                        stop_engine_session(&mut video_renderer, "tray channel closed");
-                        stop_engine_session(&mut overlay_session, "tray channel closed");
+                        terminate_engine_session(&mut video_renderer, "tray channel closed");
+                        terminate_engine_session(&mut overlay_session, "tray channel closed");
                         if let Some(handle) = ORGANIZER_JOIN_HANDLE.lock().expect("organizer join-handle lock").take() {
                             join_shutdown_thread("organizer", handle);
                         }
@@ -6675,5 +6739,36 @@ mod tests {
         assert!(loaded.config.stocks.enabled);
         assert_eq!(loaded.config.stocks.value, "1.000001");
         assert_eq!(loaded.config.stocks.refresh_sec, 60);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn desktop_engine_follows_the_tray() {
+        // The wallpaper band and the widget cards are nvdesk furniture on the
+        // desktop: without the tray icon nobody can control them, so they
+        // must not come up at all.
+        assert!(desktop_engine_allowed(true));
+        assert!(!desktop_engine_allowed(false));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn no_tray_keeps_the_desktop_components_off() {
+        let dir = tempdir().expect("tempdir");
+        let mut config = test_config(dir.path());
+        config.proctop.enabled = true;
+
+        let mut video: Option<VideoRenderer> = None;
+        let mut overlay: Option<VideoRenderer> = None;
+        reconcile_engine_sessions(
+            &mut video,
+            &mut overlay,
+            ActiveMode::Image,
+            &config,
+            desktop_engine_allowed(false),
+        );
+
+        assert!(overlay.is_none(), "the widget overlay must not start without a tray");
+        assert!(video.is_none(), "the video session must not start without a tray");
     }
 }

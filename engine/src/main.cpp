@@ -30,6 +30,8 @@
 #include <cstdio>
 #include <cwctype>
 #include <deque>
+#include <map>
+#include <memory>
 #include <string>
 
 namespace wrl = Microsoft::WRL;
@@ -41,6 +43,8 @@ namespace wrl = Microsoft::WRL;
 #include "dcomp_tree.h"
 #include "media_player.h"
 #include "image_player.h"
+#include "cloud_layer.h"
+#include "particle_layer.h"
 #include "power_policy.h"
 #include "pipe_server.h"
 
@@ -136,6 +140,13 @@ static const wchar_t* widget_label(int kind) {
 
 static const wchar_t* kEngineMutex = L"Local\\nvdesk-engine";
 static const wchar_t* kExitEvent = L"Local\\nvdesk-engine-exit";
+// How long the engine may live with nobody attached to its pipe. The daemon
+// is the only legitimate client; when it dies without saying goodbye (crash,
+// taskkill, forced exit) the engine used to keep the desktop band mounted and
+// keep painting the widget layers forever — an orphan whose「资源热点」card
+// outlived the tray icon. Ten seconds is far longer than the daemon needs to
+// reconnect (it polls every 150ms).
+static const ULONGLONG kOrphanGraceMs = 10000;
 static const wchar_t* kWindowClass = L"nvdesk_engine_window";
 // Invisible input overlay positioned over the proctop card: the wallpaper band
 // itself is WS_EX_TRANSPARENT, so it can never receive a click.
@@ -638,6 +649,13 @@ public:
                 push(cmd);
                 return;
             }
+            case NV_SET_MEDIA_SLOT: {
+                // Per-display wallpaper. monitor == 0 with an empty path is the
+                // "back to one wallpaper for the whole desktop" handshake.
+                if (hidden_) set_hidden(false);
+                push(cmd);
+                return;
+            }
             case NV_SET_VOLUME:
                 config_.volume_permille = cmd.a[0];
                 config_.save();
@@ -753,7 +771,7 @@ public:
         if (hidden_ == hidden) return;
         hidden_ = hidden;
         if (hidden) {
-            layer_topmost_ = false;
+            layer_anchor_ = nullptr;
             host_.unmount(window_);
             NV_LOG_INFO(L"desktop unhooked (another mode owns it)");
         } else {
@@ -766,14 +784,25 @@ public:
         host_.mount(window_);
         // mount() parks the window at HWND_BOTTOM; the band tick re-raises it
         // if the desktop is currently shown. Force that re-evaluation: setting
-        // layer_topmost_=false alone makes on_layer_tick() early-return when
-        // the desktop already has apps (top=false), leaving the freshly
-        // remounted window in the wrong band until something else changes.
-        layer_topmost_ = false;
+        // Force the anchor to be recomputed on the next tick: a freshly
+        // remounted window parked at HWND_BOTTOM would otherwise stay below
+        // Progman for up to one tick.
+        layer_anchor_ = nullptr;
         layer_needs_refresh_ = true;
     }
 
     void on_timer_tick() {
+        // Orphan watchdog: no client on the pipe for longer than the grace
+        // window means the daemon is gone. Exit instead of keeping the desktop
+        // band and the widget overlays alive without an owner.
+        // `--demo` is exempt: it is the explicit "run the engine on its own"
+        // smoke test, which never has a client by design.
+        if (!demo_ && !pipe_.client_attached() && pipe_.idle_ms() > kOrphanGraceMs) {
+            NV_LOG_WARN(L"no client for %llums; shutting down (orphan engine)",
+                        pipe_.idle_ms());
+            PostMessageW(window_, WM_CLOSE, 0, 0);
+            return;
+        }
         // 2s-equivalent watchdog (folded into the 1s tick)
         if (!hidden_ && core_.mode.load() != MEDIA_NONE && !host_.is_attached(window_)) {
             NV_LOG_WARN(L"desktop attach lost; remounting");
@@ -1395,39 +1424,36 @@ public:
         // the game again and steals clicks. Drop out of the topmost band and
         // stay at the bottom for as long as the game owns the foreground.
         if (foreground_app_is_fullscreen()) {
-            if (layer_topmost_) {
-                layer_topmost_ = false;
+            if (layer_anchor_ != nullptr || layer_needs_refresh_) {
+                layer_anchor_ = nullptr;
                 SetWindowPos(window_, HWND_NOTOPMOST, 0, 0, 0, 0,
                              SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
                 SetWindowPos(window_, HWND_BOTTOM, 0, 0, 0, 0,
                              SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-                NV_LOG_INFO(L"fullscreen app in foreground; leaving topmost band");
+                NV_LOG_INFO(L"fullscreen app in foreground; band parked at the bottom");
             }
             return;
         }
-        LayerScan scan;
-        scan.self_pid = GetCurrentProcessId();
-        EnumWindows(layer_scan_cb, reinterpret_cast<LPARAM>(&scan));
-        bool top = force_layer_top_ || scan.apps == 0;
-        if (top == layer_topmost_ && !layer_needs_refresh_) return;
-        layer_needs_refresh_ = false;
-        layer_topmost_ = top;
-        if (top) {
-            SetWindowPos(window_, HWND_TOPMOST, 0, 0, 0, 0,
-                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-            // The taskbars are topmost too: stay directly under the lowest one
-            // instead of covering it.
-            if (scan.lowest_taskbar) {
-                SetWindowPos(window_, scan.lowest_taskbar, 0, 0, 0, 0,
-                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-            }
-        } else {
-            SetWindowPos(window_, HWND_NOTOPMOST, 0, 0, 0, 0,
-                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-            SetWindowPos(window_, HWND_BOTTOM, 0, 0, 0, 0,
-                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        // 条带始终锚定在 Progman 正上方，不做 HWND_TOPMOST。
+        //
+        // Win+D 时 Progman 会升到普通窗口之上；旧实现此时把条带设成置顶，
+        // 而桌面卡片（boxbg 三层）不是置顶窗口，会被条带整块盖住——这正是
+        // "Win+D 之后卡片不见了"的根因。改为按 GW_HWNDPREV 锚定插入：
+        // 普通窗口在位时条带就贴在 Progman 上（DWM 壁纸层之上）；Win+D 后
+        // Progman 升到顶部，条带跟着插到它上面，仍然是非置顶，卡片继续可见。
+        // 任务栏本身是置顶窗口，非置顶的条带自然留在它们之下。
+        HWND progman = FindWindowW(L"Progman", nullptr);
+        if (!progman) {
+            layer_needs_refresh_ = true;
+            return;
         }
-        NV_LOG_INFO(L"layer band -> %s (apps=%d)", top ? L"topmost" : L"bottom", scan.apps);
+        HWND anchor = GetWindow(progman, GW_HWNDPREV);
+        HWND want = anchor ? anchor : HWND_TOP;
+        if (want == layer_anchor_ && !layer_needs_refresh_) return;
+        layer_needs_refresh_ = false;
+        layer_anchor_ = want;
+        SetWindowPos(window_, want, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        NV_LOG_INFO(L"band anchored above Progman (anchor=%p)", want);
     }
 
 private:
@@ -1500,6 +1526,9 @@ private:
         switch (cmd.type) {
             case NV_SET_MEDIA:
                 apply_media(cmd);
+                return;
+            case NV_SET_MEDIA_SLOT:
+                apply_media_slot(cmd);
                 return;
             case NV_SET_VOLUME:
                 core_.volume_permille = cmd.a[0];
@@ -1733,11 +1762,55 @@ private:
         }
     }
 
+    // One physical display's own wallpaper (`NV_SET_MEDIA_SLOT`).
+    //
+    // The picture lives here rather than in a shared player so each monitor can
+    // hold a different one at the same time; the DComp surface is still one
+    // shared surface, and the painter clips each slot into its monitor rect.
+    // A video slot instead gets its own swapchain layer sized to that monitor.
+    struct MediaSlot {
+        int monitor = 0;             // 1-based display index
+        MediaMode mode = MEDIA_NONE;
+        int effect = NV_EFFECT_NONE; // overlay id (NV_EFFECT_*), per slot
+        int effect_speed = 1000;     // permille (1000 = 1.0x)
+        ImagePlayer image;
+        const void* last_frame = nullptr;
+        ULONGLONG last_paint = 0;
+
+        // Video half of the slot: its own Media Foundation engine presenting
+        // into this monitor's swapchain layer.
+        std::unique_ptr<MediaPlayer> video;
+        std::unique_ptr<EngineNotify> video_notify;
+        ULONGLONG video_open_tick = 0;
+        bool video_got_frame = false;
+        size_t layer = 0;            // slot layer index in DCompTree
+        int media_w = 0;             // layer size (monitor rect)
+        int media_h = 0;
+    };
+
+    // Per-display wallpapers live beside the legacy whole-desktop one; a
+    // command for either mode retires the other so both can never draw.
+    void clear_media_slots() {
+        if (media_slots_.empty()) return;
+        for (auto& entry : media_slots_) retire_slot_video(entry.second);
+        media_slots_.clear();
+        tree_.release_all_slot_layers();
+        NV_LOG_INFO(L"per-display slots cleared (whole-desktop media requested)");
+    }
+
     void apply_media(const NvCmd& cmd) {
+        clear_media_slots();
         std::wstring path = cmd.path;
         bool demo_requested = (cmd.flags & NV_SET_MEDIA_FLAGS_DEMO) != 0;
+        // Overlay effect for the still wallpaper: the picture stays put, the
+        // clouds drift over it. a[3] carries the drift speed in permille.
+        bool clouds_requested = (cmd.flags & NV_SET_MEDIA_FLAGS_CLOUDS) != 0;
+        if (cmd.a[3] > 0) {
+            image_effect_speed_ = cmd.a[3] > 4000 ? 4000 : cmd.a[3];
+        }
         MediaMode mode = (demo_ || demo_requested) ? MEDIA_DEMO : mode_for_path(path);
         core_.mode.store(mode);
+        image_clouds_ = clouds_requested && mode == MEDIA_IMAGE;
         overlay_ready_ = false;
         notify_->can_play.store(false);
         notify_->ended.store(false);
@@ -1795,6 +1868,130 @@ private:
         video_got_frame_ = false;
     }
 
+    // Stop a slot's player and give its swapchain layer back. Safe to call on a
+    // slot that never had video.
+    void retire_slot_video(MediaSlot& slot) {
+        if (slot.video) slot.video->close();
+        if (slot.video_notify) slot.video_notify->Release();
+        slot.video.reset();
+        slot.video_notify.reset();
+        if (slot.mode == MEDIA_VIDEO) {
+            tree_.release_slot_layer(slot.layer);
+            slot.mode = MEDIA_NONE;
+        }
+    }
+
+    // Apply one per-display wallpaper. Slots are keyed by the 1-based monitor
+    // index in EnumDisplayMonitors order, which is exactly how the widget
+    // anchors (`anchor_for`) address a display.
+    void apply_media_slot(const NvCmd& cmd) {
+        const int index = static_cast<int>(cmd.monitor);
+        if (index <= 0) {
+            if (cmd.path[0] == 0) {
+                NV_LOG_INFO(L"NV_SET_MEDIA_SLOT: clearing every display slot");
+                media_slots_.clear();
+                tree_.show_media_surface(false);
+                tree_.commit();
+            }
+            return;
+        }
+
+        auto it = media_slots_.find(index);
+        if (it == media_slots_.end()) {
+            it = media_slots_.emplace(index, MediaSlot{}).first;
+        }
+        MediaSlot& slot = it->second;
+        slot.monitor = index;
+        std::wstring path = cmd.path;
+        if (cmd.a[3] > 0) slot.effect_speed = std::min(cmd.a[3], 4000);
+        // The effect id travels in `rgba`; the legacy CLOUDS flag still means
+        // "clouds" for callers that predate the id.
+        int effect = static_cast<int>(cmd.rgba);
+        if (effect == NV_EFFECT_NONE && (cmd.flags & NV_SET_MEDIA_FLAGS_CLOUDS)) {
+            effect = NV_EFFECT_CLOUDS;
+        }
+        slot.effect = effect;
+
+        if (path.empty()) {
+            NV_LOG_INFO(L"slot %d cleared", index);
+            // Erase rather than mark empty: a fully cleared desktop must fall
+            // back to "no slots", otherwise the painter would keep covering
+            // every monitor with opaque black.
+            retire_slot_video(slot);
+            media_slots_.erase(it);
+            paint_media_slots();
+            if (media_slots_.empty()) tree_.show_media_surface(false);
+            tree_.commit();
+            return;
+        }
+
+        MediaMode mode = mode_for_path(path);
+
+        if (mode == MEDIA_VIDEO) {
+            slot.image.close();
+            RECT sr{};
+            bool have_rect = index >= 1 && size_t(index) <= image_screen_rects_.size();
+            if (have_rect) sr = image_screen_rects_[index - 1];
+            int rect_w = have_rect ? int(sr.right - sr.left) : tree_.width();
+            int rect_h = have_rect ? int(sr.bottom - sr.top) : tree_.height();
+            int mw = std::max(1, rect_w);
+            int mh = std::max(1, rect_h);
+            slot.media_w = mw;
+            slot.media_h = mh;
+            slot.layer = size_t(index - 1);
+
+            if (!slot.video) {
+                slot.video = std::make_unique<MediaPlayer>();
+                slot.video_notify = std::make_unique<EngineNotify>();
+                slot.video->init(dxgi_manager_.Get(), slot.video_notify.get());
+            }
+            if (!tree_.ensure_slot_layer(slot.layer, UINT(mw), UINT(mh))) {
+                NV_LOG_ERR(L"slot %d: could not create its swapchain layer", index);
+                slot.mode = MEDIA_NONE;
+                return;
+            }
+            float ox = have_rect ? float(std::max(0L, sr.left)) : 0.f;
+            float oy = have_rect ? float(std::max(0L, sr.top)) : 0.f;
+            tree_.set_slot_layer_offset(slot.layer, ox, oy);
+
+            if (slot.video->open(path)) {
+                NV_LOG_INFO(L"slot %d opened video: %s (%dx%d)", index, path.c_str(), mw, mh);
+                slot.mode = MEDIA_VIDEO;
+                slot.video_open_tick = GetTickCount64();
+                slot.video_got_frame = false;
+                tree_.show_media_surface(true);  // other slots may hold images
+            } else {
+                NV_LOG_ERR(L"slot %d: video open failed: %s", index, path.c_str());
+                slot.mode = MEDIA_NONE;
+                slot.video->close();
+                tree_.release_slot_layer(slot.layer);
+            }
+            return;
+        }
+
+        if (mode != MEDIA_IMAGE) {
+            NV_LOG_WARN(L"slot %d: unsupported media type (%s)", index, path.c_str());
+            slot.mode = MEDIA_NONE;
+            retire_slot_video(slot);
+            slot.image.close();
+            return;
+        }
+
+        retire_slot_video(slot);
+        if (slot.image.open(tree_.d2d(), path)) {
+            NV_LOG_INFO(L"slot %d opened image: %s", index, path.c_str());
+            slot.mode = MEDIA_IMAGE;
+            slot.last_frame = nullptr;  // force a repaint
+            tree_.show_media_surface(true);
+            paint_media_slots();
+            tree_.commit();
+        } else {
+            NV_LOG_ERR(L"slot %d: image open failed: %s", index, path.c_str());
+            slot.mode = MEDIA_NONE;
+            slot.image.close();
+        }
+    }
+
     void paint_media_surface() {
         int mode = core_.mode.load();
         if (mode == MEDIA_DEMO) {
@@ -1807,22 +2004,239 @@ private:
 
     struct ImagePaintCtx {
         ImagePlayer* player;
+        const std::vector<RECT>* screens;  // window-local client rects, one per monitor
+        ULONGLONG now_ms;
+        CloudLayer* clouds;      // nullptr = no overlay effect
+        float effect_speed;      // 1.0 = reference drift speed
     };
 
+    // Per-screen wallpaper painter. The old code drew ONE image stretched over
+    // the whole virtual-screen bounding box (6960x2169 here) and let each
+    // display show an arbitrary crop of that stretched frame — on mixed-DPI
+    // setups with a portrait panel this reads as "the wallpaper is misaligned".
+    // Instead we draw the full frame independently into every monitor's rect,
+    // preserving aspect ratio (cover), so each screen shows a complete,
+    // correctly-proportioned picture.
+    //
+    // The picture is COMPLETELY STATIC - no zoom, no pan, nothing that moves
+    // the artwork. The only motion on screen is the cloud layer painted on
+    // top: a procedurally generated, seamlessly tileable texture that drifts
+    // across the frame (see cloud_layer.h). No decoder, no runtime, no new
+    // DLLs - pure D2D.
     static void image_painter(ID2D1DeviceContext* ctx, D2D1_SIZE_F size, void* user) {
         auto* p = static_cast<ImagePaintCtx*>(user);
         ID2D1Bitmap* bmp = p->player->current_frame();
         if (!bmp) return;
-        D2D1_RECT_F dst = p->player->fit_rect(size.width, size.height);
+
         ctx->BeginDraw();
-        ctx->Clear(D2D1_COLOR_F{0, 0, 0, 1});  // letterbox black
-        ctx->DrawBitmap(bmp, dst, 1.f, D2D1_INTERPOLATION_MODE_LINEAR);
+        ctx->Clear(D2D1_COLOR_F{0, 0, 0, 1});
+
+        // Draw into each physical monitor's region of the shared surface.
+        // Screens are window-local client rects; clip each to the surface so a
+        // stale/torn monitor list can never wrap a picture into the void.
+        if (p->screens && !p->screens->empty()) {
+            for (const RECT& sr : *p->screens) {
+                float left = float(std::max(0L, sr.left));
+                float top = float(std::max(0L, sr.top));
+                float right = float(std::min<LONG>(sr.right, LONG(size.width)));
+                float bottom = float(std::min<LONG>(sr.bottom, LONG(size.height)));
+                if (right <= left || bottom <= top) continue;
+                float mw = right - left;
+                float mh = bottom - top;
+                // zoom = 1, pan = 0: the artwork is placed, never moved.
+                D2D1_RECT_F cov = p->player->cover_rect(mw, mh);
+                D2D1_RECT_F dst{cov.left + left, cov.top + top,
+                                cov.right + left, cov.bottom + top};
+                ctx->PushAxisAlignedClip(D2D1_RECT_F{left, top, right, bottom},
+                                         D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                ctx->DrawBitmap(bmp, dst, 1.f, D2D1_INTERPOLATION_MODE_LINEAR);
+                ctx->PopAxisAlignedClip();
+            }
+        } else {
+            // No monitor list (fallback): single full-surface cover.
+            D2D1_RECT_F cov = p->player->cover_rect(size.width, size.height);
+            ctx->DrawBitmap(bmp, cov, 1.f, D2D1_INTERPOLATION_MODE_LINEAR);
+        }
+
+        // Drifting clouds over the static picture - the only motion.
+        if (p->clouds) p->clouds->paint(ctx, size, p->now_ms, p->effect_speed);
+
         ctx->EndDraw();
     }
 
     void paint_media_frame() {
-        ImagePaintCtx p{&image_};
+        // The cloud tile is built lazily on the first repaint: the D2D device
+        // only exists once the tree is up.
+        CloudLayer* clouds = nullptr;
+        if (image_clouds_ && clouds_.ensure(tree_.d2d())) {
+            clouds = &clouds_;
+        }
+        ImagePaintCtx p{&image_, &image_screen_rects_, GetTickCount64(), clouds,
+                        float(image_effect_speed_) / 1000.f};
         tree_.begin_media_surface_paint(image_painter, &p);
+    }
+
+    struct SlotPaintCtx {
+        // Non-const: ImagePlayer::current_frame() advances the GIF clock.
+        std::map<int, MediaSlot>* slots;
+        const std::vector<RECT>* screens;  // window-local client rects, one per monitor
+        ULONGLONG now_ms;
+        CloudLayer* clouds;                // shared tile/brush, nullptr = unavailable
+        ParticleLayer* particles;          // rain/snow/dust, nullptr = unavailable
+    };
+
+    // Paint one slot's overlay effect inside its clip. Effects paint over the
+    // picture only — the artwork is never zoomed, panned or otherwise moved.
+    static void paint_slot_effect(ID2D1DeviceContext* ctx, const MediaSlot& slot,
+                                  float width, float height, ULONGLONG now_ms,
+                                  CloudLayer* clouds, ParticleLayer* particles) {
+        switch (slot.effect) {
+            case NV_EFFECT_CLOUDS:
+                if (clouds) {
+                    clouds->paint(ctx, D2D1_SIZE_F{width, height}, now_ms,
+                                  float(slot.effect_speed) / 1000.f);
+                }
+                break;
+            case NV_EFFECT_RAIN:
+            case NV_EFFECT_SNOW:
+            case NV_EFFECT_DUST:
+                if (particles) {
+                    particles->paint(ctx, D2D1_SIZE_F{width, height}, now_ms,
+                                     float(slot.effect_speed) / 1000.f,
+                                     static_cast<ParticleLayer::Kind>(slot.effect));
+                }
+                break;
+            default:
+                break;  // NV_EFFECT_NONE: a deliberately still frame
+        }
+    }
+
+    // Draw every monitor's own wallpaper into that monitor's rect. Slots with
+    // no content (or no matching monitor rect) are skipped, so a screen can be
+    // left to the shell wallpaper while the others show theirs.
+    static void slot_image_painter(ID2D1DeviceContext* ctx, D2D1_SIZE_F size, void* user) {
+        auto* p = static_cast<SlotPaintCtx*>(user);
+        ctx->BeginDraw();
+        // Transparent, not black: a monitor with no slot (or one playing a
+        // video, whose swapchain sits below this surface) keeps showing the
+        // shell wallpaper and its icons instead of an opaque rectangle.
+        ctx->Clear(D2D1_COLOR_F{0, 0, 0, 0});
+
+        if (p->screens) {
+            for (size_t i = 0; i < p->screens->size(); ++i) {
+                auto it = p->slots->find(static_cast<int>(i) + 1);
+                if (it == p->slots->end()) continue;
+                MediaSlot& slot = it->second;
+                if (slot.mode != MEDIA_IMAGE) continue;
+                ID2D1Bitmap* bmp = slot.image.current_frame();
+                if (!bmp) continue;
+
+                RECT sr = (*p->screens)[i];
+                float left = float(std::max(0L, sr.left));
+                float top = float(std::max(0L, sr.top));
+                float right = float(std::min<LONG>(sr.right, LONG(size.width)));
+                float bottom = float(std::min<LONG>(sr.bottom, LONG(size.height)));
+                if (right <= left || bottom <= top) continue;
+                float mw = right - left;
+                float mh = bottom - top;
+
+                D2D1_RECT_F cov = slot.image.cover_rect(mw, mh);
+                D2D1_RECT_F dst{cov.left + left, cov.top + top,
+                                cov.right + left, cov.bottom + top};
+                ctx->PushAxisAlignedClip(D2D1_RECT_F{left, top, right, bottom},
+                                         D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                ctx->DrawBitmap(bmp, dst, 1.f, D2D1_INTERPOLATION_MODE_LINEAR);
+                // Each monitor gets its own weather: the effect restarts per
+                // screen, which reads as an independent atmosphere rather than
+                // one giant field spanning the whole desktop.
+                paint_slot_effect(ctx, slot, mw, mh, p->now_ms, p->clouds, p->particles);
+                ctx->PopAxisAlignedClip();
+            }
+        }
+
+        ctx->EndDraw();
+    }
+
+    void paint_media_slots() {
+        CloudLayer* clouds = nullptr;
+        if (clouds_.ensure(tree_.d2d())) clouds = &clouds_;
+        // The particle brushes are shared too; `ensure` picks the kind on first
+        // use and is cheap to repeat while the kind has not changed.
+        ParticleLayer* particles = nullptr;
+        for (const auto& entry : media_slots_) {
+            int effect = entry.second.effect;
+            if (effect == NV_EFFECT_RAIN || effect == NV_EFFECT_SNOW ||
+                effect == NV_EFFECT_DUST) {
+                if (particles_.ensure(tree_.d2d(),
+                                      static_cast<ParticleLayer::Kind>(effect))) {
+                    particles = &particles_;
+                }
+                break;
+            }
+        }
+        SlotPaintCtx p{&media_slots_, &image_screen_rects_, GetTickCount64(), clouds,
+                       particles};
+        tree_.begin_media_surface_paint(slot_image_painter, &p);
+    }
+
+    // Pump one slot's Media Foundation engine into its own swapchain layer.
+    // Mirrors the whole-desktop video path; a slot that never produces a frame
+    // retires itself rather than leaving a black rectangle on that screen.
+    // Keep a video slot's swapchain layer in step with its monitor.
+    //
+    // A resolution or DPI change resizes the window without anyone re-applying
+    // the wallpaper; a layer left at the old size would show a stretched frame
+    // forever. `ensure_slot_layer` is a no-op while the size matches, so this
+    // costs two comparisons per slot per tick.
+    void fit_slot_layer(MediaSlot& slot) {
+        if (slot.monitor < 1) return;
+        size_t index = size_t(slot.monitor) - 1;
+        if (index >= image_screen_rects_.size()) return;
+        const RECT& sr = image_screen_rects_[index];
+        int width = std::max(1, int(sr.right - sr.left));
+        int height = std::max(1, int(sr.bottom - sr.top));
+        tree_.ensure_slot_layer(
+            slot.layer, UINT(width), UINT(height));
+        tree_.set_slot_layer_offset(
+            slot.layer, float(std::max(0L, sr.left)), float(std::max(0L, sr.top)));
+        slot.media_w = width;
+        slot.media_h = height;
+    }
+
+    void pump_slot_video(MediaSlot& slot, ULONGLONG now) {
+        EngineNotify* notify = slot.video_notify.get();
+        if (!slot.video || !notify) return;
+        fit_slot_layer(slot);
+
+        if (notify->error.load()) {
+            NV_LOG_WARN(L"slot %d: media engine error", slot.monitor);
+            retire_slot_video(slot);
+            return;
+        }
+        if (!slot.video_got_frame && now - slot.video_open_tick > 8000) {
+            NV_LOG_WARN(L"slot %d: video produced no frame within 8s", slot.monitor);
+            retire_slot_video(slot);
+            return;
+        }
+        if (notify->can_play.load() && !slot.video->playing()) {
+            slot.video->play();
+            notify->can_play.store(false);
+        }
+        if (notify->ended.load()) {
+            notify->ended.store(false);
+            if (slot.video->ready()) slot.video->play();  // SetLoop is primary; this is backup
+        }
+        if (slot.video->on_stream_tick()) {
+            ID3D11Texture2D* dst = tree_.slot_layer_back_buffer(slot.layer);
+            RECT rc{0, 0, slot.media_w, slot.media_h};
+            if (dst && slot.video->transfer_frame(dst, rc)) {
+                tree_.present_slot_layer(slot.layer, 1);
+                core_.present_frames.fetch_add(1);
+                slot.video_got_frame = true;
+            } else {
+                core_.dropped.fetch_add(1);
+            }
+        }
     }
 
     void render_loop() {
@@ -1845,11 +2259,12 @@ private:
         }
         // The MF DXGI manager wraps OUR device so TransferVideoFrame lands in
         // the same swapchain the DComp tree presents (zero-copy, report §8.3).
-        wrl::ComPtr<IMFDXGIDeviceManager> mgr;
+        // Kept alive for the whole session: every video player, including one
+        // per display slot, shares this single manager.
         UINT token = 0;
-        if (SUCCEEDED(MFCreateDXGIDeviceManager(&token, mgr.GetAddressOf()))) {
-            mgr->ResetDevice(tree_.d3d(), token);
-            media_.init(mgr.Get(), notify_);
+        if (SUCCEEDED(MFCreateDXGIDeviceManager(&token, dxgi_manager_.GetAddressOf()))) {
+            dxgi_manager_->ResetDevice(tree_.d3d(), token);
+            media_.init(dxgi_manager_.Get(), notify_);
         } else {
             NV_LOG_ERR(L"MFCreateDXGIDeviceManager failed");
         }
@@ -1860,6 +2275,7 @@ private:
         ULONGLONG last_clock_minute = (ULONGLONG)-1;
         ULONGLONG last_proctop_view_check = 0;
         const void* last_image_frame = nullptr;
+        ULONGLONG last_image_paint = 0;
 
         // Monitor rects in SCREEN coordinates, translated to window-local
         // coordinates on use (the window covers the Progman parent's client
@@ -1892,6 +2308,17 @@ private:
                     return TRUE;
                 },
                 reinterpret_cast<LPARAM>(&mc));
+            // Snapshot the monitors in window-local client coords for the image
+            // wallpaper painter. The window rect is the whole virtual screen,
+            // so subtracting its origin converts screen -> client pixels.
+            RECT wr{};
+            GetWindowRect(window_, &wr);
+            image_screen_rects_.clear();
+            image_screen_rects_.reserve(monitor_rects.size());
+            for (const RECT& mr : monitor_rects) {
+                image_screen_rects_.push_back(RECT{mr.left - wr.left, mr.top - wr.top,
+                                                    mr.right - wr.left, mr.bottom - wr.top});
+            }
         };
         refresh_monitors();
         auto anchor_for = [&](int monitor_id) -> RECT {
@@ -1933,34 +2360,39 @@ private:
                 for (auto& slot : core_.text_slot) slot.dirty = true;
                 core_.boxes_dirty = true;
             }
-            // On the raised topology the window is top-level at the virtual
-            // screen origin. A monitor hot-plug / dock undock can change the
-            // origin (negative X when the laptop panel becomes secondary)
-            // while the total size stays identical — the client-size check
-            // alone misses that and the band stays parked on the old monitor,
-            // which reads as "the wallpaper moved to the wrong screen".
-            bool need_reposition = false;
+            // Band-geometry watchdog (raised desktop): the top-level band must
+            // cover EXACTLY the virtual screen. It used to check only the
+            // origin, so a window that something had resized to Progman's
+            // client area (measured here: 3480x1085 across two of three
+            // monitors) kept getting its origin repaired while staying short —
+            // the primary monitor then showed the shell wallpaper and none of
+            // the per-display slots, which reads as "nothing changed".
             if (host_.topology() == NV_TOPOLOGY_LAYERED && host_.is_attached(window_)) {
                 RECT wr{};
                 if (GetWindowRect(window_, &wr)) {
                     int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
                     int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
-                    need_reposition = wr.left != vx || wr.top != vy;
+                    int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+                    int vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+                    bool bad = wr.left != vx || wr.top != vy ||
+                               (wr.right - wr.left) != vw ||
+                               (wr.bottom - wr.top) != vh;
+                    if (bad) {
+                        NV_LOG_WARN(L"band geometry %d,%d %dx%d -> virtual %d,%d %dx%d",
+                                    wr.left, wr.top, wr.right - wr.left, wr.bottom - wr.top,
+                                    vx, vy, vw, vh);
+                        SetWindowPos(window_, HWND_BOTTOM, vx, vy, vw, vh,
+                                     SWP_NOACTIVATE);
+                        refresh_monitors();
+                    }
                 }
             }
+            // Client-area tracking for the media surface; a resize also
+            // rebuilds the tree and re-reads the display topology below.
             RECT crc2{};
             GetClientRect(window_, &crc2);
             int nw = crc2.right;
             int nh = crc2.bottom;
-            if (need_reposition && nw > 0 && nh > 0) {
-                int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
-                int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
-                // No SWP_NOMOVE here: the whole point is to apply the new
-                // origin. Only size/z-order/activation are left untouched.
-                SetWindowPos(window_, nullptr, vx, vy, 0, 0,
-                             SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-                NV_LOG_INFO(L"display origin changed -> %d,%d", vx, vy);
-            }
             if (nw > 0 && nh > 0 && (nw != vw || nh != vh)) {
                 NV_LOG_INFO(L"display geometry changed %dx%d -> %dx%d", vw, vh, nw, nh);
                 vw = nw;
@@ -2000,7 +2432,9 @@ private:
             uint32_t pause = power_.evaluate();
             if (core_.manual_pause.load()) pause |= NV_PAUSE_MANUAL;
             if (hidden_) pause |= NV_PAUSE_HIDDEN;
-            if (mode == MEDIA_NONE) pause |= NV_PAUSE_NOMEDIA;
+            // Per-display wallpapers own the surface too, so an idle global
+            // slot must not be reported as "no media".
+            if (mode == MEDIA_NONE && media_slots_.empty()) pause |= NV_PAUSE_NOMEDIA;
             core_.pause_mask.store(pause);
 
             // "no media" is a state, not a pause: in overlay mode the engine
@@ -2034,7 +2468,44 @@ private:
                 }
             }
 
-            if (mode == MEDIA_NONE) {
+            if (!media_slots_.empty()) {
+                // Per-display wallpapers: images share one surface (painted
+                // here), videos run on their own swapchain layer. Repaint the
+                // surface when any slot changed its frame (a GIF step or a new
+                // picture) or when an overlay effect is due (~15 fps).
+                ULONGLONG now = GetTickCount64();
+                bool dirty = false;
+                bool busy = false;
+                for (auto& entry : media_slots_) {
+                    MediaSlot& slot = entry.second;
+                    if (slot.mode == MEDIA_VIDEO) {
+                        busy = true;
+                        pump_slot_video(slot, now);
+                    } else if (slot.mode == MEDIA_IMAGE) {
+                        const void* frame = slot.image.current_frame();
+                        if (frame != slot.last_frame) {
+                            slot.last_frame = frame;
+                            slot.last_paint = now;
+                            dirty = true;
+                        } else if (slot.effect != NV_EFFECT_NONE &&
+                                   now - slot.last_paint >= 66) {
+                            slot.last_paint = now;
+                            dirty = true;
+                        }
+                        if (slot.effect != NV_EFFECT_NONE) busy = true;
+                    }
+                }
+                if (dirty) {
+                    paint_media_slots();
+                    tree_.commit();
+                    // A still/slot frame is a presented frame too: `frames` is
+                    // what the daemon's first-frame wait looks at, and without
+                    // counting these it stayed 0 forever in still-wallpaper
+                    // mode, so the raised-desktop icon hide never engaged.
+                    core_.present_frames.fetch_add(1);
+                }
+                Sleep(busy ? 6 : 15);
+            } else if (mode == MEDIA_NONE) {
                 // Overlay: the widget layers are the only content, and they
                 // stay transparent so the shell wallpaper and the desktop
                 // icons show through the band.
@@ -2080,10 +2551,19 @@ private:
                 }
             } else if (mode == MEDIA_IMAGE && image_.valid()) {
                 const void* frame = image_.current_frame();
-                if (frame != last_image_frame) {
+                ULONGLONG now = GetTickCount64();
+                // A GIF frame change must repaint immediately regardless of the
+                // effect clock; a static image only repaints at the animation
+                // cadence (the drifting cloud layer). With the effect off, paint once per frame
+                // change and idle — zero recomposition for a still picture.
+                bool frame_changed = frame != last_image_frame;
+                bool effect_due = image_clouds_ && now - last_image_paint >= 66;
+                if (frame_changed || effect_due) {
                     last_image_frame = frame;
+                    last_image_paint = now;
                     paint_media_frame();
                     tree_.commit();
+                    core_.present_frames.fetch_add(1);  // see the slot branch note
                 }
                 Sleep(15);
             } else if (mode == MEDIA_DEMO) {
@@ -2094,6 +2574,7 @@ private:
                     last_demo_paint = now;
                     paint_media_surface();
                     tree_.commit();
+                    core_.present_frames.fetch_add(1);
                 }
                 Sleep(15);
             } else {
@@ -2193,6 +2674,9 @@ private:
             }
         }
 
+        for (auto& entry : media_slots_) retire_slot_video(entry.second);
+        media_slots_.clear();
+        tree_.release_all_slot_layers();
         media_.shutdown();
         tree_.shutdown();
         if (notify_) {
@@ -2255,14 +2739,31 @@ private:
         }
 
         int mode = core_.mode.load();
-        switch (mode) {
-            case MEDIA_VIDEO: s.media_kind = NV_MEDIA_VIDEO; wcscpy_s(s.decoder, L"mf"); break;
-            case MEDIA_IMAGE:
-                s.media_kind = image_.is_gif() ? NV_MEDIA_GIF : NV_MEDIA_IMAGE;
-                wcscpy_s(s.decoder, L"wic");
-                break;
-            case MEDIA_DEMO: s.media_kind = NV_MEDIA_DEMO; wcscpy_s(s.decoder, L"demo"); break;
-            default: s.media_kind = NV_MEDIA_NONE; s.decoder[0] = 0; break;
+        if (!media_slots_.empty()) {
+            // Report the whole-desktop fields for the global slot only; the
+            // per-display count tells the shell how many screens have one.
+            bool any_image = false;
+            uint32_t active = 0;
+            for (const auto& entry : media_slots_) {
+                if (entry.second.mode == MEDIA_IMAGE) {
+                    any_image = true;
+                    active += 1;
+                }
+            }
+            s.slots_active = active;
+            s.media_kind = any_image ? NV_MEDIA_IMAGE : NV_MEDIA_NONE;
+            wcscpy_s(s.decoder, any_image ? L"wic" : L"");
+        } else {
+            s.slots_active = 0;
+            switch (mode) {
+                case MEDIA_VIDEO: s.media_kind = NV_MEDIA_VIDEO; wcscpy_s(s.decoder, L"mf"); break;
+                case MEDIA_IMAGE:
+                    s.media_kind = image_.is_gif() ? NV_MEDIA_GIF : NV_MEDIA_IMAGE;
+                    wcscpy_s(s.decoder, L"wic");
+                    break;
+                case MEDIA_DEMO: s.media_kind = NV_MEDIA_DEMO; wcscpy_s(s.decoder, L"demo"); break;
+                default: s.media_kind = NV_MEDIA_NONE; s.decoder[0] = 0; break;
+            }
         }
         pipe_.publish_stats(s);
     }
@@ -2363,8 +2864,18 @@ private:
     // Overlay mode (no media, widget layers only) has already released the
     // media surface and the video swapchain.
     bool overlay_ready_ = false;
+    // Per-monitor client rects (snapshot for the image painter, written on the
+    // main thread by refresh_monitors, read on the render thread). Used to draw
+    // a complete, aspect-correct image on every screen instead of stretching
+    // one frame over the whole virtual-screen bounding box.
+    std::vector<RECT> image_screen_rects_;
+    // Cloud overlay for the still wallpaper: the picture itself never moves,
+    // the clouds drift over it. Driven by NV_SET_MEDIA (flags bit2 + a[3]).
+    bool image_clouds_ = false;
+    // Cloud drift speed in permille (1000 = 1.0x reference speed).
+    int image_effect_speed_ = 1000;
     // Window currently parked in the topmost band (desktop shown, no apps up).
-    bool layer_topmost_ = false;
+    HWND layer_anchor_ = nullptr;
     // Set on remount so on_layer_tick() reapplies the band even when the
     // computed state equals the cached one (see mount_now).
     bool layer_needs_refresh_ = false;
@@ -2387,6 +2898,14 @@ private:
     DCompTree tree_;      // render thread only
     MediaPlayer media_;   // render thread only
     ImagePlayer image_;   // render thread only
+    // Per-display wallpapers (NV_SET_MEDIA_SLOT), keyed by 1-based monitor
+    // index. Empty while the whole-desktop media path owns the surface.
+    std::map<int, MediaSlot> media_slots_;
+    /// MF DXGI manager shared by the whole-desktop player and every slot
+    /// player; wraps our D3D11 device so TransferVideoFrame is zero-copy.
+    wrl::ComPtr<IMFDXGIDeviceManager> dxgi_manager_;
+    CloudLayer clouds_;   // render thread only (procedural cloud texture)
+    ParticleLayer particles_;  // rain / snow / dust brushes + shared gradient
     EngineNotify* notify_ = nullptr;  // render thread only
 };
 

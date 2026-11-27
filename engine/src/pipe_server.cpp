@@ -22,6 +22,7 @@ bool PipeServer::start(Dispatcher dispatch) {
     }
 
     running_ = true;
+    last_client_ms_.store(GetTickCount64(), std::memory_order_release);
     thread_ = CreateThread(nullptr, 0, thread_entry, this, 0, nullptr);
     return thread_ != nullptr;
 }
@@ -48,6 +49,12 @@ void PipeServer::publish_stats(const NvStats& stats) {
     LeaveCriticalSection(&stats_lock_);
 }
 
+ULONGLONG PipeServer::idle_ms() const {
+    ULONGLONG last = last_client_ms_.load(std::memory_order_acquire);
+    ULONGLONG now = GetTickCount64();
+    return now > last ? now - last : 0;
+}
+
 DWORD WINAPI PipeServer::thread_entry(LPVOID self) {
     static_cast<PipeServer*>(self)->run();
     return 0;
@@ -61,6 +68,10 @@ void PipeServer::run() {
             Sleep(200);
             continue;
         }
+        // A client owns the engine from here on: the orphan watchdog in the
+        // engine counts from the moment the client goes away again.
+        client_attached_.store(true, std::memory_order_release);
+        last_client_ms_.store(GetTickCount64(), std::memory_order_release);
         // One client session: fixed-size messages until EOF.
         for (;;) {
             NvCmd cmd{};
@@ -90,6 +101,8 @@ void PipeServer::run() {
             dispatch_(cmd);
         }
         DisconnectNamedPipe(pipe_);
+        client_attached_.store(false, std::memory_order_release);
+        last_client_ms_.store(GetTickCount64(), std::memory_order_release);
         NV_LOG_INFO(L"client disconnected; re-listening");
     }
 }

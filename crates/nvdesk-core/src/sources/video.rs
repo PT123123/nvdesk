@@ -26,8 +26,33 @@ const DEFAULT_API_BASE: &str = "https://pixabay.com/api/videos";
 /// The API rejects a `per_page` outside 3..=200; stay well under the cap.
 pub const MAX_PER_PAGE: usize = 100;
 
-/// File extensions the engine can decode.
-const VIDEO_EXTENSIONS: &[&str] = &["mp4", "mkv", "webm", "mov", "avi", "gif", "m4v"];
+/// File extensions the engine can decode. The engine's `mode_for_path()`
+/// routes videos through Media Foundation and everything else through WIC,
+/// so supported still formats (jpg/png/webp/bmp) are valid playlist entries
+/// too: that is how the low-cost "image + procedural effect" wallpaper is
+/// fed through the same full-screen DComp renderer (no MF decode thread).
+const VIDEO_EXTENSIONS: &[&str] = &[
+    "mp4", "mkv", "webm", "mov", "avi", "gif", "m4v", "jpg", "jpeg", "png", "webp", "bmp",
+];
+
+/// The subset that actually moves. Everything else is routed through WIC and
+/// shown as a still with the procedural overlay, so a folder of photos can be
+/// fed through the same pipeline without pretending to be dynamic.
+const MOTION_EXTENSIONS: &[&str] = &["mp4", "mkv", "webm", "mov", "avi", "gif", "m4v"];
+
+/// The lower-cased extension of a local path or a remote URL (query stripped).
+fn source_extension(source: &str) -> Option<String> {
+    let without_query = source.split(['?', '#']).next().unwrap_or(source);
+    let last_segment = without_query.rsplit(['/', '\\']).next()?;
+    let (_, extension) = last_segment.rsplit_once('.')?;
+    Some(extension.to_ascii_lowercase())
+}
+
+/// True when `source` (a file path or a URL) names an actual moving picture.
+pub fn is_motion_source(source: &str) -> bool {
+    source_extension(source)
+        .is_some_and(|extension| MOTION_EXTENSIONS.contains(&extension.as_str()))
+}
 
 /// Where one playable video lives.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,10 +60,7 @@ pub enum VideoLocation {
     /// A file already on disk.
     Local(PathBuf),
     /// A remote clip that still has to be downloaded into `download_dir`.
-    Remote {
-        url: String,
-        download_dir: PathBuf,
-    },
+    Remote { url: String, download_dir: PathBuf },
 }
 
 impl VideoLocation {
@@ -46,10 +68,9 @@ impl VideoLocation {
     pub fn cached_path(&self) -> Option<PathBuf> {
         match self {
             VideoLocation::Local(path) => path.is_file().then(|| path.clone()),
-            VideoLocation::Remote {
-                url,
-                download_dir,
-            } => find_cached_video_path(download_dir, url).ok().flatten(),
+            VideoLocation::Remote { url, download_dir } => {
+                find_cached_video_path(download_dir, url).ok().flatten()
+            }
         }
     }
 
@@ -72,7 +93,12 @@ pub struct VideoCandidate {
 }
 
 impl VideoCandidate {
-    pub fn local(id: String, path: PathBuf, title: Option<String>, mtime: Option<SystemTime>) -> Self {
+    pub fn local(
+        id: String,
+        path: PathBuf,
+        title: Option<String>,
+        mtime: Option<SystemTime>,
+    ) -> Self {
         Self {
             id,
             location: VideoLocation::Local(path),
@@ -84,13 +110,16 @@ impl VideoCandidate {
     pub fn remote(id: String, url: String, download_dir: PathBuf, title: Option<String>) -> Self {
         Self {
             id,
-            location: VideoLocation::Remote {
-                url,
-                download_dir,
-            },
+            location: VideoLocation::Remote { url, download_dir },
             title,
             mtime: None,
         }
+    }
+
+    /// True when this candidate plays as a moving picture (a video file), false
+    /// for the stills that ride the same pipeline with a procedural overlay.
+    pub fn is_motion(&self) -> bool {
+        is_motion_source(&self.location.display_source())
     }
 
     pub fn mtime(&self) -> Option<SystemTime> {
@@ -192,37 +221,29 @@ pub struct PixabayVideoSource {
 
 impl PixabayVideoSource {
     pub fn new(source: &VideoSourceConfig, download_dir: PathBuf) -> Result<Self> {
-        let (
-            query,
-            order,
-            video_type,
-            category,
-            purity,
-            min_width,
-            max_items,
-            api_key,
-        ) = match source {
-            VideoSourceConfig::Pixabay {
-                query,
-                order,
-                video_type,
-                category,
-                purity,
-                min_width,
-                max_items,
-                api_key,
-            } => (
-                query.clone(),
-                order.clone(),
-                video_type.clone(),
-                category.clone(),
-                purity.clone(),
-                *min_width,
-                *max_items,
-                api_key.clone(),
-            ),
-            _ => anyhow::bail!("not a pixabay video source"),
-        };
+        let (query, order, video_type, category, purity, min_width, max_items, api_key) =
+            match source {
+                VideoSourceConfig::Pixabay {
+                    query,
+                    order,
+                    video_type,
+                    category,
+                    purity,
+                    min_width,
+                    max_items,
+                    api_key,
+                } => (
+                    query.clone(),
+                    order.clone(),
+                    video_type.clone(),
+                    category.clone(),
+                    purity.clone(),
+                    *min_width,
+                    *max_items,
+                    api_key.clone(),
+                ),
+                _ => anyhow::bail!("not a pixabay video source"),
+            };
 
         fs::create_dir_all(&download_dir)
             .with_context(|| format!("failed to create {}", download_dir.display()))?;
@@ -251,7 +272,11 @@ impl PixabayVideoSource {
     }
 
     fn search_url(&self) -> Result<Url> {
-        let Some(api_key) = self.api_key.as_ref().map(|key| key.trim()).filter(|key| !key.is_empty())
+        let Some(api_key) = self
+            .api_key
+            .as_ref()
+            .map(|key| key.trim())
+            .filter(|key| !key.is_empty())
         else {
             anyhow::bail!("Pixabay API Key 未配置，请在设置里填写后重试");
         };
@@ -270,7 +295,14 @@ impl PixabayVideoSource {
                 query.append_pair("category", category);
             }
             // SafeSearch is the API's age filter: on = all ages only.
-            query.append_pair("safesearch", if self.purity == "nsfw" { "false" } else { "true" });
+            query.append_pair(
+                "safesearch",
+                if self.purity == "nsfw" {
+                    "false"
+                } else {
+                    "true"
+                },
+            );
             if self.min_width > 0 {
                 query.append_pair("min_width", &self.min_width.to_string());
             }
@@ -373,7 +405,10 @@ pub fn build_video_sources(
     for source in sources {
         match source {
             VideoSourceConfig::Directory { path, recursive } => {
-                built.push(Box::new(DirectoryVideoSource::new(path.clone(), *recursive)));
+                built.push(Box::new(DirectoryVideoSource::new(
+                    path.clone(),
+                    *recursive,
+                )));
             }
             VideoSourceConfig::Pixabay { .. } => {
                 let dir = cache
@@ -391,11 +426,7 @@ pub fn build_video_sources(
 /// The file name is the hash of the URL, so the same clip is never stored
 /// twice and a restart finds it again without a network round trip.
 pub async fn resolve_video_path(candidate: &VideoCandidate) -> Result<Option<PathBuf>> {
-    let VideoLocation::Remote {
-        url,
-        download_dir,
-    } = &candidate.location
-    else {
+    let VideoLocation::Remote { url, download_dir } = &candidate.location else {
         return Ok(candidate.location.cached_path());
     };
 
@@ -595,7 +626,10 @@ mod tests {
         assert_eq!(params.get("key").map(String::as_str), Some("key-1"));
         assert_eq!(params.get("q").map(String::as_str), Some("nature"));
         assert_eq!(params.get("order").map(String::as_str), Some("popular"));
-        assert_eq!(params.get("video_type").map(String::as_str), Some("animation"));
+        assert_eq!(
+            params.get("video_type").map(String::as_str),
+            Some("animation")
+        );
         assert_eq!(params.get("category").map(String::as_str), Some("nature"));
         assert_eq!(params.get("min_width").map(String::as_str), Some("1920"));
         assert_eq!(params.get("per_page").map(String::as_str), Some("5"));
@@ -649,24 +683,36 @@ mod tests {
         let candidates = source.refresh().await.unwrap();
         assert_eq!(candidates.len(), 2);
         assert_eq!(candidates[0].title.as_deref(), Some("sea"));
-        assert!(!candidates[0].is_cached(), "the API must not be downloaded eagerly");
+        assert!(
+            !candidates[0].is_cached(),
+            "the API must not be downloaded eagerly"
+        );
     }
 
-    /// A local directory is the "wallpapers I already have" case: it must
-    /// list video files and ignore everything else.
+    /// A local directory is the "wallpapers I already have" case: it lists
+    /// every engine-decodable media file (videos AND still images — the engine
+    /// routes stills through WIC and adds the procedural Ken Burns effect) and
+    /// ignores everything else.
     #[tokio::test]
-    async fn directory_source_lists_video_files_only() {
+    async fn directory_source_lists_video_and_image_files() {
         let tmp = tempdir().unwrap();
-        let dir = tmp.path().join("videos");
+        let dir = tmp.path().join("media");
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("a.mp4"), b"video").unwrap();
+        fs::write(dir.join("photo.jpg"), b"image").unwrap();
+        fs::write(dir.join("pic.PNG"), b"image").unwrap();
         fs::write(dir.join("b.txt"), b"nope").unwrap();
 
         let mut source = DirectoryVideoSource::new(dir.clone(), false);
         let candidates = source.refresh().await.unwrap();
-        assert_eq!(candidates.len(), 1);
-        assert!(candidates[0].location.display_source().ends_with("a.mp4"));
-        assert!(candidates[0].is_cached());
+        assert_eq!(candidates.len(), 3);
+        let names: Vec<String> = candidates
+            .iter()
+            .map(|c| c.location.display_source())
+            .collect();
+        assert!(names.iter().any(|n| n.ends_with("a.mp4")));
+        assert!(names.iter().any(|n| n.ends_with("photo.jpg")));
+        assert!(names.iter().any(|n| n.ends_with("pic.PNG"))); // case-insensitive
     }
 
     /// A downloaded clip has to be found again by URL hash after a restart,

@@ -12,6 +12,8 @@ add_executable(wallpaper-engine WIN32
     engine/src/dcomp_tree.cpp
     engine/src/media_player.cpp
     engine/src/image_player.cpp
+    engine/src/cloud_layer.cpp
+    engine/src/particle_layer.cpp
     engine/src/power_policy.cpp
     engine/src/pipe_server.cpp
 )

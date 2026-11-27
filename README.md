@@ -29,6 +29,20 @@ nvdesk = **报告路线B** 的实现 + 上游 **Aura**（壁纸管理器）的�
 - **桌面天气**：Open-Meteo（免 API key，走 `proxy`）→ 通用文本 widget（ABI v7 `NV_TEXT_FEED`），
   daemon 是唯一联网方，引擎只渲染字符串
 - **widget 显示器锚定**：时钟/歌词/天气可各自指定放在哪块显示器（`monitor = 1..N`）
+- **默认全动态**：静图在引擎里始终带程序化动效，所以每块屏默认都在动——目前有
+  云层漂移、雨、雪、光尘四种（`video.effect = "clouds" | "rain" | "snow" | "dust"`，
+  也可用 `video.screenEffects = [...]` 逐屏指定，序号为 EnumDisplayMonitors 序）。
+  都是**画在图片之上**的叠加层：画面本身不缩放、不平移、不摇晃（没有运镜，
+  `cover_rect` 已去掉 zoom/pan 参数，结构上无法移动背景）。只有显式
+  `video.effect = "none"` 才得到纯静止帧。真视频**不**参与优先级倾斜
+  （混合池里按顺序轮），需要时用 `video.preferMotion = true` 让 mp4 跳过照片。
+- **逐屏独立壁纸**（ABI v12 `NV_SET_MEDIA_SLOT`）：每块显示器可以放各自的图片，
+  各自的云层开关/漂移速度，各屏队列与轮换时钟互不干扰。`renderer = "image"` 走
+  Windows `IDesktopWallpaper`（多屏各自应用，零成本）；引擎媒体模式（静态图 + 云层）
+  走引擎槽位——一块共享 DComp 面上逐屏 cover 绘制，引擎进程崩溃/更新后会自动把
+  各屏内容推回去。选择器的「应用到指定显示器」与逐屏收藏/记录对两种路径都生效。
+  配了 `video.sources` 时每块屏也是各自的一份播放队列（每屏一条交换链 + 一个
+  Media Foundation 引擎，共享 DXGI manager），各自按 `video.rotateMin` 换片。
 - **桌面格子（organizer，虚拟图标层 · ADR 0002 路线A，默认启用）**：扫描桌面文件夹
   按类型分组（文档/图片/视频/音乐/压缩包/安装包/快捷方式/文件夹/其他），卡片完全
   自绘——图标（SHGetFileInfoW 缓存）与标签画在自己的分层窗口里，真图标层隐藏

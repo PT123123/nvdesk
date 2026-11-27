@@ -25,6 +25,15 @@ public:
     ID2D1Bitmap* current_frame();
     // Letterboxed destination rect inside a (win_w, win_h) surface.
     D2D1_RECT_F fit_rect(float win_w, float win_h) const;
+    // Cover destination rect: fills (win_w, win_h) while preserving aspect
+    // ratio, cropping the overflow (centred).
+    //
+    // This is deliberately fixed: no zoom, no pan, no drift. Motion on screen
+    // comes only from the overlay effects painted on top (clouds / rain /
+    // snow / dust); the artwork itself never moves. The old zoom/pan parameters
+    // were removed rather than left at their neutral values so that "move the
+    // background" cannot come back by editing one call site.
+    D2D1_RECT_F cover_rect(float win_w, float win_h) const;
 
 private:
     struct Frame {

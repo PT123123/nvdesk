@@ -258,6 +258,12 @@ void DCompTree::layout_visuals() {
     // next lyric line, current lyric line, generic text slots, clock.
     root_->RemoveAllVisuals();
     if (video_visual_) root_->AddVisual(video_visual_.Get(), FALSE, nullptr);
+    // Per-display video slots sit above the whole-desktop video and below the
+    // media surface, so a still image on another monitor can never be covered
+    // by a slot that no longer exists.
+    for (auto& layer : slot_layers_) {
+        if (layer.visual) root_->AddVisual(layer.visual.Get(), FALSE, nullptr);
+    }
     if (media_visual_) root_->AddVisual(media_visual_.Get(), FALSE, nullptr);
     for (auto& box : box_layers_) {
         if (box.valid()) root_->AddVisual(box.visual.Get(), FALSE, nullptr);
@@ -339,6 +345,90 @@ bool DCompTree::ensure_video_swapchain() {
     swapchain_height_ = height_;
     commit();
     return true;
+}
+
+// --- per-display video slots -----------------------------------------------
+// One composition swapchain per display that plays a video. Kept separate from
+// the whole-desktop video path so that path stays exactly as measured.
+
+bool DCompTree::ensure_slot_layer(size_t index, UINT width, UINT height) {
+    if (width == 0 || height == 0) return false;
+    if (!dxgi_factory_ || !device_ || !dcomp_) return false;
+    while (slot_layers_.size() <= index) {
+        SlotVideoLayer layer;
+        dcomp_->CreateVisual(layer.visual.GetAddressOf());
+        slot_layers_.push_back(std::move(layer));
+    }
+    SlotVideoLayer& layer = slot_layers_[index];
+    if (layer.swapchain && layer.width == int(width) && layer.height == int(height)) return true;
+    if (layer.swapchain) {
+        layer.visual->SetContent(nullptr);
+        layer.swapchain.Reset();
+    }
+
+    DXGI_SWAP_CHAIN_DESC1 scd{};
+    scd.Width = width;
+    scd.Height = height;
+    scd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    scd.SampleDesc.Count = 1;
+    scd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    scd.BufferCount = 2;
+    scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+    scd.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
+    if (FAILED(dxgi_factory_->CreateSwapChainForComposition(
+            device_.Get(), &scd, nullptr, layer.swapchain.GetAddressOf()))) {
+        NV_LOG_ERR(L"slot layer %zu swapchain failed", index);
+        return false;
+    }
+    ComPtr<IDXGISwapChain2> sc2;
+    if (SUCCEEDED(layer.swapchain.As(&sc2))) sc2->SetMaximumFrameLatency(1);
+    layer.visual->SetContent(layer.swapchain.Get());
+    layer.width = int(width);
+    layer.height = int(height);
+    layout_visuals();
+    commit();
+    return true;
+}
+
+ID3D11Texture2D* DCompTree::slot_layer_back_buffer(size_t index) {
+    if (index >= slot_layers_.size()) return nullptr;
+    SlotVideoLayer& layer = slot_layers_[index];
+    if (!layer.swapchain) return nullptr;
+    // The swapchain owns its buffers, so releasing this reference is safe.
+    ComPtr<ID3D11Texture2D> buffer;
+    if (FAILED(layer.swapchain->GetBuffer(0, IID_PPV_ARGS(buffer.GetAddressOf())))) {
+        return nullptr;
+    }
+    return buffer.Detach();
+}
+
+void DCompTree::present_slot_layer(size_t index, int sync_interval) {
+    if (index >= slot_layers_.size()) return;
+    SlotVideoLayer& layer = slot_layers_[index];
+    if (!layer.swapchain) return;
+    layer.swapchain->Present(sync_interval, 0);
+}
+
+void DCompTree::release_slot_layer(size_t index) {
+    if (index >= slot_layers_.size()) return;
+    SlotVideoLayer& layer = slot_layers_[index];
+    if (layer.visual) layer.visual->SetContent(nullptr);
+    layer.swapchain.Reset();
+    layer.width = 0;
+    layer.height = 0;
+    commit();
+}
+
+void DCompTree::release_all_slot_layers() {
+    for (size_t index = 0; index < slot_layers_.size(); ++index) release_slot_layer(index);
+}
+
+void DCompTree::set_slot_layer_offset(size_t index, float x, float y) {
+    if (index >= slot_layers_.size()) return;
+    SlotVideoLayer& layer = slot_layers_[index];
+    if (!layer.visual) return;
+    layer.visual->SetOffsetX(x);
+    layer.visual->SetOffsetY(y);
 }
 
 void DCompTree::show_media_surface(bool show) {

@@ -60,6 +60,23 @@ pub trait WallpaperBackend: Send + Sync {
         }
         self.set_wallpaper(path)
     }
+
+    /// Pair every stable display id with the 1-based monitor index the engine's
+    /// `EnumDisplayMonitors` enumeration assigns it.
+    ///
+    /// Per-display engine slots are addressed by that index while the daemon
+    /// keys its per-display state by the stable id, so this is the translation
+    /// between the two numberings. The default trusts the backend's own
+    /// enumeration order, which on Windows (`IDesktopWallpaper`) matches
+    /// `EnumDisplayMonitors`; a backend that can do better overrides it.
+    fn monitor_slots(&self) -> Result<Vec<(String, u32)>> {
+        Ok(self
+            .monitor_ids()?
+            .into_iter()
+            .enumerate()
+            .map(|(index, key)| (key, index as u32 + 1))
+            .collect())
+    }
 }
 
 #[cfg(windows)]
@@ -144,4 +161,56 @@ pub fn monitor_identities_for(backend: &dyn WallpaperBackend) -> Vec<(String, St
         })
         .collect::<Vec<_>>();
     crate::state::reorder_display_pairs(pairs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The default backend cannot query rectangles, so the daemon pairs its
+    /// stable ids with the engine's 1-based monitor numbering positionally.
+    struct FakeBackend {
+        keys: Vec<String>,
+    }
+
+    impl WallpaperBackend for FakeBackend {
+        fn set_wallpaper(&self, _path: &Path) -> Result<()> {
+            Ok(())
+        }
+
+        fn monitor_count(&self) -> Result<usize> {
+            Ok(self.keys.len())
+        }
+
+        fn monitor_names(&self) -> Result<Vec<String>> {
+            Ok((0..self.keys.len())
+                .map(|index| format!("屏幕 {}", index + 1))
+                .collect())
+        }
+
+        fn monitor_ids(&self) -> Result<Vec<String>> {
+            Ok(self.keys.clone())
+        }
+    }
+
+    #[test]
+    fn monitor_slots_pair_ids_with_the_engine_numbering() {
+        let backend = FakeBackend {
+            keys: vec![r"\?DISPLAY#a".to_string(), r"\?DISPLAY#b".to_string()],
+        };
+        assert_eq!(
+            backend.monitor_slots().unwrap(),
+            vec![
+                (r"\?DISPLAY#a".to_string(), 1),
+                (r"\?DISPLAY#b".to_string(), 2)
+            ],
+            "indices are 1-based and follow the backend's enumeration order"
+        );
+    }
+
+    #[test]
+    fn a_backend_without_displays_reports_none() {
+        let backend = FakeBackend { keys: Vec::new() };
+        assert!(backend.monitor_slots().unwrap().is_empty());
+    }
 }

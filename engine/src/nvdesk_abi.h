@@ -1,4 +1,4 @@
-// nvdesk ABI v7 — the single source of truth for the engine's named-pipe protocol.
+// nvdesk ABI v12 — the single source of truth for the engine's named-pipe protocol.
 // Mirrored byte-for-byte by crates/nvdesk-bridge/src/abi.rs (asserted at compile time).
 //
 // Rules (see docs/adr/0001-architecture.md):
@@ -11,7 +11,7 @@
 
 #include <cstdint>
 
-#define NVDESK_ABI_VERSION 11
+#define NVDESK_ABI_VERSION 12
 
 typedef enum NvCmdType {
     NV_SET_MEDIA = 1,     // path = media file (utf-16). Empty path = hide/detach content,
@@ -65,6 +65,15 @@ typedef enum NvCmdType {
                           // 13 commit used MB, 14 commit limit MB, 15 uptime s
     NV_PROCTOP_CORES = 21, // per-core CPU load: a[0] = first core index,
                            // a[1] = core count, path words = percent (0..100)
+    // Per-display media slot: one physical monitor gets its own wallpaper.
+    //   monitor = 1-based display index in EnumDisplayMonitors order (the same
+    //             numbering the widget anchors use). 0 with an empty path clears
+    //             every slot and returns to the whole-desktop single source.
+    //   path    = media file (utf-16). Empty = clear just this slot.
+    //   flags   = NV_SET_MEDIA_FLAGS_CLOUDS applies per slot; DEMO/OVERLAY are
+    //             whole-window modes and ignored here.
+    //   a[0] = loop, a[1] = muted, a[2] = volume permille, a[3] = drift speed.
+    NV_SET_MEDIA_SLOT = 22,
 } NvCmdType;
 
 typedef enum NvWidgetKind {
@@ -126,6 +135,19 @@ typedef enum NvTopology {
 // the widget layers (clock / lyrics / text slots) keep painting on top of
 // whatever the shell draws (image mode owns the wallpaper in that case).
 #define NV_SET_MEDIA_FLAGS_OVERLAY 0x02
+// Still-image wallpaper: draw the procedural cloud layer over the (static)
+// picture. a[3] carries the drift speed in permille (1000 = 1.0x).
+#define NV_SET_MEDIA_FLAGS_CLOUDS 0x04
+
+// Overlay effect ids. NV_SET_MEDIA_SLOT carries one in `rgba` (a[3] still holds
+// the speed); NV_SET_MEDIA keeps using the CLOUDS flag as an alias for
+// NV_EFFECT_CLOUDS. Every effect paints ON TOP of the artwork — nothing zooms,
+// pans or otherwise moves the picture itself.
+#define NV_EFFECT_NONE   0
+#define NV_EFFECT_CLOUDS 1   // slow drifting cloud field
+#define NV_EFFECT_RAIN   2   // falling streaks
+#define NV_EFFECT_SNOW   3   // drifting flakes
+#define NV_EFFECT_DUST   4   // soft out-of-focus motes
 
 typedef struct NvCmd {
     uint32_t ver;
@@ -156,6 +178,9 @@ typedef struct NvStats {
     uint32_t paused;       // NV_PAUSE_* bitmask
     uint32_t priv_mb;      // private bytes / 1MB
     uint32_t cpu_permille; // cpu % * 10 over the last second
-    uint32_t media_kind;   // NvMediaKind
+    uint32_t media_kind;   // NvMediaKind of the whole-desktop slot (NV_SET_MEDIA)
     wchar_t  decoder[64];  // "mf" / "wic" / "demo"
-} NvStats;                 // 192 bytes (8-byte aligned via the u64)
+    uint32_t slots_active; // per-display slots currently holding a wallpaper
+                           // (lives in what used to be the tail padding, so the
+                           // struct size is unchanged)
+} NvStats;                 // 176 bytes (8-byte aligned via the u64)

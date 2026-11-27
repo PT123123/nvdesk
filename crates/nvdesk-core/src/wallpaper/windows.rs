@@ -128,6 +128,45 @@ impl WindowsWallpaperBackend {
         Ok(monitors)
     }
 
+    /// Every real display as `(stable id, virtual-screen rect)`, in the order
+    /// `IDesktopWallpaper` enumerates them.
+    fn monitor_rects(&self) -> Result<Vec<(Vec<u16>, RECT)>> {
+        let desktop = self.desktop_wallpaper()?;
+        let vtbl = Self::vtbl(desktop);
+
+        let mut count: u32 = 0;
+        let hr = unsafe { (vtbl.get_monitor_device_path_count)(desktop, &mut count) };
+        if hr < 0 {
+            unsafe { (vtbl.release)(desktop) };
+            bail!("IDesktopWallpaper::GetMonitorDevicePathCount failed with 0x{hr:08X}");
+        }
+
+        let mut monitors: Vec<(Vec<u16>, RECT)> = Vec::new();
+        for index in 0..count {
+            let mut monitor_id: PWSTR = ptr::null_mut();
+            let hr = unsafe { (vtbl.get_monitor_device_path_at)(desktop, index, &mut monitor_id) };
+            if hr < 0 || monitor_id.is_null() {
+                continue;
+            }
+            let wide = unsafe { take_wide_string(monitor_id) };
+            let mut rect = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            let hr = unsafe { (vtbl.get_monitor_rect)(desktop, wide.as_ptr(), &mut rect) };
+            if hr < 0 || rect.right <= rect.left || rect.bottom <= rect.top {
+                warn!(index, "skipping display entry without a valid display rect");
+                continue;
+            }
+            monitors.push((wide, rect));
+        }
+
+        unsafe { (vtbl.release)(desktop) };
+        Ok(monitors)
+    }
+
     /// The wallpaper each display currently shows, with that display's
     /// rectangle on the virtual desktop.
     fn query_desktop_wallpapers(&self) -> Result<Vec<DesktopWallpaper>> {
@@ -184,6 +223,42 @@ impl WindowsWallpaperBackend {
         unsafe { (vtbl.release)(desktop) };
         Ok(wallpapers)
     }
+}
+
+/// Monitor rectangles in `EnumDisplayMonitors` order — the numbering the
+/// engine (and therefore every per-display slot) uses.
+fn enum_display_rects() -> Vec<RECT> {
+    use windows_sys::Win32::Foundation::LPARAM;
+    use windows_sys::Win32::Graphics::Gdi::{
+        EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
+    };
+
+    let mut rects: Vec<RECT> = Vec::new();
+    unsafe extern "system" fn callback(
+        hmon: HMONITOR,
+        _hdc: HDC,
+        _rc: *mut RECT,
+        lp: LPARAM,
+    ) -> i32 {
+        let out = &mut *(lp as *mut Vec<RECT>);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(hmon, &mut info) != 0 {
+            out.push(info.rcMonitor);
+        }
+        1
+    }
+    unsafe {
+        EnumDisplayMonitors(
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            Some(callback),
+            &mut rects as *mut _ as LPARAM,
+        );
+    }
+    rects
 }
 
 /// Copies a COM-allocated wide string into a Rust buffer and releases the
@@ -284,6 +359,39 @@ impl WallpaperBackend for WindowsWallpaperBackend {
             .iter()
             .map(|id| wide_to_string(id).unwrap_or_default())
             .collect())
+    }
+
+    /// Pair each stable id with the engine's 1-based `EnumDisplayMonitors`
+    /// index, matched by virtual-screen rectangle.
+    ///
+    /// Positional pairing assumes `IDesktopWallpaper` enumerates in exactly
+    /// the order the engine numbers displays; the rect match keeps a wallpaper
+    /// from landing on the wrong screen when that assumption breaks. Mirrored
+    /// displays share a rect, so each match consumes its candidate.
+    fn monitor_slots(&self) -> Result<Vec<(String, u32)>> {
+        let candidates = enum_display_rects();
+        // Mirrored displays share a rectangle, so a match consumes its
+        // candidate instead of being searched again for the next display.
+        let mut consumed = vec![false; candidates.len()];
+        let mut out = Vec::new();
+        for (position, (id, rect)) in self.monitor_rects()?.into_iter().enumerate() {
+            let found = candidates.iter().enumerate().position(|(slot, candidate)| {
+                !consumed[slot]
+                    && candidate.left == rect.left
+                    && candidate.top == rect.top
+                    && candidate.right == rect.right
+                    && candidate.bottom == rect.bottom
+            });
+            let index = match found {
+                Some(slot) => {
+                    consumed[slot] = true;
+                    slot as u32 + 1
+                }
+                None => position as u32 + 1,
+            };
+            out.push((wide_to_string(&id).unwrap_or_default(), index));
+        }
+        Ok(out)
     }
 
     fn set_wallpaper_for_monitor(&self, path: &Path, monitor_index: usize) -> Result<()> {
@@ -638,6 +746,49 @@ mod tests {
             .expect("monitor enumeration should succeed");
         assert!(count >= 1, "expected at least one connected monitor");
         eprintln!("nvdesk: connected monitors = {count}");
+    }
+
+    /// The slot numbering must cover every attached display exactly once.
+    ///
+    /// This machine is a live counter-example for positional pairing:
+    /// `EnumDisplayMonitors` reports [DISPLAY1, main, DISPLAY3] while
+    /// `IDesktopWallpaper` reports [DISPLAY1, DISPLAY3, main], so the rect
+    /// match in [`WindowsWallpaperBackend::monitor_slots`] is load-bearing.
+    #[test]
+    fn monitor_slots_cover_every_display_once() {
+        // Both enumerations must run in the same DPI context, exactly as they
+        // do in the daemon: a DPI-unaware process sees virtualised rectangles
+        // and the rect match would be comparing two different worlds.
+        unsafe {
+            use windows_sys::Win32::UI::HiDpi::{
+                SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+            };
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        }
+        let backend = WindowsWallpaperBackend::new();
+        let ids = backend.monitor_ids().expect("monitor ids");
+        let slots = backend.monitor_slots().expect("monitor slots");
+        assert_eq!(
+            slots.len(),
+            ids.len(),
+            "one slot per enumerated display, in the same order"
+        );
+        for (index, ((key, number), id)) in slots.iter().zip(ids.iter()).enumerate() {
+            assert_eq!(key, id);
+            assert!(
+                *number as usize <= slots.len() && *number >= 1,
+                "display {index} got index {number}, outside 1..={}",
+                slots.len()
+            );
+        }
+        let mut numbers: Vec<u32> = slots.iter().map(|(_, number)| *number).collect();
+        numbers.sort_unstable();
+        numbers.dedup();
+        assert_eq!(
+            numbers.len(),
+            slots.len(),
+            "each display needs its own index: {numbers:?}"
+        );
     }
 
     /// Opening the picker calls `monitor_names()` on the main loop before the

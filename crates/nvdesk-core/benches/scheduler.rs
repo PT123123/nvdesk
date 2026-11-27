@@ -17,9 +17,7 @@ fn bench_scheduler_new(c: &mut Criterion) {
         .expect("tokio runtime");
     c.bench_function("scheduler/new", |b| {
         b.iter(|| {
-            let _ = rt.block_on(async {
-                Scheduler::new(Duration::from_secs(300), Duration::from_secs(3600))
-            });
+            let _ = rt.block_on(async { Scheduler::new(Duration::from_secs(3600)) });
         });
     });
 }
