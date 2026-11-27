@@ -25,6 +25,7 @@ fn main() {
         },
     ];
     let options = OrganizerOptions {
+        scale: 1.0,
         fill_alpha: 52,
         ignored: Vec::new(),
         overrides: Vec::new(),

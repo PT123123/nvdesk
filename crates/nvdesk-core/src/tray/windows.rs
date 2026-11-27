@@ -626,11 +626,17 @@ unsafe extern "system" fn wnd_proc(
         WM_DESKTOP_MENU => {
             // The desktop right-click menu: a richer menu than the tray one,
             // with the widget switches the user expects on the desktop.
+            // One menu at a time: stale WM_DESKTOP_MENU messages (or a second
+            // right-click while the first menu is still up) are dropped.
+            if DESKTOP_MENU_OPEN.swap(true, Ordering::AcqRel) {
+                return 0;
+            }
             if let Some(data) = get_window_data(hwnd) {
                 let x = (lparam as u32 & 0xFFFF) as i32;
                 let y = ((lparam as u32 >> 16) & 0xFFFF) as i32;
                 show_desktop_menu(hwnd, data, POINT { x, y });
             }
+            DESKTOP_MENU_OPEN.store(false, Ordering::Release);
             return 0;
         }
         WM_NCDESTROY => {
@@ -710,6 +716,13 @@ static TRAY_HWND: OnceLock<usize> = OnceLock::new();
 /// flips this switch when the video renderer starts/stops; the low-level
 /// mouse hook only intercepts while it is set.
 static DESKTOP_MENU_ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// True while the tray thread is inside the modal `TrackPopupMenu` of the
+/// desktop menu. The poller uses this to avoid queueing a SECOND menu when
+/// the user right-clicks again before closing the first one (the old code
+/// only looked at the button state, so menus queued up and popped one after
+/// another — "关不掉/反复弹").
+static DESKTOP_MENU_OPEN: AtomicBool = AtomicBool::new(false);
 
 pub fn set_desktop_menu_enabled(enabled: bool) {
     DESKTOP_MENU_ENABLED.store(enabled, Ordering::Relaxed);
@@ -852,12 +865,25 @@ fn spawn_desktop_menu_poller() {
                 if !hit_is_desktop_surface(pt) {
                     continue;
                 }
-                // Wait for the button release.
-                loop {
-                    std::thread::sleep(std::time::Duration::from_millis(20));
-                    if GetAsyncKeyState(VK_RBUTTON) as u16 & 0x8000 == 0 {
-                        break;
+                // A menu from the previous click is still up: drop this click
+                // instead of queueing a second WM_DESKTOP_MENU behind it.
+                if DESKTOP_MENU_OPEN.load(Ordering::Acquire) {
+                    while GetAsyncKeyState(VK_RBUTTON) as u16 & 0x8000 != 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
                     }
+                    continue;
+                }
+                // Wait for the button release, then re-read the cursor: the
+                // menu belongs at the RELEASE point, not where the press
+                // started (old code kept the stale press coordinates).
+                while GetAsyncKeyState(VK_RBUTTON) as u16 & 0x8000 != 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                if GetCursorPos(&mut pt) == 0 || DESKTOP_MENU_OPEN.load(Ordering::Acquire) {
+                    continue;
+                }
+                if !hit_is_desktop_surface(pt) {
+                    continue;
                 }
                 // Deterministic handover: wait for Explorer's menu to actually
                 // appear, then close it synchronously and VERIFY it is gone.
@@ -899,15 +925,38 @@ fn spawn_desktop_menu_poller() {
                 }
                 // Open the nvdesk desktop menu at the click position.
                 take_over_desktop_menu_at(pt.x, pt.y);
-                // Belt-and-braces: if Explorer still managed to pop a menu
-                // after ours (a delayed WM_CONTEXTMENU), close it now so only
-                // the nvdesk menu remains on screen.
-                close_foreign_desktop_menus();
-                // debounce so one right-click cannot queue multiple menus
+                // The old "close once right after PostMessage" missed Explorer's
+                // late WM_CONTEXTMENU: our menu was already up, nobody closed
+                // the native one, and the two alternated on screen. Sweep for
+                // a bounded window AFTER ours is posted. Only foreign-PID
+                // menus are touched, so our own TrackPopupMenu stays alive.
+                thread::Builder::new()
+                    .name("nvdesk-desktop-menu-sweep".into())
+                    .spawn(|| {
+                        let until = Instant::now() + Duration::from_millis(900);
+                        let mut ours_opened = false;
+                        while Instant::now() < until {
+                            if DESKTOP_MENU_OPEN.load(Ordering::Acquire) {
+                                ours_opened = true;
+                            } else if ours_opened {
+                                break; // user dismissed our menu; stop sweeping
+                            }
+                            close_foreign_desktop_menus();
+                            std::thread::sleep(Duration::from_millis(60));
+                        }
+                    })
+                    .ok();
+                // Debounce on BOTH the button and the menu: until now a fast
+                // second right-click queued a menu that popped up as soon as
+                // the first one closed.
                 while GetAsyncKeyState(VK_RBUTTON) as u16 & 0x8000 != 0 {
                     std::thread::sleep(std::time::Duration::from_millis(30));
                 }
-                std::thread::sleep(std::time::Duration::from_millis(150));
+                let menu_guard = Instant::now() + Duration::from_secs(60);
+                while DESKTOP_MENU_OPEN.load(Ordering::Acquire) && Instant::now() < menu_guard {
+                    std::thread::sleep(std::time::Duration::from_millis(30));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(80));
             }
         })
         .expect("spawn desktop menu poller");

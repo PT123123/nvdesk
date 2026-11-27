@@ -16,20 +16,23 @@ use std::sync::Arc;
 use std::time::Duration;
 use tracing::{debug, info, warn};
 
+use dirs as nvdesk_core_dirs;
 use nvdesk_core::cache::CacheManager;
-use nvdesk_core::config::{load_from_path_with_warnings, ConfigWarning, RendererMode, ShaderConfig};
+use nvdesk_core::config::{
+    load_from_path_with_warnings, ConfigWarning, RendererMode, ShaderConfig,
+};
 use nvdesk_core::errors::Result;
 use nvdesk_core::installer::{SquirrelEvent, StartupRegistrationStatus};
 use nvdesk_core::renderer::{RendererEvent, ShaderRenderer};
 use nvdesk_core::rotation::RotationManager;
 use nvdesk_core::scheduler::{Scheduler, SchedulerEvent};
+use nvdesk_core::slots::SlotStore;
 use nvdesk_core::sources::{
     build_sources, ImageCandidate, ImageSource, Origin, RemoteCacheIndex, SourceKind,
 };
 use nvdesk_core::state::{PersistedState, StateStore};
 use nvdesk_core::tray::{format_config_duration, SessionStats, TrayEvent};
 use nvdesk_core::updater::{RestartContext, UpdateTrigger, UpdaterEvent, UpdaterStatus};
-use dirs as nvdesk_core_dirs;
 
 // The Windows-only sampler/formatter modules live in the `nvdesk` library
 // crate so the criterion benches can exercise the real code paths.
@@ -90,6 +93,11 @@ struct VideoRenderer {
     /// update them through `&self`.
     muted: std::sync::atomic::AtomicBool,
     volume: std::sync::atomic::AtomicU32,
+    /// Overlay effect id (NV_EFFECT_*) + drift speed (permille) for the still
+    /// wallpaper. The playlist swaps the media file without a config reload,
+    /// so the effect state has to travel with the renderer.
+    effect: std::sync::atomic::AtomicU32,
+    effect_speed: std::sync::atomic::AtomicU32,
     lyrics_options: std::sync::Arc<std::sync::Mutex<nvdesk_bridge::lyrics::LyricsOptions>>,
     lyrics_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     weather_state: std::sync::Arc<std::sync::Mutex<WeatherState>>,
@@ -120,7 +128,11 @@ fn wait_for_first_frame(
 ) -> bool {
     let deadline = std::time::Instant::now() + timeout;
     loop {
-        if let Ok(stats) = engine.lock().expect("nvdesk engine lock poisoned").query_stats() {
+        if let Ok(stats) = engine
+            .lock()
+            .expect("nvdesk engine lock poisoned")
+            .query_stats()
+        {
             if stats.frames > 0 {
                 return true;
             }
@@ -140,25 +152,56 @@ impl VideoRenderer {
         overlay: bool,
     ) -> Result<()> {
         use nvdesk_bridge::abi::{
-            NvCmd, NV_SET_MEDIA, NV_SET_MEDIA_FLAGS_OVERLAY, NV_WIDGET_CLOCK, NV_WIDGET_LYRICS,
+            NvCmd, NV_SET_MEDIA, NV_SET_MEDIA_FLAGS_CLOUDS, NV_SET_MEDIA_FLAGS_OVERLAY,
+            NV_WIDGET_CLOCK, NV_WIDGET_LYRICS,
         };
         let mut engine = engine.lock().expect("nvdesk engine lock poisoned");
         engine.ensure_running()?;
-        engine.send(&widget_upsert(NV_WIDGET_CLOCK, config.clock.enabled, config.clock.align.to_nv(), config.clock.font_scale, config.clock.monitor), false)?;
-        engine.send(&widget_upsert(NV_WIDGET_LYRICS, config.lyrics.enabled, config.lyrics.align.to_nv(), config.lyrics.font_scale, config.lyrics.monitor), false)?;
+        engine.send(
+            &widget_upsert(
+                NV_WIDGET_CLOCK,
+                config.clock.enabled,
+                config.clock.align.to_nv(),
+                config.clock.font_scale,
+                config.clock.monitor,
+            ),
+            false,
+        )?;
+        engine.send(
+            &widget_upsert(
+                NV_WIDGET_LYRICS,
+                config.lyrics.enabled,
+                config.lyrics.align.to_nv(),
+                config.lyrics.font_scale,
+                config.lyrics.monitor,
+            ),
+            false,
+        )?;
         let mut cmd = NvCmd::new(NV_SET_MEDIA).with_path(config.video.path.to_string_lossy());
         cmd.a[1] = config.video.muted as i32;
         cmd.a[2] = config.video.volume as i32;
+        // The still wallpaper keeps the picture static and drifts the cloud
+        // layer over it (flags bit2); a[3] carries the drift speed.
+        if config.video.effect == nvdesk_core::config::VideoEffect::Clouds {
+            cmd.flags |= NV_SET_MEDIA_FLAGS_CLOUDS;
+            cmd.a[3] = config.video.effect_speed as i32;
+        }
         if overlay {
             // Overlay session: no media at all. The engine stays mounted and
             // paints ONLY its widget layers, on top of the wallpaper the
             // shell renderer owns (image/shader mode).
             cmd.path = [0u16; 2048];
-            cmd.flags = NV_SET_MEDIA_FLAGS_OVERLAY;
+            cmd.flags |= NV_SET_MEDIA_FLAGS_OVERLAY;
+        } else if config.video.sources.is_empty() {
+            // Still-wallpaper media mode: each display rotates its own slot,
+            // so there is no single whole-desktop source to set here. Clear
+            // every slot; the rotation loop fills them right after start.
+            cmd = NvCmd::new(nvdesk_bridge::abi::NV_SET_MEDIA_SLOT);
+            cmd.monitor = 0;
         } else if config.video.path.as_os_str().is_empty() {
             // Empty path + DEMO flag = the configured "demo gradient" mode
             // (README semantics); empty path WITHOUT the flag means detach.
-            cmd.flags = nvdesk_bridge::abi::NV_SET_MEDIA_FLAGS_DEMO;
+            cmd.flags |= nvdesk_bridge::abi::NV_SET_MEDIA_FLAGS_DEMO;
         }
         engine.send(&cmd, false)?;
         Ok(())
@@ -220,7 +263,11 @@ impl VideoRenderer {
 
         let weather_state = Arc::new(Mutex::new(WeatherState::from_config(config)));
         let weather_cancel = Arc::new(AtomicBool::new(false));
-        spawn_weather_service(engine.clone(), weather_state.clone(), weather_cancel.clone());
+        spawn_weather_service(
+            engine.clone(),
+            weather_state.clone(),
+            weather_cancel.clone(),
+        );
 
         let stocks_state = Arc::new(Mutex::new(StocksState::from_config(config)));
         let stocks_cancel = Arc::new(AtomicBool::new(false));
@@ -249,11 +296,34 @@ impl VideoRenderer {
         // Bind the Result first: `match engine.lock()...query_stats()` would
         // hold the guard through the whole match body, and the arm below
         // re-locks the same mutex inside wait_for_first_frame (deadlock).
-        let startup_stats = engine.lock().expect("nvdesk engine lock poisoned").query_stats();
+        // The engine has just been spawned and mounts asynchronously: the very
+        // first stats query usually still reports topology NONE, which used to
+        // skip the whole icon-hide path for the session. Poll briefly for the
+        // layered topology instead of sampling it once.
+        let mut startup_stats = engine
+            .lock()
+            .expect("nvdesk engine lock poisoned")
+            .query_stats();
+        if !overlay {
+            // Measured boot-to-mount here: ~2 s, sometimes more; 6 s of polling
+            // costs nothing because this runs once per session.
+            for _ in 0..40 {
+                let layered = matches!(
+                    &startup_stats,
+                    Ok(stats) if stats.topology == nvdesk_bridge::abi::NV_TOPOLOGY_LAYERED
+                );
+                if layered {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                startup_stats = engine
+                    .lock()
+                    .expect("nvdesk engine lock poisoned")
+                    .query_stats();
+            }
+        }
         match startup_stats {
-            Ok(stats)
-                if stats.topology == nvdesk_bridge::abi::NV_TOPOLOGY_LAYERED && !overlay =>
-            {
+            Ok(stats) if stats.topology == nvdesk_bridge::abi::NV_TOPOLOGY_LAYERED && !overlay => {
                 raised_run.store(true, std::sync::atomic::Ordering::Relaxed);
                 let was_visible = nvdesk_bridge::icons::icons_visible();
                 icons_prev_visible.store(was_visible, std::sync::atomic::Ordering::Relaxed);
@@ -272,10 +342,16 @@ impl VideoRenderer {
             Ok(stats) if overlay => {
                 // Overlay: the band is transparent, so the shell's wallpaper
                 // and the desktop icons stay exactly where they are.
-                info!(topology = stats.topology, "overlay session started (widgets only)");
+                info!(
+                    topology = stats.topology,
+                    "overlay session started (widgets only)"
+                );
             }
             Ok(stats) => {
-                info!(topology = stats.topology, "raised-desktop icon hide skipped (not layered)");
+                info!(
+                    topology = stats.topology,
+                    "raised-desktop icon hide skipped (not layered)"
+                );
             }
             Err(error) => {
                 warn!(error = %error, "stats query failed; raised-desktop icon hide skipped");
@@ -288,7 +364,11 @@ impl VideoRenderer {
         // sysmon/note text slots only.
         let services_state = Arc::new(Mutex::new(ServicesState::from_config(config)));
         let widget_cancel = Arc::new(AtomicBool::new(false));
-        spawn_widget_services(engine.clone(), services_state.clone(), widget_cancel.clone());
+        spawn_widget_services(
+            engine.clone(),
+            services_state.clone(),
+            widget_cancel.clone(),
+        );
 
         if overlay {
             info!("overlay session started (engine hooked, widgets only)");
@@ -300,6 +380,8 @@ impl VideoRenderer {
             overlay,
             muted: std::sync::atomic::AtomicBool::new(config.video.muted),
             volume: std::sync::atomic::AtomicU32::new(config.video.volume),
+            effect: std::sync::atomic::AtomicU32::new(effect_id(config.video.effect)),
+            effect_speed: std::sync::atomic::AtomicU32::new(config.video.effect_speed),
             lyrics_options,
             lyrics_cancel,
             weather_state,
@@ -321,6 +403,14 @@ impl VideoRenderer {
             .store(config.video.muted, std::sync::atomic::Ordering::Relaxed);
         self.volume
             .store(config.video.volume, std::sync::atomic::Ordering::Relaxed);
+        self.effect.store(
+            effect_id(config.video.effect),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        self.effect_speed.store(
+            config.video.effect_speed,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         {
             let mut options = self.lyrics_options.lock().expect("lyrics options lock");
             options.enabled = config.lyrics.enabled;
@@ -328,7 +418,8 @@ impl VideoRenderer {
         }
         *self.weather_state.lock().expect("weather state lock") = WeatherState::from_config(config);
         *self.stocks_state.lock().expect("stocks state lock") = StocksState::from_config(config);
-        *self.services_state.lock().expect("services state lock") = ServicesState::from_config(config);
+        *self.services_state.lock().expect("services state lock") =
+            ServicesState::from_config(config);
         Ok(())
     }
 
@@ -351,7 +442,10 @@ impl VideoRenderer {
             .store(true, std::sync::atomic::Ordering::Relaxed);
         self.input_monitor_shutdown
             .store(true, std::sync::atomic::Ordering::Relaxed);
-        if self.raised_run.swap(false, std::sync::atomic::Ordering::Relaxed) {
+        if self
+            .raised_run
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
             // The wallpaper covered the icons this whole session — bring them
             // back regardless of who hid them (us or a killed predecessor).
             if let Err(error) = nvdesk_bridge::icons::set_icons_visible(true) {
@@ -418,12 +512,15 @@ fn run_weather_service(
     state: std::sync::Arc<std::sync::Mutex<WeatherState>>,
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) {
-    use nvdesk_core::weather::{format_weather, WeatherFetcher};
     use nvdesk_bridge::abi::{NvCmd, NV_TEXT_FEED};
+    use nvdesk_core::weather::{format_weather, WeatherFetcher};
     use std::sync::atomic::Ordering;
     use std::time::Instant;
 
-    let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
         Ok(rt) => rt,
         Err(error) => {
             warn!(%error, "weather thread: tokio runtime failed");
@@ -604,12 +701,15 @@ fn run_stocks_service(
     state: std::sync::Arc<std::sync::Mutex<StocksState>>,
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) {
-    use nvdesk_core::stocks::{format_quotes, parse_symbols, QuoteFetcher};
     use nvdesk_bridge::abi::{NvCmd, NV_TEXT_FEED, NV_WIDGET_STOCKS};
+    use nvdesk_core::stocks::{format_quotes, parse_symbols, QuoteFetcher};
     use std::sync::atomic::Ordering;
     use std::time::Instant;
 
-    let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
         Ok(rt) => rt,
         Err(error) => {
             warn!(%error, "stocks thread: tokio runtime failed");
@@ -828,7 +928,12 @@ fn run_widget_services(
         if !cfg.sysmon.enabled {
             if last_sysmon_payload.take().is_some() {
                 if let Ok(mut e) = engine.lock() {
-                    let feed = NvCmd::new(NV_TEXT_FEED).with_a([nvdesk_bridge::abi::NV_WIDGET_SYSMON, 0, 0, 0]);
+                    let feed = NvCmd::new(NV_TEXT_FEED).with_a([
+                        nvdesk_bridge::abi::NV_WIDGET_SYSMON,
+                        0,
+                        0,
+                        0,
+                    ]);
                     let _ = e.send(&feed, false);
                 }
             }
@@ -872,7 +977,12 @@ fn run_widget_services(
 
         // --- sticky note (slot NV_WIDGET_NOTE): static, re-assert every 15s
         if tick % 15 == 0 || last_note_text.is_none() {
-            let upsert = (cfg.note.enabled, cfg.note.align, cfg.note.font_scale, cfg.note.monitor);
+            let upsert = (
+                cfg.note.enabled,
+                cfg.note.align,
+                cfg.note.font_scale,
+                cfg.note.monitor,
+            );
             if last_note_upsert.as_ref() != Some(&upsert) || tick % 15 == 0 {
                 if let Ok(mut e) = engine.lock() {
                     let _ = e.send(
@@ -888,7 +998,11 @@ fn run_widget_services(
                 }
             }
             last_note_upsert = Some(upsert);
-            let feed_text = if cfg.note.enabled { cfg.note.text.clone() } else { String::new() };
+            let feed_text = if cfg.note.enabled {
+                cfg.note.text.clone()
+            } else {
+                String::new()
+            };
             if last_note_text.as_deref() != Some(feed_text.as_str()) || tick % 15 == 0 {
                 if let Ok(mut e) = engine.lock() {
                     let feed = NvCmd::new(NV_TEXT_FEED)
@@ -905,8 +1019,14 @@ fn run_widget_services(
         // change. Disabled widgets get a single clear feed then go idle.
         use windows_sys::Win32::Foundation::SYSTEMTIME;
         let mut now_st = SYSTEMTIME {
-            wYear: 0, wMonth: 0, wDayOfWeek: 0, wDay: 0,
-            wHour: 0, wMinute: 0, wSecond: 0, wMilliseconds: 0,
+            wYear: 0,
+            wMonth: 0,
+            wDayOfWeek: 0,
+            wDay: 0,
+            wHour: 0,
+            wMinute: 0,
+            wSecond: 0,
+            wMilliseconds: 0,
         };
         unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut now_st) };
 
@@ -921,18 +1041,28 @@ fn run_widget_services(
         let net_elapsed = net_elapsed.max(0.0);
 
         for (kind, wcfg) in &cfg.extra {
-            let rt = extra_runtime.entry(*kind).or_insert_with(ExtraWidgetRuntime::new);
+            let rt = extra_runtime
+                .entry(*kind)
+                .or_insert_with(ExtraWidgetRuntime::new);
             // `new()` starts at u64::MAX so the first tick samples immediately;
             // saturate instead of wrapping (debug builds panic on overflow).
             rt.tick = rt.tick.saturating_add(1);
 
-            let upsert = (wcfg.enabled, wcfg.align.to_nv(), wcfg.font_scale, wcfg.monitor);
+            let upsert = (
+                wcfg.enabled,
+                wcfg.align.to_nv(),
+                wcfg.font_scale,
+                wcfg.monitor,
+            );
             // Re-assert periodically so an engine restart doesn't leave a
             // widget invisible (same pattern as sysmon/note).
             let upsert_due = rt.last_upsert.as_ref() != Some(&upsert) || tick % 30 == 0;
             if upsert_due {
                 if let Ok(mut e) = engine.lock() {
-                    let _ = e.send(&widget_upsert(*kind, wcfg.enabled, upsert.1, upsert.2, upsert.3), false);
+                    let _ = e.send(
+                        &widget_upsert(*kind, wcfg.enabled, upsert.1, upsert.2, upsert.3),
+                        false,
+                    );
                 }
                 rt.last_upsert = Some(upsert);
             }
@@ -968,10 +1098,14 @@ fn run_widget_services(
                     .zip(net_prev)
                     .map(|(curr, prev)| network_line(curr, prev, net_elapsed)),
                 nvdesk_bridge::abi::NV_WIDGET_DISK => disk_lines(&wcfg.value),
-                nvdesk_bridge::abi::NV_WIDGET_UPTIME => {
-                    unsafe { Some(format_uptime(windows_sys::Win32::System::SystemInformation::GetTickCount64())) }
+                nvdesk_bridge::abi::NV_WIDGET_UPTIME => unsafe {
+                    Some(format_uptime(
+                        windows_sys::Win32::System::SystemInformation::GetTickCount64(),
+                    ))
+                },
+                nvdesk_bridge::abi::NV_WIDGET_COUNTDOWN => {
+                    Some(countdown_line(&wcfg.value, &now_st))
                 }
-                nvdesk_bridge::abi::NV_WIDGET_COUNTDOWN => Some(countdown_line(&wcfg.value, &now_st)),
                 nvdesk_bridge::abi::NV_WIDGET_BATTERY => battery_line(),
                 nvdesk_bridge::abi::NV_WIDGET_PROCTOP => {
                     // "auto" (or empty) asks for more rows than any portrait
@@ -994,9 +1128,7 @@ fn run_widget_services(
                                     (&graphs.disk, graphs.levels[3], 0.0),
                                     (&graphs.vram, graphs.levels[4], graphs.vram_mb),
                                 ];
-                                for (idx, (values, level, value)) in
-                                    series.iter().enumerate()
-                                {
+                                for (idx, (values, level, value)) in series.iter().enumerate() {
                                     // An empty series tells the engine to drop
                                     // that row (GPU unsupported), so it never
                                     // shows a stale chart.
@@ -1040,7 +1172,9 @@ fn run_widget_services(
                                         ])
                                         .with_path(&row_path)
                                         .with_rgba(r.disk_kbps.round().clamp(0.0, 4e9) as u32)
-                                        .with_reserved((r.score * 10.0).round().clamp(0.0, 4e8) as u32);
+                                        .with_reserved(
+                                            (r.score * 10.0).round().clamp(0.0, 4e8) as u32
+                                        );
                                     // Unused by this command otherwise: ship the
                                     // per-image thread / handle counts here.
                                     cmd.monitor = r.threads;
@@ -1096,16 +1230,14 @@ fn run_widget_services(
                                     {
                                         let words: Vec<u32> =
                                             chunk.iter().map(|v| u32::from(*v)).collect();
-                                        let cmd = NvCmd::new(
-                                            nvdesk_bridge::abi::NV_PROCTOP_CORES,
-                                        )
-                                        .with_a([
-                                            (chunk_index * 200) as i32,
-                                            chunk.len() as i32,
-                                            0,
-                                            0,
-                                        ])
-                                        .with_words(&words);
+                                        let cmd = NvCmd::new(nvdesk_bridge::abi::NV_PROCTOP_CORES)
+                                            .with_a([
+                                                (chunk_index * 200) as i32,
+                                                chunk.len() as i32,
+                                                0,
+                                                0,
+                                            ])
+                                            .with_words(&words);
                                         let _ = e.send(&cmd, false);
                                     }
                                 }
@@ -1154,24 +1286,35 @@ struct SysmonSampler {
 #[cfg(windows)]
 impl SysmonSampler {
     fn new() -> Self {
-        Self { last_idle: 0, last_kernel: 0 }
+        Self {
+            last_idle: 0,
+            last_kernel: 0,
+        }
     }
 
     fn sample(&mut self) -> Option<String> {
         use windows_sys::Win32::Foundation::FILETIME;
         use windows_sys::Win32::System::Threading::GetSystemTimes;
 
-        let mut idle = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
-        let mut kernel = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
-        let mut user = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let mut idle = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let mut kernel = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let mut user = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
         unsafe {
             if GetSystemTimes(&mut idle, &mut kernel, &mut user) == 0 {
                 return None;
             }
         }
-        let as_u64 = |ft: &FILETIME| -> u64 {
-            (ft.dwHighDateTime as u64) << 32 | ft.dwLowDateTime as u64
-        };
+        let as_u64 =
+            |ft: &FILETIME| -> u64 { (ft.dwHighDateTime as u64) << 32 | ft.dwLowDateTime as u64 };
         let idle = as_u64(&idle);
         let kernel = as_u64(&kernel);
 
@@ -1179,7 +1322,9 @@ impl SysmonSampler {
             let total = kernel - self.last_kernel;
             let busy = total.saturating_sub(idle - self.last_idle);
             if total > 0 {
-                (busy as f32 / total as f32 * 100.0).round().clamp(0.0, 100.0) as u32
+                (busy as f32 / total as f32 * 100.0)
+                    .round()
+                    .clamp(0.0, 100.0) as u32
             } else {
                 0
             }
@@ -1198,7 +1343,10 @@ impl SysmonSampler {
 
     fn memory_line(&self) -> Option<String> {
         use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-        let mut ms = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+        let mut ms = MEMORYSTATUSEX {
+            dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+            ..Default::default()
+        };
         if unsafe { GlobalMemoryStatusEx(&mut ms) } == 0 {
             return None;
         }
@@ -1232,7 +1380,11 @@ struct ExtraWidgetRuntime {
 #[cfg(windows)]
 impl ExtraWidgetRuntime {
     fn new() -> Self {
-        Self { tick: u64::MAX, last_payload: None, last_upsert: None }
+        Self {
+            tick: u64::MAX,
+            last_payload: None,
+            last_upsert: None,
+        }
     }
 }
 
@@ -1260,7 +1412,10 @@ fn join_shutdown_thread(name: &str, handle: std::thread::JoinHandle<()>) {
         let _ = done_tx.send(());
     });
     if done_rx.recv_timeout(Duration::from_secs(2)).is_err() {
-        warn!(thread = name, "shutdown thread did not stop within 2s; proceeding without it");
+        warn!(
+            thread = name,
+            "shutdown thread did not stop within 2s; proceeding without it"
+        );
     }
 }
 
@@ -1288,8 +1443,10 @@ fn apply_playlist_action(
     action: video_playlist::PlaylistAction,
     video_renderer: &mut Option<VideoRenderer>,
     active_mode: ActiveMode,
+    backend: &dyn nvdesk_core::wallpaper::WallpaperBackend,
+    config: &nvdesk_core::config::NvdeskConfig,
 ) {
-    use nvdesk_bridge::abi::{NvCmd, NV_SET_MEDIA};
+    use nvdesk_bridge::abi::{NvCmd, NV_SET_MEDIA_SLOT};
 
     if active_mode != ActiveMode::Video {
         return;
@@ -1300,24 +1457,52 @@ fn apply_playlist_action(
 
     match action {
         video_playlist::PlaylistAction::Idle => {
-            info!("video playlist has nothing to play; detaching the wallpaper");
-            let mut cmd = NvCmd::new(NV_SET_MEDIA);
-            cmd.path = [0u16; 2048];
+            info!("video playlist has nothing to play; clearing every display slot");
+            let mut cmd = NvCmd::new(NV_SET_MEDIA_SLOT);
+            cmd.monitor = 0;
             if let Ok(mut engine) = renderer.engine.lock() {
                 if let Err(error) = engine.send(&cmd, false) {
-                    warn!(error = %error, "failed to detach the video wallpaper");
+                    warn!(error = %error, "failed to clear the video wallpaper slots");
                 }
             }
         }
-        video_playlist::PlaylistAction::Play(path) => {
-            let mut cmd = NvCmd::new(NV_SET_MEDIA).with_path(path.to_string_lossy());
+        video_playlist::PlaylistAction::Play { monitor_key, path } => {
+            // The playlist names the display by its stable id; the engine wants
+            // the 1-based EnumDisplayMonitors index.
+            let index = match backend.monitor_slots() {
+                Ok(slots) => slots
+                    .iter()
+                    .find(|(key, _)| *key == monitor_key)
+                    .map(|(_, index)| *index),
+                Err(error) => {
+                    warn!(error = %error, "failed to enumerate the displays");
+                    None
+                }
+            };
+            let Some(index) = index else {
+                warn!(monitor = %monitor_key, "playlist display is gone");
+                return;
+            };
+            let mut cmd = NvCmd::new(NV_SET_MEDIA_SLOT).with_path(path.to_string_lossy());
+            cmd.monitor = index;
             cmd.a[1] = renderer.muted.load(std::sync::atomic::Ordering::Relaxed) as i32;
             cmd.a[2] = renderer.volume.load(std::sync::atomic::Ordering::Relaxed) as i32;
+            // A still from the playlist must not become a dead frame: carry the
+            // screen's overlay effect (per-screen override or global) and its
+            // speed into the slot. Both are ignored for real video content.
+            let effect_id = effect_id(effect_for_display(config, index));
+            cmd.rgba = effect_id;
+            if effect_id == nvdesk_bridge::abi::NV_EFFECT_CLOUDS {
+                cmd.flags |= nvdesk_bridge::abi::NV_SET_MEDIA_FLAGS_CLOUDS;
+            }
+            if effect_id != nvdesk_bridge::abi::NV_EFFECT_NONE {
+                cmd.a[3] = config.video.effect_speed.min(4000) as i32;
+            }
             if let Ok(mut engine) = renderer.engine.lock() {
                 if let Err(error) = engine.send(&cmd, false) {
-                    warn!(error = %error, "failed to switch the video wallpaper");
+                    warn!(error = %error, "failed to switch a display's video wallpaper");
                 } else {
-                    info!(path = %path.display(), "video wallpaper switched");
+                    info!(monitor = %monitor_key, path = %path.display(), "video wallpaper switched");
                 }
             }
         }
@@ -1577,9 +1762,12 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
     let initial_candidates = refresh_all_sources(&mut sources).await?;
     let (mut local_images_count, mut remote_images_count) =
         count_images_by_origin(&initial_candidates);
-    let mut rotation = RotationManager::new();
-    rotation.rebuild_pool(initial_candidates);
-    rotation.restore_state(&persisted_state);
+    // Every display that follows collections rotates from its own queue;
+    // displays the user never personalised keep sharing one pool.
+    let mut slots = SlotStore::new();
+    slots.rebuild_pools(initial_candidates);
+    slots.restore_shared_queue(&persisted_state.remaining_queue, &persisted_state.shown_ids);
+    slots.restore_slots(&persisted_state.slots);
     let mut updater_runtime =
         nvdesk_core::updater::initialize(&config.updater, relaunch_args.clone());
     let mut updater_event_rx = updater_runtime.take_event_receiver();
@@ -1636,10 +1824,10 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                                 DesktopCardEvent::HideCards
                             }
                             nvdesk_bridge::boxbg::BoxEvent::MoveCard {
-                                group,
+                                title,
                                 dx_cells,
                                 dy_cells,
-                            } => DesktopCardEvent::MoveCard(group, dx_cells, dy_cells),
+                            } => DesktopCardEvent::MoveCard(title, dx_cells, dy_cells),
                         };
                         if bridge_tx.send(event).is_err() {
                             break;
@@ -1759,11 +1947,13 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if config.renderer == RendererMode::Shader {
         match try_switch_once(
-            &mut rotation,
+            &mut slots,
             cache.as_ref(),
             &*backend,
+            &Sink::Shell,
             &config,
             SwitchMode::CachedOnly,
+            None,
         )
         .await?
         {
@@ -1771,7 +1961,7 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                 session_stats.inc_images_shown();
                 last_image_id = Some(next_id);
                 initial_image_applied = true;
-                persist_state(&state_store, &rotation, &favorites, last_image_id.clone())?;
+                persist_state(&state_store, &slots, &favorites, last_image_id.clone())?;
                 info!("prepared a persistent image fallback beneath the live shader");
             }
             None => {
@@ -1835,9 +2025,14 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
     // the candidate pool and tells the main loop which file belongs on
     // screen; the main loop pushes that path to the engine.
     let playlist_state = video_playlist::new_state(&config);
+    // Every attached display gets its own video queue.
+    if let Ok(mut state) = playlist_state.lock() {
+        state.monitors = nvdesk_core::wallpaper::monitor_keys_for(&*backend);
+    }
     let (playlist_tx, playlist_rx) = tokio::sync::mpsc::unbounded_channel();
-    let mut playlist_rx: Option<tokio::sync::mpsc::UnboundedReceiver<video_playlist::PlaylistAction>> =
-        Some(playlist_rx);
+    let mut playlist_rx: Option<
+        tokio::sync::mpsc::UnboundedReceiver<video_playlist::PlaylistAction>,
+    > = Some(playlist_rx);
     let playlist_cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let playlist_thread = video_playlist::spawn(
         playlist_state.clone(),
@@ -1857,24 +2052,31 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
         &config,
     );
 
-    if active_mode == ActiveMode::Image && !initial_image_applied {
+    if rotates_per_display(active_mode, &config) && !initial_image_applied {
+        let sink = Sink::for_active_mode(active_mode, &video_renderer, &config);
         if let Some(next_id) = try_switch_once(
-            &mut rotation,
+            &mut slots,
             cache.as_ref(),
             &*backend,
+            &sink,
             &config,
             SwitchMode::CachedOnly,
+            None,
         )
         .await?
         {
             session_stats.inc_images_shown();
             last_image_id = Some(next_id);
-            persist_state(&state_store, &rotation, &favorites, last_image_id.clone())?;
+            persist_state(&state_store, &slots, &favorites, last_image_id.clone())?;
         }
     }
 
-    let mut scheduler = Scheduler::new(config.image.timer, config.image.remote_update_timer);
+    let mut scheduler = Scheduler::new(config.image.remote_update_timer);
+    arm_rotation_slots(&mut slots, backend.as_ref(), config.image.timer);
     let mut known_monitors = nvdesk_core::wallpaper::monitor_keys_for(&*backend);
+    // Set after a successful slot re-push, cleared while the engine reports a
+    // healthy set of slots (see `heal_engine_slots`).
+    let mut last_slot_heal: Option<std::time::Instant> = None;
     let mut monitor_poll = tokio::time::interval(Duration::from_secs(2));
     monitor_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // The first tick is immediate; wait for the first real poll instead.
@@ -1900,7 +2102,7 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                 info!("ctrl-c received, stopping nvdesk");
                 arm_exit_watchdog();
                 // Persist before any wait point: a forced exit must not lose state.
-                if let Err(error) = persist_state(&state_store, &rotation, &favorites, last_image_id.clone()) {
+                if let Err(error) = persist_state(&state_store, &slots, &favorites, last_image_id.clone()) {
                     warn!(error = %error, "failed to persist state during shutdown");
                 }
                 stop_renderer(&mut renderer, "ctrl-c shutdown").await;
@@ -1923,28 +2125,50 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                 }
             } => {
                 if let Some(action) = playlist_action {
-                    apply_playlist_action(action, &mut video_renderer, active_mode);
+                    apply_playlist_action(action, &mut video_renderer, active_mode, backend.as_ref(), &config);
                 }
             }
             _ = monitor_poll.tick() => {
                 shell_watchdog_tick();
                 organizer_watchdog_tick();
+                heal_engine_slots(
+                    active_mode,
+                    &slots,
+                    backend.as_ref(),
+                    &video_renderer,
+                    &config,
+                    &mut last_slot_heal,
+                );
                 let current = nvdesk_core::wallpaper::monitor_keys_for(&*backend);
                 if current != known_monitors {
                     info!(previous = ?known_monitors, current = ?current, "display topology changed; rematching wallpapers");
+                    // A display that went away takes its queue and clock with it;
+                    // a new one joins whatever group its collections give it.
+                    for key in &known_monitors {
+                        if !current.contains(key) {
+                            slots.remove_display(key);
+                        }
+                    }
                     known_monitors = current;
+                    arm_rotation_slots(&mut slots, backend.as_ref(), config.image.timer);
+                    // A hot-plugged display gets its own video queue too.
+                    if let Ok(mut state) = playlist_state.lock() {
+                        state.monitors = nvdesk_core::wallpaper::monitor_keys_for(&*backend);
+                    }
                     if active_mode == ActiveMode::Image {
                         match try_switch_once(
-                            &mut rotation,
+                            &mut slots,
                             cache.as_ref(),
                             &*backend,
+                            &Sink::Shell,
                             &config,
                             SwitchMode::CachedOnly,
+                            None,
                         ).await {
                             Ok(Some(next_id)) => {
                                 session_stats.inc_images_shown();
                                 last_image_id = Some(next_id);
-                                if let Err(error) = persist_state(&state_store, &rotation, &favorites, last_image_id.clone()) {
+                                if let Err(error) = persist_state(&state_store, &slots, &favorites, last_image_id.clone()) {
                                     warn!(error = %error, "failed to persist state after display topology change");
                                 }
                             }
@@ -2001,7 +2225,7 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                             && restart_after_update(
                                 updater_restart_context.as_ref(),
                                 &state_store,
-                                &rotation,
+                                &slots,
                                 &favorites,
                                 last_image_id.clone(),
                                 &mut _single_instance_guard,
@@ -2043,18 +2267,20 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                             session_stats.set_shader_active(false);
                             session_stats.set_shader_name(String::new());
                             match try_switch_once(
-                                &mut rotation,
+                                &mut slots,
                                 cache.as_ref(),
                                 &*backend,
+                                &Sink::Shell,
                                 &config,
                                 SwitchMode::CachedOnly,
+                                None,
                             )
                             .await
                             {
                                 Ok(Some(next_id)) => {
                                     session_stats.inc_images_shown();
                                     last_image_id = Some(next_id);
-                                    if let Err(error) = persist_state(&state_store, &rotation, &favorites, last_image_id.clone()) {
+                                    if let Err(error) = persist_state(&state_store, &slots, &favorites, last_image_id.clone()) {
                                         warn!(error = %error, "failed to persist state after shader fallback");
                                     }
                                 }
@@ -2107,10 +2333,10 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                             }
                         }
                     }
-                    DesktopCardEvent::MoveCard(group, dx_cells, dy_cells) => {
-                        match nvdesk_bridge::organizer::save_offset(&group, dx_cells, dy_cells) {
+                    DesktopCardEvent::MoveCard(title, dx_cells, dy_cells) => {
+                        match nvdesk_bridge::organizer::save_offset(&title, dx_cells, dy_cells) {
                             Ok(()) => {
-                                info!(group = %group, dx = dx_cells, dy = dy_cells, "card moved");
+                                info!(title = %title, dx = dx_cells, dy = dy_cells, "card moved");
                                 // Same as the Rearrange arm: clone out of the
                                 // mutex BEFORE applying. The old `if let`
                                 // scrutinee kept the MutexGuard alive across
@@ -2133,10 +2359,11 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
             tray_event = tray_event_rx.recv() => {
                 match tray_event {
                     Some(TrayEvent::NextWallpaper) => {
-                        if active_mode != ActiveMode::Image {
-                            warn!("Next Background ignored while shader mode is active");
+                        if !rotates_per_display(active_mode, &config) {
+                            warn!("下一张 ignored: this renderer owns the desktop");
                             continue;
                         }
+                        let sink = Sink::for_active_mode(active_mode, &video_renderer, &config);
                         // Switch FIRST, from the in-memory pool and the files
                         // the prefetch pump already put on disk: the user is
                         // watching the desktop, and a directory rescan must not
@@ -2144,11 +2371,13 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                         // runs right afterwards, so the next switch still sees
                         // fresh files.
                         match try_switch_once(
-                            &mut rotation,
+                            &mut slots,
                             cache.as_ref(),
                             &*backend,
+                            &sink,
                             &config,
                             SwitchMode::CachedOnly,
+                            None,
                         )
                         .await
                         {
@@ -2156,7 +2385,7 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                                 session_stats.inc_images_shown();
                                 session_stats.inc_manual_skips();
                                 last_image_id = Some(next_id);
-                                if let Err(error) = persist_state(&state_store, &rotation, &favorites, last_image_id.clone()) {
+                                if let Err(error) = persist_state(&state_store, &slots, &favorites, last_image_id.clone()) {
                                     warn!(error = %error, "failed to persist state after tray wallpaper switch");
                                 }
                             }
@@ -2172,10 +2401,12 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                                 local_images_count = next_local_count;
                                 session_stats
                                     .set_total_images(local_images_count + remote_images_count);
-                                let merged =
-                                    merge_with_existing_remote_candidates(&rotation, updated);
-                                rotation.rebuild_pool(merged);
-                                info!(pool_size = rotation.pool_size(), "local refresh complete after tray switch");
+                                let merged = merge_with_existing_remote_candidates(
+                                    &slots.rss_candidates(),
+                                    updated,
+                                );
+                                slots.rebuild_pools(merged);
+                                info!(pool_size = slots.pool_size(), "local refresh complete after tray switch");
                             }
                             Err(error) => warn!(error = %error, "local refresh failed after tray switch"),
                         }
@@ -2183,7 +2414,7 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                             && restart_after_update(
                                 updater_restart_context.as_ref(),
                                 &state_store,
-                                &rotation,
+                                &slots,
                                 &favorites,
                                 last_image_id.clone(),
                                 &mut _single_instance_guard,
@@ -2235,10 +2466,16 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
 
                         let (next_local_count, next_remote_count) =
                             count_images_by_origin(&refreshed_candidates);
-                        let mut preserved_state = rotation.export_state();
-                        preserved_state.last_image_id = last_image_id.clone();
-                        rotation.rebuild_pool(refreshed_candidates);
-                        rotation.restore_state(&preserved_state);
+                        // Keep every queue cursor across the reload: rebuild all
+                        // pools from the refreshed candidates, then put each
+                        // group's saved cursor back.
+                        let preserved_state = slots.export_state();
+                        slots.rebuild_pools(refreshed_candidates);
+                        slots.restore_shared_queue(
+                            &preserved_state.remaining_queue,
+                            &preserved_state.shown_ids,
+                        );
+                        slots.restore_slots(&preserved_state.slots);
 
                         let current_shader_config = config.shader.clone();
                         let renderer_action = determine_reload_renderer_action(
@@ -2255,18 +2492,20 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                         // The playlist reads its source list from shared
                         // state, so a settings reload reaches it without
                         // restarting the thread.
-                        *playlist_state.lock().expect("playlist state lock") =
+                        let mut reloaded =
                             video_playlist::PlaylistState::from_config(&config);
+                        reloaded.monitors = nvdesk_core::wallpaper::monitor_keys_for(&*backend);
+                        *playlist_state.lock().expect("playlist state lock") = reloaded;
                         spawn_remote_prefetch(
-                            &rotation,
+                            slots.all_candidates(),
                             &cache,
                             config.image.format,
                             config.image.jpeg_quality,
                             0,
                         );
                         state_store = StateStore::new(config.state_file.clone());
-                        scheduler =
-                            Scheduler::new(config.image.timer, config.image.remote_update_timer);
+                        scheduler = Scheduler::new(config.image.remote_update_timer);
+                        arm_rotation_slots(&mut slots, backend.as_ref(), config.image.timer);
                         local_images_count = next_local_count;
                         remote_images_count = next_remote_count;
                         session_stats.set_total_images(local_images_count + remote_images_count);
@@ -2453,11 +2692,13 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
 
                         if active_mode == ActiveMode::Image {
                             match try_switch_once(
-                                &mut rotation,
+                                &mut slots,
                                 cache.as_ref(),
                                 &*backend,
+                                &Sink::Shell,
                                 &config,
                                 SwitchMode::CachedOnly,
+                                None,
                             )
                             .await
                             {
@@ -2475,7 +2716,7 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                             && restart_after_update(
                                 updater_restart_context.as_ref(),
                                 &state_store,
-                                &rotation,
+                                &slots,
                                 &favorites,
                                 last_image_id.clone(),
                                 &mut _single_instance_guard,
@@ -2486,7 +2727,7 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                         }
 
                         if let Err(error) =
-                            persist_state(&state_store, &rotation, &favorites, last_image_id.clone())
+                            persist_state(&state_store, &slots, &favorites, last_image_id.clone())
                         {
                             warn!(error = %error, "failed to persist state after settings reload");
                         }
@@ -2516,39 +2757,34 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                         open_ambient_screen(&mut ambient_screen_child);
                     }
                     Some(TrayEvent::ApplyWallpaper(path)) => {
-                        if active_mode != ActiveMode::Image {
-                            warn!("picked wallpaper ignored while shader mode is active");
+                        if !rotates_per_display(active_mode, &config) {
+                            warn!("picked wallpaper ignored: this renderer owns the desktop");
                             continue;
                         }
                         if !path.is_file() {
                             warn!(path = %path.display(), "picked wallpaper no longer exists");
                             continue;
                         }
-                        match backend.set_wallpapers(&[path.as_path()]) {
+                        match apply_manual_wallpaper(
+                            active_mode,
+                            &path,
+                            None,
+                            backend.as_ref(),
+                            &video_renderer,
+                            &mut slots,
+                            &config,
+                        ) {
                             Ok(()) => {
-                                info!(path = %path.display(), "picked wallpaper applied to all displays");
+                                info!(path = %path.display(), "picked wallpaper applied to every display");
                                 nvdesk_core::state::record_wallpaper_use(&path);
-                                // Every display saw this manual switch, so every
-                                // display's collection memory records it and keeps
-                                // following what the user set on it.
-                                let collection =
-                                    nvdesk_core::monitor_collections::collection_id_for_path(
-                                        &path,
-                                        &config.image.sources,
-                                    );
-                                for (key, name) in nvdesk_core::wallpaper::monitor_identities_for(&*backend) {
-                                    nvdesk_core::state::record_monitor_apply(
-                                        &key,
-                                        &name,
-                                        &path.to_string_lossy(),
-                                        Some(collection.clone()),
-                                    );
-                                }
                                 session_stats.inc_images_shown();
                                 last_image_id = Some(path.to_string_lossy().into_owned());
-                                if let Err(error) =
-                                    persist_state(&state_store, &rotation, &favorites, last_image_id.clone())
-                                {
+                                if let Err(error) = persist_state(
+                                    &state_store,
+                                    &slots,
+                                    &favorites,
+                                    last_image_id.clone(),
+                                ) {
                                     warn!(error = %error, "failed to persist state after picked wallpaper");
                                 }
                             }
@@ -2560,63 +2796,45 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                         }
                     }
                     Some(TrayEvent::ApplyWallpaperToMonitor(path, monitor_key)) => {
-                        if active_mode != ActiveMode::Image {
-                            warn!("picked wallpaper ignored while shader mode is active");
+                        if !rotates_per_display(active_mode, &config) {
+                            warn!("picked wallpaper ignored: this renderer owns the desktop");
                             continue;
                         }
                         if !path.is_file() {
                             warn!(path = %path.display(), "picked wallpaper no longer exists");
                             continue;
                         }
-                        // The picker addressed the display by its stable device
-                        // path; translate it back into the backend's own
-                        // enumeration index for the per-monitor COM call.
-                        let mut identities = nvdesk_core::wallpaper::monitor_identities_for(&*backend);
-                        let monitor_index = identities
-                            .iter()
-                            .position(|(key, _)| *key == monitor_key);
-                        let Some(monitor_index) = monitor_index else {
-                            warn!(
-                                monitor = %monitor_key,
-                                "display to apply on is no longer present"
-                            );
-                            continue;
-                        };
-                        match backend.set_wallpaper_for_monitor(path.as_path(), monitor_index) {
+                        match apply_manual_wallpaper(
+                            active_mode,
+                            &path,
+                            Some(&monitor_key),
+                            backend.as_ref(),
+                            &video_renderer,
+                            &mut slots,
+                            &config,
+                        ) {
                             Ok(()) => {
                                 info!(
                                     path = %path.display(),
-                                    monitor = monitor_index,
+                                    monitor = %monitor_key,
                                     "picked wallpaper applied to display"
                                 );
                                 nvdesk_core::state::record_wallpaper_use(&path);
-                                // This display's manual switch: remember the image
-                                // and the collection it came from, so rotation on
-                                // this display prefers that collection from now on.
-                                let (key, name) = identities
-                                    .remove(monitor_index);
-                                let collection =
-                                    nvdesk_core::monitor_collections::collection_id_for_path(
-                                        &path,
-                                        &config.image.sources,
-                                    );
-                                nvdesk_core::state::record_monitor_apply(
-                                    &key,
-                                    &name,
-                                    &path.to_string_lossy(),
-                                    Some(collection),
-                                );
+                                session_stats.inc_images_shown();
                                 last_image_id = Some(path.to_string_lossy().into_owned());
-                                if let Err(error) =
-                                    persist_state(&state_store, &rotation, &favorites, last_image_id.clone())
-                                {
+                                if let Err(error) = persist_state(
+                                    &state_store,
+                                    &slots,
+                                    &favorites,
+                                    last_image_id.clone(),
+                                ) {
                                     warn!(error = %error, "failed to persist state after per-monitor wallpaper");
                                 }
                             }
                             Err(error) => warn!(
                                 error = %error,
                                 path = %path.display(),
-                                monitor = monitor_index,
+                                monitor = %monitor_key,
                                 "failed to apply picked wallpaper to display"
                             ),
                         }
@@ -2631,14 +2849,14 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                             true
                         };
                         if let Err(error) =
-                            persist_state(&state_store, &rotation, &favorites, last_image_id.clone())
+                            persist_state(&state_store, &slots, &favorites, last_image_id.clone())
                         {
                             warn!(error = %error, "failed to persist favorites");
                         }
                         info!(count = favorites.len(), toggled_on, "wallpaper favorite toggled");
                     }
                     Some(TrayEvent::RemoveWallpaper(path)) => {
-                        let removed_from_pool = rotation.remove_by_path(&path);
+                        let removed_from_pool = slots.remove_by_path(&path);
                         let path_key = path.to_string_lossy().to_string();
                         favorites.retain(|entry| entry != &path_key);
                         // Remember what the user removed, otherwise the next
@@ -2662,7 +2880,7 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                         }
                         if let Err(error) = persist_state(
                             &state_store,
-                            &rotation,
+                            &slots,
                             &favorites,
                             last_image_id.clone(),
                         ) {
@@ -2681,7 +2899,7 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                         let cleared = nvdesk_core::state::clear_blocklist();
                         if let Err(error) = persist_state(
                             &state_store,
-                            &rotation,
+                            &slots,
                             &favorites,
                             last_image_id.clone(),
                         ) {
@@ -2694,9 +2912,11 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                     }
                     Some(TrayEvent::ForgetMonitorCollections(monitor_key)) => {
                         let unbound = nvdesk_core::state::forget_monitor_collections(&monitor_key);
+                        // The display keeps its own queue: unbinding only widens
+                        // what rotation may pick from it again.
                         if let Err(error) = persist_state(
                             &state_store,
-                            &rotation,
+                            &slots,
                             &favorites,
                             last_image_id.clone(),
                         ) {
@@ -2712,7 +2932,7 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                         let cleared = nvdesk_core::state::clear_monitor_history(&monitor_key);
                         if let Err(error) = persist_state(
                             &state_store,
-                            &rotation,
+                            &slots,
                             &favorites,
                             last_image_id.clone(),
                         ) {
@@ -2728,7 +2948,7 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                         nvdesk_core::state::load_monitor_order(&order);
                         if let Err(error) = persist_state(
                             &state_store,
-                            &rotation,
+                            &slots,
                             &favorites,
                             last_image_id.clone(),
                         ) {
@@ -2743,7 +2963,7 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                         nvdesk_core::state::load_wallpaper_order(&order);
                         if let Err(error) = persist_state(
                             &state_store,
-                            &rotation,
+                            &slots,
                             &favorites,
                             last_image_id.clone(),
                         ) {
@@ -2758,7 +2978,7 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                         info!("tray requested exit, stopping nvdesk");
                         arm_exit_watchdog();
                         // Persist before any wait point: a forced exit must not lose state.
-                        if let Err(error) = persist_state(&state_store, &rotation, &favorites, last_image_id.clone()) {
+                        if let Err(error) = persist_state(&state_store, &slots, &favorites, last_image_id.clone()) {
                             warn!(error = %error, "failed to persist state during exit");
                         }
                         stop_renderer(&mut renderer, "tray exit").await;
@@ -2775,7 +2995,7 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                     None => {
                         info!("tray event channel closed, stopping nvdesk");
                         arm_exit_watchdog();
-                        if let Err(error) = persist_state(&state_store, &rotation, &favorites, last_image_id.clone()) {
+                        if let Err(error) = persist_state(&state_store, &slots, &favorites, last_image_id.clone()) {
                             warn!(error = %error, "failed to persist state during shutdown");
                         }
                         stop_renderer(&mut renderer, "tray event channel closed").await;
@@ -2890,8 +3110,14 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
             }
             event = scheduler.next_event() => {
                 match event {
-                    SchedulerEvent::SwitchImage => {
-                        if active_mode != ActiveMode::Image {
+                    SchedulerEvent::Tick => {
+                        if !rotates_per_display(active_mode, &config) {
+                            continue;
+                        }
+                        // Each rotation group advances on its own clock; a group
+                        // whose queue is empty simply stays as it is.
+                        let due_groups = slots.due_keys(std::time::Instant::now());
+                        if due_groups.is_empty() {
                             continue;
                         }
                         match refresh_local_sources(&mut sources).await {
@@ -2900,41 +3126,56 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                                 local_images_count = next_local_count;
                                 session_stats
                                     .set_total_images(local_images_count + remote_images_count);
-                                let merged =
-                                    merge_with_existing_remote_candidates(&rotation, updated);
-                                rotation.rebuild_pool(merged);
-                                info!(pool_size = rotation.pool_size(), "local refresh complete before timer switch");
+                                let merged = merge_with_existing_remote_candidates(
+                                    &slots.rss_candidates(),
+                                    updated,
+                                );
+                                slots.rebuild_pools(merged);
+                                info!(pool_size = slots.pool_size(), "local refresh complete before timer switch");
                             }
                             Err(error) => warn!(error = %error, "local refresh failed before timer switch"),
                         }
-                        match try_switch_once(
-                            &mut rotation,
-                            cache.as_ref(),
-                            &*backend,
-                            &config,
-                            SwitchMode::CachedOnly,
-                        )
-                        .await
-                        {
-                            Ok(Some(next_id)) => {
-                                session_stats.inc_images_shown();
-                                last_image_id = Some(next_id);
-                                if let Err(error) = persist_state(&state_store, &rotation, &favorites, last_image_id.clone()) {
-                                    warn!(error = %error, "failed to persist state after wallpaper switch");
+                        let interval = config.image.timer;
+                        // The sink follows the renderer that owns the desktop:
+                        // image mode paints through the shell, media mode pushes
+                        // one engine slot per display.
+                        let sink = Sink::for_active_mode(active_mode, &video_renderer, &config);
+                        for key in due_groups {
+                            let selection = vec![key.clone()];
+                            match try_switch_once(
+                                &mut slots,
+                                cache.as_ref(),
+                                &*backend,
+                                &sink,
+                                &config,
+                                SwitchMode::CachedOnly,
+                                Some(&selection),
+                            )
+                            .await
+                            {
+                                Ok(Some(next_id)) => {
+                                    session_stats.inc_images_shown();
+                                    last_image_id = Some(next_id);
+                                    if let Err(error) = persist_state(&state_store, &slots, &favorites, last_image_id.clone()) {
+                                        warn!(error = %error, "failed to persist state after wallpaper switch");
+                                    }
+                                }
+                                Ok(None) => {
+                                    warn!(display = %key, "no image available for switch");
+                                }
+                                Err(error) => {
+                                    warn!(error = %error, display = %key, "failed to switch wallpaper");
                                 }
                             }
-                            Ok(None) => {
-                                warn!("no image available for switch");
-                            }
-                            Err(error) => {
-                                warn!(error = %error, "failed to switch wallpaper");
+                            if !interval.is_zero() {
+                                slots.mark_advanced(&key, interval);
                             }
                         }
                         if restart_pending_on_next_switch
                             && restart_after_update(
                                 updater_restart_context.as_ref(),
                                 &state_store,
-                                &rotation,
+                                &slots,
                                 &favorites,
                                 last_image_id.clone(),
                                 &mut _single_instance_guard,
@@ -2953,10 +3194,10 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                                 remote_images_count = next_remote_count;
                                 session_stats
                                     .set_total_images(local_images_count + remote_images_count);
-                                rotation.rebuild_pool(updated);
-                                info!(pool_size = rotation.pool_size(), "full refresh complete");
+                                slots.rebuild_pools(updated);
+                                info!(pool_size = slots.pool_size(), "full refresh complete");
                                 spawn_remote_prefetch(
-                                    &rotation,
+                                    slots.all_candidates(),
                                     &cache,
                                     config.image.format,
                                     config.image.jpeg_quality,
@@ -3282,6 +3523,14 @@ static ORGANIZER_CONFIG: std::sync::Mutex<Option<nvdesk_core::config::OrganizerC
 #[cfg(windows)]
 static ORGANIZER_JOIN_HANDLE: std::sync::Mutex<Option<std::thread::JoinHandle<()>>> =
     std::sync::Mutex::new(None);
+/// Monotonic id of the requested organize pass. Several sources can request a
+/// pass (config reload / 2s watchdog / card menu / tray toggle) while a slow
+/// arrange is still running (700ms+ of cross-process icon work). Without this
+/// guard, a late worker could overwrite `ORGANIZER_PANELS` from one batch and
+/// `ORGANIZER_VIRTUAL_ITEMS` from another, so cards drew empty or wrong.
+#[cfg(windows)]
+static ORGANIZER_GENERATION: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 /// Last SHELLDLL_DefView host HWND: a new one means Explorer restarted and
 /// re-flowed every desktop icon, so the panels must be laid out again.
 #[cfg(windows)]
@@ -3312,8 +3561,8 @@ static SHELL_WATCHDOG_JOIN_HANDLE: std::sync::Mutex<Option<std::thread::JoinHand
 fn organizer_group_specs(
     config: &nvdesk_core::config::OrganizerConfig,
 ) -> Vec<nvdesk_bridge::organizer::GroupSpec> {
-    use nvdesk_core::config::DesktopGroupKind;
     use nvdesk_bridge::organizer::{GroupKind, GroupSpec};
+    use nvdesk_core::config::DesktopGroupKind;
     config
         .groups
         .iter()
@@ -3326,9 +3575,9 @@ fn organizer_group_specs(
             },
             extensions: group.extensions.clone(),
             include: group.include.clone(),
-            color: group.color.map(|[r, g, b]| {
-                ((b as u32) << 16) | ((g as u32) << 8) | r as u32
-            }),
+            color: group
+                .color
+                .map(|[r, g, b]| ((b as u32) << 16) | ((g as u32) << 8) | r as u32),
             enabled: group.enabled,
         })
         .collect()
@@ -3341,10 +3590,15 @@ fn organizer_group_specs(
 #[cfg(windows)]
 fn apply_organizer_async(config: &nvdesk_core::config::OrganizerConfig) {
     use std::sync::atomic::Ordering;
+    // Invalidate every earlier pass at the very top, including the early
+    // return paths: a stale worker must not repaint cards after we disabled
+    // the organizer or switched routes.
+    let generation = ORGANIZER_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
     let enabled = config.enabled;
     let monitor = config.monitor;
     let groups = organizer_group_specs(config);
     let options = nvdesk_bridge::organizer::OrganizerOptions {
+        scale: 1.0, // arrange_real / arrange_virtual fill this from the target monitor
         fill_alpha: ((config.opacity as u32 * 255 / 100).clamp(8, 230)) as u8,
         ignored: config.ignore.clone(),
         overrides: nvdesk_bridge::organizer::load_overrides(),
@@ -3357,16 +3611,24 @@ fn apply_organizer_async(config: &nvdesk_core::config::OrganizerConfig) {
         let configured = ORGANIZER_CONFIG.lock().expect("organizer config lock");
         if configured.is_none() {
             nvdesk_bridge::organizer::IconRoute::Disabled
-        } else if ORGANIZER_VIRTUAL_ITEMS.lock().expect("virtual items lock").is_some() {
+        } else if ORGANIZER_VIRTUAL_ITEMS
+            .lock()
+            .expect("virtual items lock")
+            .is_some()
+        {
             nvdesk_bridge::organizer::IconRoute::Virtual
         } else {
             nvdesk_bridge::organizer::IconRoute::Real
         }
     };
-    let next_route = nvdesk_bridge::organizer::IconRoute::from_config(enabled, config.virtual_icons);
+    let next_route =
+        nvdesk_bridge::organizer::IconRoute::from_config(enabled, config.virtual_icons);
     let transition = nvdesk_bridge::organizer::route_transition(previous_route, next_route);
     if !enabled {
-        ORGANIZER_CONFIG.lock().expect("organizer config lock").take();
+        ORGANIZER_CONFIG
+            .lock()
+            .expect("organizer config lock")
+            .take();
         if transition.hides_cards() {
             nvdesk_bridge::boxbg::hide();
         }
@@ -3388,7 +3650,9 @@ fn apply_organizer_async(config: &nvdesk_core::config::OrganizerConfig) {
                     Err(error) => warn!(error = %error, "organizer icon restore failed"),
                 })
                 .expect("spawn organize-restore thread");
-            *ORGANIZER_JOIN_HANDLE.lock().expect("organizer join-handle lock") = Some(restore_handle);
+            *ORGANIZER_JOIN_HANDLE
+                .lock()
+                .expect("organizer join-handle lock") = Some(restore_handle);
         }
         return;
     }
@@ -3398,7 +3662,10 @@ fn apply_organizer_async(config: &nvdesk_core::config::OrganizerConfig) {
     // they ride on the engine's video layer and work without it.
     if !config.virtual_icons && !nvdesk_bridge::icons::shell_available() {
         info!("organizer skipped: Explorer desktop shell is not running");
-        ORGANIZER_CONFIG.lock().expect("organizer config lock").take();
+        ORGANIZER_CONFIG
+            .lock()
+            .expect("organizer config lock")
+            .take();
         *ORGANIZER_VIRTUAL_ITEMS.lock().expect("virtual items lock") = None;
         nvdesk_bridge::boxbg::hide();
         return;
@@ -3424,7 +3691,16 @@ fn apply_organizer_async(config: &nvdesk_core::config::OrganizerConfig) {
     // we just restored (or tried to) and must not drop the config again.
     if !config.virtual_icons && !restoring_for_real && !nvdesk_bridge::icons::icons_visible() {
         info!("organizer skipped: desktop icons are hidden (video mode owns the desktop)");
-        ORGANIZER_CONFIG.lock().expect("organizer config lock").take();
+        ORGANIZER_CONFIG
+            .lock()
+            .expect("organizer config lock")
+            .take();
+        // Without this the old virtual payload survived, making the NEXT
+        // route change think we were still virtual while the cards sat on
+        // screen with no config to refresh them.
+        *ORGANIZER_VIRTUAL_ITEMS.lock().expect("virtual items lock") = None;
+        ORGANIZER_PANELS.lock().expect("panels lock").clear();
+        nvdesk_bridge::boxbg::hide();
         return;
     }
     *ORGANIZER_CONFIG.lock().expect("organizer config lock") = Some(config.clone());
@@ -3441,38 +3717,51 @@ fn apply_organizer_async(config: &nvdesk_core::config::OrganizerConfig) {
             } else {
                 nvdesk_bridge::organizer::arrange(monitor, &groups, &options)
             };
+            // A newer request superseded this pass: its config/route is now
+            // authoritative. Publishing our older geometry or virtual items
+            // would mix two batches and make a card lose its icons.
+            if ORGANIZER_GENERATION.load(Ordering::Acquire) != generation {
+                info!(generation, current = ORGANIZER_GENERATION.load(Ordering::Acquire),
+                    "discarding stale organizer pass");
+                return;
+            }
             match result {
-            Ok(output) => {
-                *ORGANIZER_PANELS.lock().expect("panels lock") = output.panels.clone();
-                let shown = if virtual_mode {
-                    *ORGANIZER_VIRTUAL_ITEMS.lock().expect("virtual items lock") =
-                        Some(output.virtual_items.clone());
-                    nvdesk_bridge::boxbg::show_virtual(&output.panels, output.virtual_items)
-                } else {
-                    *ORGANIZER_VIRTUAL_ITEMS.lock().expect("virtual items lock") = None;
-                    nvdesk_bridge::boxbg::show(&output.panels)
-                };
-                if let Err(error) = shown {
-                    warn!(error = %error, "panel background show failed");
+                Ok(output) => {
+                    *ORGANIZER_PANELS.lock().expect("panels lock") = output.panels.clone();
+                    let shown = if virtual_mode {
+                        *ORGANIZER_VIRTUAL_ITEMS.lock().expect("virtual items lock") =
+                            Some(output.virtual_items.clone());
+                        nvdesk_bridge::boxbg::show_virtual(&output.panels, output.virtual_items)
+                    } else {
+                        *ORGANIZER_VIRTUAL_ITEMS.lock().expect("virtual items lock") = None;
+                        nvdesk_bridge::boxbg::show(&output.panels)
+                    };
+                    if let Err(error) = shown {
+                        warn!(error = %error, "panel background show failed");
+                    }
+                    info!(
+                        total = output.report.total,
+                        moved = output.report.moved,
+                        panels = output.report.panels,
+                        unplaced = output.report.unplaced,
+                        "organizer applied"
+                    );
                 }
-                info!(
-                    total = output.report.total,
-                    moved = output.report.moved,
-                    panels = output.report.panels,
-                    unplaced = output.report.unplaced,
-                    "organizer applied"
-                );
-            }
-            Err(error) => {
-                warn!(error = %error, "organizer arrange failed");
-                nvdesk_bridge::boxbg::hide();
-                *ORGANIZER_VIRTUAL_ITEMS.lock().expect("virtual items lock") = None;
-                ORGANIZER_CONFIG.lock().expect("organizer config lock").take();
-            }
+                Err(error) => {
+                    warn!(error = %error, "organizer arrange failed");
+                    nvdesk_bridge::boxbg::hide();
+                    *ORGANIZER_VIRTUAL_ITEMS.lock().expect("virtual items lock") = None;
+                    ORGANIZER_CONFIG
+                        .lock()
+                        .expect("organizer config lock")
+                        .take();
+                }
             }
         })
         .expect("spawn organize thread");
-    *ORGANIZER_JOIN_HANDLE.lock().expect("organizer join-handle lock") = Some(organize_handle);
+    *ORGANIZER_JOIN_HANDLE
+        .lock()
+        .expect("organizer join-handle lock") = Some(organize_handle);
 }
 
 /// 2s monitor-poll watchdog: re-bottom + repaint the panel window after
@@ -3480,8 +3769,10 @@ fn apply_organizer_async(config: &nvdesk_core::config::OrganizerConfig) {
 #[cfg(windows)]
 fn organizer_watchdog_tick() {
     use std::sync::atomic::Ordering;
-    let Some(config) =
-        ORGANIZER_CONFIG.lock().expect("organizer config lock").clone()
+    let Some(config) = ORGANIZER_CONFIG
+        .lock()
+        .expect("organizer config lock")
+        .clone()
     else {
         return;
     };
@@ -3491,7 +3782,10 @@ fn organizer_watchdog_tick() {
     if shell != 0 {
         let previous = ORGANIZER_SHELL.swap(shell, Ordering::Relaxed);
         if previous != 0 && previous != shell {
-            info!(previous, shell, "Explorer restarted; re-applying desktop panels");
+            info!(
+                previous,
+                shell, "Explorer restarted; re-applying desktop panels"
+            );
             apply_organizer_async(&config);
             return;
         }
@@ -3507,7 +3801,10 @@ fn organizer_watchdog_tick() {
         let fingerprint = nvdesk_bridge::organizer::desktop_fingerprint(&roots);
         let previous = LAST_DESKTOP_FINGERPRINT.swap(fingerprint, Ordering::Relaxed);
         if previous != 0 && previous != fingerprint && !nvdesk_bridge::boxbg::is_interacting() {
-            info!(previous, fingerprint, "desktop files changed; rescanning virtual cards");
+            info!(
+                previous,
+                fingerprint, "desktop files changed; rescanning virtual cards"
+            );
             apply_organizer_async(&config);
             return;
         }
@@ -3571,7 +3868,9 @@ fn shell_watchdog_tick() {
             }
         })
         .ok();
-    *SHELL_WATCHDOG_JOIN_HANDLE.lock().expect("shell watchdog join-handle lock") = shell_handle;
+    *SHELL_WATCHDOG_JOIN_HANDLE
+        .lock()
+        .expect("shell watchdog join-handle lock") = shell_handle;
 }
 
 fn log_config_warnings(warnings: &[ConfigWarning]) {
@@ -3631,7 +3930,7 @@ fn updater_status_in_progress(status: UpdaterStatus) -> bool {
 fn restart_after_update(
     restart_context: Option<&RestartContext>,
     state_store: &StateStore,
-    rotation: &RotationManager,
+    slots: &SlotStore,
     favorites: &[String],
     last_image_id: Option<String>,
     single_instance_guard: &mut Option<nvdesk_core::tray::SingleInstanceGuard>,
@@ -3640,7 +3939,7 @@ fn restart_after_update(
         warn!("unable to restart after update: restart context is unavailable");
         return false;
     };
-    if let Err(error) = persist_state(state_store, rotation, &favorites, last_image_id) {
+    if let Err(error) = persist_state(state_store, slots, &favorites, last_image_id) {
         warn!(error = %error, "failed to persist state before update restart");
         return false;
     }
@@ -3788,6 +4087,28 @@ where
     Ok(candidates)
 }
 
+/// Give every attached display a starting rotation clock.
+///
+/// Without this nothing would ever be due: the schedule only exists for
+/// displays something armed. A zero interval means "never rotate".
+fn arm_rotation_slots(
+    slots: &mut SlotStore,
+    backend: &dyn nvdesk_core::wallpaper::WallpaperBackend,
+    interval: Duration,
+) {
+    if interval.is_zero() {
+        return;
+    }
+    let keys = nvdesk_core::wallpaper::monitor_keys_for(backend);
+    let count = keys.len().max(1) as f32;
+    for (index, key) in keys.iter().enumerate() {
+        // Stagger the first advance across the interval so the screens do not
+        // all change on the same heartbeat. Their queues are independent either
+        // way — this only makes that independence visible.
+        slots.arm(key, interval.mul_f32(index as f32 / count));
+    }
+}
+
 /// Where a switch is allowed to get its wallpaper from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SwitchMode {
@@ -3802,14 +4123,336 @@ enum SwitchMode {
     AllowDownload,
 }
 
+/// The per-display slot command for one picked wallpaper.
+///
+/// `display_index` is the backend's enumeration index; the engine numbers its
+/// slots by the same order. Without clouds the picture stays completely static.
+/// The overlay effect for one engine display (1-based, `EnumDisplayMonitors`
+/// order): that screen's own entry when it has one, otherwise the global one.
+fn effect_for_display(
+    config: &nvdesk_core::config::NvdeskConfig,
+    engine_index: u32,
+) -> nvdesk_core::config::VideoEffect {
+    config
+        .video
+        .screen_effects
+        .get((engine_index as usize).saturating_sub(1))
+        .copied()
+        .unwrap_or(config.video.effect)
+}
+
+/// The engine's overlay id for a configured effect (NV_EFFECT_*).
+pub(crate) fn effect_id(effect: nvdesk_core::config::VideoEffect) -> u32 {
+    use nvdesk_bridge::abi::{
+        NV_EFFECT_CLOUDS, NV_EFFECT_DUST, NV_EFFECT_NONE, NV_EFFECT_RAIN, NV_EFFECT_SNOW,
+    };
+    match effect {
+        nvdesk_core::config::VideoEffect::None => NV_EFFECT_NONE,
+        nvdesk_core::config::VideoEffect::Clouds => NV_EFFECT_CLOUDS,
+        nvdesk_core::config::VideoEffect::Rain => NV_EFFECT_RAIN,
+        nvdesk_core::config::VideoEffect::Snow => NV_EFFECT_SNOW,
+        nvdesk_core::config::VideoEffect::Dust => NV_EFFECT_DUST,
+    }
+}
+
+fn media_slot_cmd(
+    path: &Path,
+    display_index: usize,
+    effect: nvdesk_core::config::VideoEffect,
+    speed: u32,
+) -> nvdesk_bridge::abi::NvCmd {
+    use nvdesk_bridge::abi::{NvCmd, NV_SET_MEDIA_FLAGS_CLOUDS, NV_SET_MEDIA_SLOT};
+    let mut cmd = NvCmd::new(NV_SET_MEDIA_SLOT).with_path(path.to_string_lossy());
+    cmd.monitor = display_index as u32 + 1;
+    cmd.rgba = effect_id(effect);
+    if effect == nvdesk_core::config::VideoEffect::Clouds {
+        // The legacy bit stays set so older engines still show the drift.
+        cmd.flags |= NV_SET_MEDIA_FLAGS_CLOUDS;
+    }
+    if effect.is_motion() {
+        cmd.a[3] = speed.min(4000) as i32;
+    }
+    cmd
+}
+
+/// Push one picked wallpaper per display into the engine's slots.
+///
+/// `send` is injected so a test can record the commands; production passes the
+/// engine client.
+fn push_display_slots(
+    send: &mut dyn FnMut(&nvdesk_bridge::abi::NvCmd) -> Result<()>,
+    applied: &[(usize, PathBuf)],
+    config: &nvdesk_core::config::NvdeskConfig,
+) -> Result<()> {
+    for (display, path) in applied {
+        let effect = effect_for_display(config, *display as u32 + 1);
+        let cmd = media_slot_cmd(path, *display, effect, config.video.effect_speed);
+        send(&cmd).with_context(|| {
+            format!(
+                "failed to set the wallpaper slot of display {}",
+                *display + 1
+            )
+        })?;
+    }
+    Ok(())
+}
+
+/// How long a slot re-push is suppressed after one succeeded, so a dead engine
+/// cannot turn the 2-second poll into a hot loop.
+const SLOT_HEAL_COOLDOWN: Duration = Duration::from_secs(30);
+
+/// Whether a slot re-push should run right now.
+///
+/// Only when the engine holds no wallpaper at all, we still know something to
+/// show, and the cooldown has elapsed — so a dead engine cannot turn the poll
+/// into a hot loop of re-opened files.
+fn should_heal(
+    engine_slots_active: u32,
+    assigned_displays: usize,
+    last_heal: Option<std::time::Instant>,
+) -> bool {
+    if engine_slots_active > 0 || assigned_displays == 0 {
+        return false;
+    }
+    match last_heal {
+        None => true,
+        Some(at) => at.elapsed() >= SLOT_HEAL_COOLDOWN,
+    }
+}
+
+/// Put the per-display wallpapers back after the engine process went away.
+///
+/// The slots live inside the engine (crash, update, manual kill), while this
+/// side remembers what each screen should show. When it reports none but we
+/// have assignments, push them again — otherwise the desktop would sit empty
+/// until the next scheduled rotation.
+fn heal_engine_slots(
+    active_mode: ActiveMode,
+    slots: &SlotStore,
+    backend: &dyn nvdesk_core::wallpaper::WallpaperBackend,
+    video_renderer: &Option<VideoRenderer>,
+    config: &nvdesk_core::config::NvdeskConfig,
+    last_heal: &mut Option<std::time::Instant>,
+) {
+    if active_mode != ActiveMode::Video || !config.video.sources.is_empty() {
+        return;
+    }
+    let Some(renderer) = video_renderer.as_ref() else {
+        return;
+    };
+
+    let stats = renderer
+        .engine
+        .lock()
+        .ok()
+        .and_then(|mut engine| engine.query_stats().ok());
+    let Some(stats) = stats else {
+        return; // the pipe is down; `send` will reconnect when it matters
+    };
+
+    let assigned = slots.assigned_paths(&nvdesk_core::wallpaper::monitor_keys_for(backend));
+    if !should_heal(stats.slots_active, assigned.len(), *last_heal) {
+        if stats.slots_active > 0 {
+            *last_heal = None; // healthy: a later loss is a fresh event
+        }
+        return;
+    }
+
+    let assigned = slots.assigned_paths(&nvdesk_core::wallpaper::monitor_keys_for(backend));
+    if assigned.is_empty() {
+        return;
+    }
+
+    let speed = config.video.effect_speed;
+    let mut restored = 0_usize;
+    if let Ok(mut engine) = renderer.engine.lock() {
+        for (key, path) in &assigned {
+            let Some(index) = engine_slot_index(backend, key) else {
+                continue;
+            };
+            let screen_effect = effect_for_display(config, index);
+            let cmd = media_slot_cmd(Path::new(path), index as usize, screen_effect, speed);
+            if engine.send(&cmd, false).map(|_| ()).is_ok() {
+                restored += 1;
+            }
+        }
+    }
+    if restored > 0 {
+        *last_heal = Some(std::time::Instant::now());
+        info!(
+            restored,
+            displays = assigned.len(),
+            "restored the engine's per-display slots"
+        );
+    }
+}
+
+/// The engine's 1-based slot index for a stable display id.
+fn engine_slot_index(
+    backend: &dyn nvdesk_core::wallpaper::WallpaperBackend,
+    key: &str,
+) -> Option<u32> {
+    let slots = backend.monitor_slots().ok()?;
+    slots
+        .into_iter()
+        .find(|(known, _)| known == key)
+        .map(|(_, index)| index)
+}
+
+/// Put one specific wallpaper on the given displays (a manual pick from the
+/// picker or the tray).
+///
+/// The rotation queues are deliberately untouched: the user asked for *this*
+/// picture, not for whatever was next in line. Both render paths go through
+/// here — the shell's `IDesktopWallpaper` in image mode, one engine slot per
+/// display in still-wallpaper media mode — so a pick behaves the same no matter
+/// which renderer owns the desktop.
+#[cfg(windows)]
+fn apply_manual_wallpaper(
+    active_mode: ActiveMode,
+    path: &Path,
+    // `None` = every attached display.
+    only: Option<&str>,
+    backend: &dyn nvdesk_core::wallpaper::WallpaperBackend,
+    video_renderer: &Option<VideoRenderer>,
+    slots: &mut SlotStore,
+    config: &nvdesk_core::config::NvdeskConfig,
+) -> Result<()> {
+    let identities = nvdesk_core::wallpaper::monitor_identities_for(backend);
+    let targets: Vec<(String, String)> = match only {
+        Some(key) => identities
+            .iter()
+            .filter(|(known, _)| known == key)
+            .cloned()
+            .collect(),
+        None => identities.clone(),
+    };
+    if targets.is_empty() {
+        anyhow::bail!("the display to apply on is no longer present");
+    }
+
+    match Sink::for_active_mode(active_mode, video_renderer, config) {
+        Sink::Engine { client } => {
+            let mut engine = client.lock().expect("nvdesk engine lock poisoned");
+            for (key, _) in &targets {
+                let Some(index) = engine_slot_index(backend, key) else {
+                    warn!(monitor = %key, "display has no engine slot");
+                    continue;
+                };
+                let screen_effect = effect_for_display(config, index);
+                let cmd = media_slot_cmd(
+                    path,
+                    index as usize,
+                    screen_effect,
+                    config.video.effect_speed,
+                );
+                engine.send(&cmd, false)?;
+            }
+        }
+        Sink::Shell => match only {
+            Some(key) => {
+                // `set_wallpaper_for_monitor` indexes the backend's own
+                // enumeration, so resolve the key against that order — never
+                // the user-arranged chip order.
+                let ids = backend
+                    .monitor_ids()
+                    .context("failed to enumerate displays for a per-monitor apply")?;
+                let index = ids.iter().position(|known| known == key);
+                let Some(index) = index else {
+                    anyhow::bail!("the display to apply on is no longer present")
+                };
+                backend.set_wallpaper_for_monitor(path, index)?;
+            }
+            None => backend.set_wallpapers(std::slice::from_ref(&path))?,
+        },
+    }
+
+    // Every targeted display records the switch and restarts its clock, so the
+    // manual pick becomes that display's current wallpaper everywhere else too
+    // (history, collections, persisted state).
+    let collection =
+        nvdesk_core::monitor_collections::collection_id_for_path(path, &config.image.sources);
+    for (key, name) in &targets {
+        nvdesk_core::state::record_monitor_apply(
+            key,
+            name,
+            &path.to_string_lossy(),
+            Some(collection.clone()),
+        );
+        let _ = slots.manager_mut(key);
+        slots.note_display_name(key, name);
+        slots.set_last_path(key, &path.to_string_lossy());
+        if !config.image.timer.is_zero() {
+            slots.arm(key, config.image.timer);
+        }
+    }
+    Ok(())
+}
+
+/// Where a picked wallpaper is delivered.
+enum Sink<'a> {
+    /// The shell's own wallpaper API (`renderer = "image"`).
+    Shell,
+    /// One slot per display in the C++ engine (`renderer = "video"`: a picture
+    /// with a procedural overlay, or a real video).
+    Engine {
+        client: &'a std::sync::Mutex<nvdesk_bridge::engine_client::EngineClient>,
+    },
+}
+
+/// True while the per-display image rotation should drive the desktop.
+///
+/// Shader mode owns its own rendering and a configured video playlist owns the
+/// engine's single media path, so both are left alone; the still-wallpaper
+/// ("image + optional cloud drift") flavour of media mode rotates per display
+/// like image mode does.
+fn rotates_per_display(
+    active_mode: ActiveMode,
+    config: &nvdesk_core::config::NvdeskConfig,
+) -> bool {
+    match active_mode {
+        ActiveMode::Image => true,
+        ActiveMode::Video => config.video.sources.is_empty(),
+        ActiveMode::Shader => false,
+    }
+}
+
+impl<'a> Sink<'a> {
+    /// The sink for the renderer that currently owns the desktop: image mode
+    /// paints through the shell, still-wallpaper media mode through the
+    /// engine's per-display slots.
+    fn for_active_mode(
+        active_mode: ActiveMode,
+        video_renderer: &'a Option<VideoRenderer>,
+        config: &nvdesk_core::config::NvdeskConfig,
+    ) -> Sink<'a> {
+        if active_mode == ActiveMode::Video && config.video.sources.is_empty() {
+            if let Some(renderer) = video_renderer.as_ref() {
+                return Sink::Engine {
+                    client: &renderer.engine,
+                };
+            }
+        }
+        Sink::Shell
+    }
+}
+
+/// Advance the wallpaper of the given displays.
+///
+/// `only` is `None` for "every attached display" (the startup/tray/update
+/// paths) and `Some(keys)` for one rotation group whose clock fired. A partial
+/// pass applies per display so it never wraps a short list over screens it was
+/// not asked to touch.
 async fn try_switch_once(
-    rotation: &mut RotationManager,
+    slots: &mut SlotStore,
     cache: &CacheManager,
     backend: &dyn nvdesk_core::wallpaper::WallpaperBackend,
+    sink: &Sink<'_>,
     config: &nvdesk_core::config::NvdeskConfig,
     mode: SwitchMode,
+    only: Option<&[String]>,
 ) -> Result<Option<String>> {
-    if let Some(id) = switch_pass(rotation, cache, backend, config, mode).await? {
+    if let Some(id) = switch_pass(slots, cache, backend, sink, config, mode, only).await? {
         return Ok(Some(id));
     }
 
@@ -3818,152 +4461,215 @@ async fn try_switch_once(
     // pump normally keeps this branch cold.
     if mode == SwitchMode::CachedOnly {
         warn!("no cached wallpaper available for an instant switch, falling back to a download");
-        return switch_pass(rotation, cache, backend, config, SwitchMode::AllowDownload).await;
+        return switch_pass(
+            slots,
+            cache,
+            backend,
+            sink,
+            config,
+            SwitchMode::AllowDownload,
+            only,
+        )
+        .await;
     }
 
     Ok(None)
 }
 
 async fn switch_pass(
-    rotation: &mut RotationManager,
+    slots: &mut SlotStore,
     cache: &CacheManager,
     backend: &dyn nvdesk_core::wallpaper::WallpaperBackend,
+    sink: &Sink<'_>,
     config: &nvdesk_core::config::NvdeskConfig,
     mode: SwitchMode,
+    only: Option<&[String]>,
 ) -> Result<Option<String>> {
-    if rotation.pool_size() == 0 {
+    if slots.pool_size() == 0 {
         return Ok(None);
     }
 
     let started = std::time::Instant::now();
 
-    // Query the display topology so each display can receive its own image,
-    // and resolve what each display is supposed to follow: the collections its
-    // manual switches tied it to, keyed on the stable display id.
-    let monitor_keys = nvdesk_core::wallpaper::monitor_keys_for(backend);
+    // Display topology in the BACKEND's enumeration order: `set_wallpapers`
+    // consumes its list positionally against exactly that order. The user-facing
+    // chip order (`monitor_keys_for`, which applies the dragged arrangement) is
+    // NOT this order on every machine — on the dev desktop the two differ, and
+    // using the chip order silently put each screen's picture on its neighbour.
+    let monitor_keys = backend
+        .monitor_ids()
+        .context("failed to enumerate displays for the wallpaper switch")?;
     let display_count = monitor_keys.len();
-    let bindings: Vec<Vec<String>> = monitor_keys
+    let selected: Vec<usize> = match only {
+        Some(keys) => keys
+            .iter()
+            .filter_map(|key| monitor_keys.iter().position(|known| known == key))
+            .collect(),
+        None => (0..display_count).collect(),
+    };
+    if selected.is_empty() {
+        return Ok(None);
+    }
+    let bound_displays = monitor_keys
         .iter()
-        .map(|key| nvdesk_core::state::monitor_binding(key))
-        .collect();
-    let bound_displays = bindings
-        .iter()
-        .filter(|binding| !binding.is_empty())
+        .filter(|key| !nvdesk_core::state::monitor_binding(key).is_empty())
         .count();
 
-    let mut applied: Vec<PathBuf> = Vec::with_capacity(display_count);
-    let mut applied_sources: Vec<PathBuf> = Vec::with_capacity(display_count);
+    // (display index, processed file) so a partial pass can address the exact
+    // screen it picked for instead of wrapping a short list over the desktop.
+    let mut applied: Vec<(usize, PathBuf)> = Vec::with_capacity(selected.len());
+    let mut applied_sources: Vec<PathBuf> = Vec::with_capacity(selected.len());
     let mut first_id: Option<String> = None;
-    let mut attempts = 0;
     let mut skipped_not_cached = 0_usize;
     // One snapshot of the download caches for the whole scan: probing each
     // candidate on its own would re-list the directory every time.
     let mut cached_files = RemoteCacheIndex::default();
-    let max_attempts = rotation.pool_size();
 
-    while applied.len() < display_count && attempts < max_attempts {
-        attempts += 1;
-        let display = applied.len();
-        let binding = bindings.get(display).cloned().unwrap_or_default();
-        let candidate = match next_for_display(
-            rotation,
-            &binding,
-            &config.image.sources,
-            &mut cached_files,
-            mode,
-            &mut skipped_not_cached,
-        ) {
-            Some(candidate) => candidate,
-            None => break,
-        };
-        let source_input = candidate.display_source();
+    for &display in &selected {
+        let key = monitor_keys[display].clone();
+        let binding = nvdesk_core::state::monitor_binding(&key);
+        let manager = slots.manager_mut(&key);
+        let max_attempts = manager.pool_size();
+        let mut attempts = 0_usize;
 
-        // Instant path: take the file only if it is already on disk, otherwise
-        // hand the candidate back to the queue (the background prefetch will
-        // fetch it) and try the next one.
-        let resolved = if mode == SwitchMode::CachedOnly {
-            match cached_files.cached_path(&candidate) {
-                Some(path) => path,
-                None => {
-                    let reason = if candidate.is_local() {
-                        "local_image_missing"
-                    } else {
-                        "remote_image_not_cached"
-                    };
-                    tracing::debug!(
-                        id = %candidate.id,
-                        input = %source_input,
-                        reason,
-                        "wallpaper rotation skipped candidate"
-                    );
-                    rotation.defer(&candidate.id);
-                    skipped_not_cached += 1;
-                    continue;
+        while attempts < max_attempts {
+            attempts += 1;
+            let candidate = match next_for_display(
+                manager,
+                &binding,
+                &config.image.sources,
+                &mut cached_files,
+                mode,
+                &mut skipped_not_cached,
+            ) {
+                Some(candidate) => candidate,
+                None => break,
+            };
+            let source_input = candidate.display_source();
+
+            // Instant path: take the file only if it is already on disk, otherwise
+            // hand the candidate back to the queue (the background prefetch will
+            // fetch it) and try the next one.
+            let resolved = if mode == SwitchMode::CachedOnly {
+                match cached_files.cached_path(&candidate) {
+                    Some(path) => path,
+                    None => {
+                        let reason = if candidate.is_local() {
+                            "local_image_missing"
+                        } else {
+                            "remote_image_not_cached"
+                        };
+                        tracing::debug!(
+                            id = %candidate.id,
+                            input = %source_input,
+                            reason,
+                            "wallpaper rotation skipped candidate"
+                        );
+                        manager.defer(&candidate.id);
+                        skipped_not_cached += 1;
+                        continue;
+                    }
                 }
-            }
-        } else {
-            match candidate.resolve_local_path().await {
-                Ok(Some(path)) => path,
-                Ok(None) if matches!(candidate.origin, Origin::Rss) => {
-                    warn!(id = %candidate.id, input = %source_input, "skipping RSS image with no downloadable content");
-                    continue;
+            } else {
+                match candidate.resolve_local_path().await {
+                    Ok(Some(path)) => path,
+                    Ok(None) if matches!(candidate.origin, Origin::Rss) => {
+                        warn!(id = %candidate.id, input = %source_input, "skipping RSS image with no downloadable content");
+                        continue;
+                    }
+                    Ok(None) => {
+                        warn!(id = %candidate.id, input = %source_input, "skipping image candidate with no local path");
+                        continue;
+                    }
+                    Err(error) if matches!(candidate.origin, Origin::Rss) => {
+                        warn!(
+                            id = %candidate.id,
+                            input = %source_input,
+                            error = %error,
+                            "failed to resolve RSS image, skipping candidate"
+                        );
+                        continue;
+                    }
+                    Err(error) => {
+                        return Err(error)
+                            .with_context(|| format!("failed to resolve {}", source_input));
+                    }
                 }
-                Ok(None) => {
-                    warn!(id = %candidate.id, input = %source_input, "skipping image candidate with no local path");
-                    continue;
-                }
-                Err(error) if matches!(candidate.origin, Origin::Rss) => {
+            };
+
+            let processed = nvdesk_core::image_pipeline::prepare_for_output(
+                &resolved,
+                cache,
+                config.image.format,
+                config.image.jpeg_quality,
+            );
+            let processed = match processed {
+                Ok(path) => path,
+                Err(error) => {
                     warn!(
                         id = %candidate.id,
                         input = %source_input,
+                        path = %resolved.display(),
                         error = %error,
-                        "failed to resolve RSS image, skipping candidate"
+                        reason = "image_processing_failed",
+                        "skipping wallpaper candidate"
                     );
                     continue;
                 }
-                Err(error) => {
-                    return Err(error)
-                        .with_context(|| format!("failed to resolve {}", source_input));
-                }
-            }
-        };
+            };
 
-        let processed = nvdesk_core::image_pipeline::prepare_for_output(
-            &resolved,
-            cache,
-            config.image.format,
-            config.image.jpeg_quality,
-        );
-        let processed = match processed {
-            Ok(path) => path,
-            Err(error) => {
-                warn!(
-                    id = %candidate.id,
-                    input = %source_input,
-                    path = %resolved.display(),
-                    error = %error,
-                    reason = "image_processing_failed",
-                    "skipping wallpaper candidate"
-                );
-                continue;
+            slots.set_last_path(&key, &processed.to_string_lossy());
+            let screen_number = display + 1;
+            debug!(
+                screen = screen_number,
+                monitor = %key,
+                path = %processed.display(),
+                "wallpaper assigned to display"
+            );
+            if first_id.is_none() {
+                first_id = Some(candidate.id.clone());
             }
-        };
-
-        if first_id.is_none() {
-            first_id = Some(candidate.id.clone());
+            applied.push((display, processed));
+            applied_sources.push(resolved);
+            break;
         }
-        applied.push(processed);
-        applied_sources.push(resolved);
     }
 
     if applied.is_empty() {
         return Ok(None);
     }
 
-    let refs: Vec<&Path> = applied.iter().map(PathBuf::as_path).collect();
-    backend
-        .set_wallpapers(&refs)
-        .with_context(|| format!("failed to set wallpapers across {} display(s)", refs.len()))?;
+    match sink {
+        Sink::Shell => {
+            if only.is_none() && applied.len() == display_count {
+                // The whole desktop in one batch: a single COM call, and the
+                // list maps positionally onto the backend's enumeration order.
+                let refs: Vec<&Path> = applied.iter().map(|(_, path)| path.as_path()).collect();
+                backend.set_wallpapers(&refs).with_context(|| {
+                    format!("failed to set wallpapers across {} display(s)", refs.len())
+                })?;
+            } else {
+                // A partial pass (one display's clock fired): address exactly
+                // the displays a wallpaper was picked for, so a short list can
+                // never wrap onto a screen this pass was not asked to touch.
+                for (display, path) in &applied {
+                    backend
+                        .set_wallpaper_for_monitor(path, *display)
+                        .with_context(|| {
+                            format!("failed to set wallpaper on display {}", *display + 1)
+                        })?;
+                }
+            }
+        }
+        Sink::Engine { client } => {
+            let mut engine = client.lock().expect("nvdesk engine lock poisoned");
+            push_display_slots(
+                &mut |cmd| engine.send(cmd, false).map(|_| ()),
+                &applied,
+                config,
+            )?;
+        }
+    }
 
     // Every applied image was "used" — rotation and manual picks both feed the
     // picker's 最常用 sort. Keyed by the source file, which is what the picker
@@ -3976,7 +4682,7 @@ async fn switch_pass(
     // finds a local file. Deliberately fire-and-forget: the switch above has
     // already been applied.
     spawn_remote_prefetch(
-        rotation,
+        slots.all_candidates(),
         cache,
         config.image.format,
         config.image.jpeg_quality,
@@ -3985,7 +4691,7 @@ async fn switch_pass(
 
     info!(
         id = %first_id.as_deref().unwrap_or(""),
-        displays = refs.len(),
+        displays = applied.len(),
         bound_displays,
         mode = ?mode,
         skipped_not_cached,
@@ -4131,7 +4837,8 @@ fn next_for_display(
     }
 
     for candidate in rotation.candidates() {
-        if !nvdesk_core::monitor_collections::candidate_in_collections(&candidate, binding, sources) {
+        if !nvdesk_core::monitor_collections::candidate_in_collections(&candidate, binding, sources)
+        {
             tracing::debug!(
                 id = %candidate.id,
                 input = %candidate.display_source(),
@@ -4178,8 +4885,6 @@ fn next_for_display(
     rotation.next()
 }
 
-/// How far into the rotation queue the background pump looks per trigger.
-const PREFETCH_LOOKAHEAD: usize = 24;
 /// How many upcoming wallpapers to keep sitting on disk. A switch consumes up
 /// to one per display, so this is the buffer the instant switch lives off; it
 /// also caps how much the background stream pulls per trigger.
@@ -4201,30 +4906,14 @@ const PREFETCH_EMPTY_BACKOFF: Duration = Duration::from_secs(20);
 /// their processed output as well so a click does not have to transcode either.
 /// Runs off the switch path and never blocks it.
 fn spawn_remote_prefetch(
-    rotation: &RotationManager,
+    candidates: Vec<ImageCandidate>,
     cache: &CacheManager,
     output_format: nvdesk_core::config::OutputFormat,
     jpeg_quality: u8,
     freshly_skipped: usize,
 ) {
-    if rotation.pool_size() == 0 {
-        return;
-    }
-
     // Snapshot on the caller thread (cheap clones), do the disk probing and
     // the downloads inside the spawned task.
-    let queued = rotation.upcoming(PREFETCH_LOOKAHEAD);
-    let queued_ids: HashSet<String> = queued
-        .iter()
-        .map(|candidate| candidate.id.clone())
-        .collect();
-    let mut candidates = queued;
-    candidates.extend(
-        rotation
-            .candidates()
-            .into_iter()
-            .filter(|candidate| !queued_ids.contains(&candidate.id)),
-    );
     let cache = cache.clone();
 
     tokio::spawn(async move {
@@ -4373,16 +5062,16 @@ fn count_images_by_origin(candidates: &[ImageCandidate]) -> (u64, u64) {
 }
 
 fn merge_with_existing_remote_candidates(
-    rotation: &RotationManager,
+    existing: &[ImageCandidate],
     mut local_candidates: Vec<ImageCandidate>,
 ) -> Vec<ImageCandidate> {
     let mut seen: HashSet<String> = local_candidates
         .iter()
         .map(|candidate| candidate.id.clone())
         .collect();
-    for candidate in rotation.candidates() {
+    for candidate in existing {
         if matches!(candidate.origin, Origin::Rss) && seen.insert(candidate.id.clone()) {
-            local_candidates.push(candidate);
+            local_candidates.push(candidate.clone());
         }
     }
     local_candidates
@@ -4390,11 +5079,11 @@ fn merge_with_existing_remote_candidates(
 
 fn persist_state(
     state_store: &StateStore,
-    rotation: &RotationManager,
+    slots: &SlotStore,
     favorites: &[String],
     last_image_id: Option<String>,
 ) -> Result<()> {
-    let mut persisted = rotation.export_state();
+    let mut persisted = slots.export_state();
     persisted.favorites = favorites.to_vec();
     persisted.last_image_id = last_image_id;
     persisted.blocked_cache_keys = nvdesk_core::state::block_snapshot();
@@ -4492,8 +5181,8 @@ fn default_pictures_dir() -> Result<PathBuf> {
     if let Some(path) = nvdesk_core_dirs::picture_dir() {
         return Ok(path);
     }
-    let home =
-        nvdesk_core_dirs::home_dir().context("failed to resolve home directory for Pictures path")?;
+    let home = nvdesk_core_dirs::home_dir()
+        .context("failed to resolve home directory for Pictures path")?;
     Ok(home.join("Pictures"))
 }
 
@@ -4530,14 +5219,15 @@ fn ensure_config_exists_with_pictures(config_path: &Path, pictures_dir: &Path) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use image::{DynamicImage, ImageBuffer, ImageFormat, Rgba};
     use nvdesk_core::cache::CacheManager;
     use nvdesk_core::config::{
-        NvdeskConfig, ImageConfig, OutputFormat, RendererMode, ShaderColorSpace, ShaderConfig,
+        ImageConfig, NvdeskConfig, OutputFormat, RendererMode, ShaderColorSpace, ShaderConfig,
         ShaderDesktopScope, UpdaterConfig,
     };
     use nvdesk_core::sources::rss::test_support::{ResponseSpec, TestServer};
+    use nvdesk_core::state::PersistedSlot;
     use nvdesk_core::wallpaper::WallpaperBackend;
-    use image::{DynamicImage, ImageBuffer, ImageFormat, Rgba};
     use std::fs;
     use std::io::Cursor;
     use std::path::{Path, PathBuf};
@@ -4550,8 +5240,14 @@ mod tests {
     fn widget_days_from_civil_is_consistent() {
         assert_eq!(days_from_civil(1970, 1, 1), 0);
         assert_eq!(days_from_civil(1970, 1, 2), 1);
-        assert_eq!(days_from_civil(2024, 3, 1) - days_from_civil(2024, 1, 1), 60); // leap
-        assert_eq!(days_from_civil(2027, 1, 1) - days_from_civil(2026, 1, 1), 365);
+        assert_eq!(
+            days_from_civil(2024, 3, 1) - days_from_civil(2024, 1, 1),
+            60
+        ); // leap
+        assert_eq!(
+            days_from_civil(2027, 1, 1) - days_from_civil(2026, 1, 1),
+            365
+        );
     }
 
     #[cfg(windows)]
@@ -4576,8 +5272,14 @@ mod tests {
     fn widget_countdown_parses_target_and_handles_empty() {
         use windows_sys::Win32::Foundation::SYSTEMTIME;
         let today = SYSTEMTIME {
-            wYear: 2026, wMonth: 11, wDayOfWeek: 0, wDay: 22,
-            wHour: 0, wMinute: 0, wSecond: 0, wMilliseconds: 0,
+            wYear: 2026,
+            wMonth: 11,
+            wDayOfWeek: 0,
+            wDay: 22,
+            wHour: 0,
+            wMinute: 0,
+            wSecond: 0,
+            wMilliseconds: 0,
         };
         let line = countdown_line("2026-12-01 发版", &today);
         assert!(line.contains("9 天"), "{line}");
@@ -4596,9 +5298,9 @@ mod tests {
         // All three must resolve the 1st to Monday-first column 6 (Sunday).
         assert_eq!(first_weekday_of_month(0, 22), 6); // today Sun, 22nd
         assert_eq!(first_weekday_of_month(1, 23), 6); // today Mon, 23rd
-        assert_eq!(first_weekday_of_month(0, 1), 6);  // today IS the 1st
-        // 2026-12-01 was a Tuesday -> Monday-first column 1.
-        // e.g. today 2026-12-24 is a Thursday (Sunday-based 4).
+        assert_eq!(first_weekday_of_month(0, 1), 6); // today IS the 1st
+                                                     // 2026-12-01 was a Tuesday -> Monday-first column 1.
+                                                     // e.g. today 2026-12-24 is a Thursday (Sunday-based 4).
         assert_eq!(first_weekday_of_month(4, 24), 1);
         // Defensive: day 0 must not underflow.
         assert_eq!(first_weekday_of_month(0, 0), 6);
@@ -4609,8 +5311,14 @@ mod tests {
     fn widget_calendar_month_grid_has_weekday_header_and_today_marker() {
         use windows_sys::Win32::Foundation::SYSTEMTIME;
         let st = SYSTEMTIME {
-            wYear: 2026, wMonth: 11, wDayOfWeek: 0, wDay: 22,
-            wHour: 0, wMinute: 0, wSecond: 0, wMilliseconds: 0,
+            wYear: 2026,
+            wMonth: 11,
+            wDayOfWeek: 0,
+            wDay: 22,
+            wHour: 0,
+            wMinute: 0,
+            wSecond: 0,
+            wMilliseconds: 0,
         };
         let grid = calendar_month_grid(&st);
         assert!(grid.contains("2026年11月22日"), "{grid}");
@@ -4625,8 +5333,14 @@ mod tests {
         use windows_sys::Win32::Foundation::SYSTEMTIME;
         // Any month whose 1st is not Monday exercises the leading pad cells.
         let st = SYSTEMTIME {
-            wYear: 2026, wMonth: 11, wDayOfWeek: 0, wDay: 22,
-            wHour: 0, wMinute: 0, wSecond: 0, wMilliseconds: 0,
+            wYear: 2026,
+            wMonth: 11,
+            wDayOfWeek: 0,
+            wDay: 22,
+            wHour: 0,
+            wMinute: 0,
+            wSecond: 0,
+            wMilliseconds: 0,
         };
         let grid = calendar_month_grid(&st);
         // Header + weekday label, then the month rows. Every full row is
@@ -4635,7 +5349,11 @@ mod tests {
         let rows: Vec<&str> = grid.lines().skip(2).collect();
         assert!(rows.len() >= 2, "{grid}");
         for row in &rows[..rows.len() - 1] {
-            assert_eq!(row.chars().count(), 34, "row width mismatch: {row:?}\n{grid}");
+            assert_eq!(
+                row.chars().count(),
+                34,
+                "row width mismatch: {row:?}\n{grid}"
+            );
         }
         assert!(rows[rows.len() - 1].chars().count() <= 34, "{grid}");
     }
@@ -4853,27 +5571,18 @@ mod tests {
             None,
         );
 
-        let mut rotation = RotationManager::new();
-        rotation.rebuild_pool(vec![current, next]);
-        rotation.restore_state(&PersistedState {
-            remaining_queue: vec!["current".to_string(), "next".to_string()],
-            shown_ids: Vec::new(),
-            last_image_id: None,
-            favorites: Vec::new(),
-            blocked_cache_keys: Vec::new(),
-            monitor_profiles: Vec::new(),
-            monitor_order: Vec::new(),
-            wallpaper_order: Vec::new(),
-            wallpaper_usage: Vec::new(),
-        });
+        let mut slots =
+            slots_with_display_queues(vec![current, next], &[("显示器 1", &["current", "next"])]);
 
         let backend = RecordingBackend::default();
         let selected = try_switch_once(
-            &mut rotation,
+            &mut slots,
             &cache,
             &backend,
+            &Sink::Shell,
             &config,
             SwitchMode::AllowDownload,
+            None,
         )
         .await
         .unwrap();
@@ -4920,31 +5629,20 @@ mod tests {
         let local =
             ImageCandidate::local("local".to_string(), Origin::Directory, fallback_local, None);
 
-        let mut rotation = RotationManager::new();
-        rotation.rebuild_pool(vec![failed, good, local]);
-        rotation.restore_state(&PersistedState {
-            remaining_queue: vec![
-                "failed".to_string(),
-                "good".to_string(),
-                "local".to_string(),
-            ],
-            shown_ids: Vec::new(),
-            last_image_id: None,
-            favorites: Vec::new(),
-            blocked_cache_keys: Vec::new(),
-            monitor_profiles: Vec::new(),
-            monitor_order: Vec::new(),
-            wallpaper_order: Vec::new(),
-            wallpaper_usage: Vec::new(),
-        });
+        let mut slots = slots_with_display_queues(
+            vec![failed, good, local],
+            &[("显示器 1", &["failed", "good", "local"])],
+        );
 
         let backend = RecordingBackend::default();
         let selected = try_switch_once(
-            &mut rotation,
+            &mut slots,
             &cache,
             &backend,
+            &Sink::Shell,
             &config,
             SwitchMode::AllowDownload,
+            None,
         )
         .await
         .unwrap();
@@ -4969,31 +5667,30 @@ mod tests {
             fs::write(path, tiny_png_bytes()).unwrap();
         }
 
-        let mut rotation = RotationManager::new();
-        rotation.rebuild_pool(vec![
-            ImageCandidate::local("a".to_string(), Origin::Directory, img_a, None),
-            ImageCandidate::local("b".to_string(), Origin::Directory, img_b, None),
-            ImageCandidate::local("c".to_string(), Origin::Directory, img_c, None),
-        ]);
-        rotation.restore_state(&PersistedState {
-            remaining_queue: vec!["a".to_string(), "b".to_string(), "c".to_string()],
-            shown_ids: Vec::new(),
-            last_image_id: None,
-            favorites: Vec::new(),
-            blocked_cache_keys: Vec::new(),
-            monitor_profiles: Vec::new(),
-            monitor_order: Vec::new(),
-            wallpaper_order: Vec::new(),
-            wallpaper_usage: Vec::new(),
-        });
+        // Three screens, each with its own pinned queue, so the batch is
+        // exactly one wallpaper per monitor and all three differ.
+        let mut slots = slots_with_display_queues(
+            vec![
+                ImageCandidate::local("a".to_string(), Origin::Directory, img_a, None),
+                ImageCandidate::local("b".to_string(), Origin::Directory, img_b, None),
+                ImageCandidate::local("c".to_string(), Origin::Directory, img_c, None),
+            ],
+            &[
+                ("显示器 1", &["a"]),
+                ("显示器 2", &["b"]),
+                ("显示器 3", &["c"]),
+            ],
+        );
 
         let backend = RecordingBackend::with_monitors(3);
         let selected = try_switch_once(
-            &mut rotation,
+            &mut slots,
             &cache,
             &backend,
+            &Sink::Shell,
             &config,
             SwitchMode::AllowDownload,
+            None,
         )
         .await
         .unwrap();
@@ -5008,6 +5705,91 @@ mod tests {
         assert_eq!(batches.len(), 1, "one set_wallpapers call expected");
         assert_eq!(batches[0].len(), 3, "one wallpaper per monitor expected");
         assert!(batches[0].iter().all(|p| p.exists()));
+    }
+
+    /// One display's rotation clock firing changes only that display: the tick
+    /// path applies a single wallpaper instead of re-batching the desktop.
+    #[tokio::test]
+    async fn one_displays_clock_changes_only_that_display() {
+        let tmp = tempdir().unwrap();
+        let config = test_config(tmp.path());
+        let cache = CacheManager::new(&config).unwrap();
+
+        let img_a = tmp.path().join("a.png");
+        let img_b = tmp.path().join("b.png");
+        for path in [&img_a, &img_b] {
+            fs::write(path, tiny_png_bytes()).unwrap();
+        }
+
+        let mut slots = slots_with_display_queues(
+            vec![
+                ImageCandidate::local("a".to_string(), Origin::Directory, img_a, None),
+                ImageCandidate::local("b".to_string(), Origin::Directory, img_b.clone(), None),
+            ],
+            &[("显示器 1", &["a"]), ("显示器 2", &["b"])],
+        );
+
+        let backend = RecordingBackend::with_monitors(2);
+        let selected = try_switch_once(
+            &mut slots,
+            &cache,
+            &backend,
+            &Sink::Shell,
+            &config,
+            SwitchMode::AllowDownload,
+            Some(&["显示器 2".to_string()]),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(selected, Some("b".to_string()));
+        assert_eq!(backend.calls(), 1, "only the due display is applied");
+        assert!(backend.batches().is_empty(), "no whole-desktop batch");
+        assert_eq!(backend.single_calls(), vec![img_b]);
+    }
+
+    /// Two displays with their own cursors advance independently: every pass
+    /// moves both screens and neither consumes the other's queue.
+    #[tokio::test]
+    async fn displays_advance_their_own_cursors() {
+        let tmp = tempdir().unwrap();
+        let config = test_config(tmp.path());
+        let cache = CacheManager::new(&config).unwrap();
+
+        let img_a = tmp.path().join("a.png");
+        let img_b = tmp.path().join("b.png");
+        let img_c = tmp.path().join("c.png");
+        for path in [&img_a, &img_b, &img_c] {
+            fs::write(path, tiny_png_bytes()).unwrap();
+        }
+
+        let mut slots = slots_with_display_queues(
+            vec![
+                ImageCandidate::local("a".to_string(), Origin::Directory, img_a.clone(), None),
+                ImageCandidate::local("b".to_string(), Origin::Directory, img_b.clone(), None),
+                ImageCandidate::local("c".to_string(), Origin::Directory, img_c.clone(), None),
+            ],
+            &[("显示器 1", &["a", "b"]), ("显示器 2", &["b", "c"])],
+        );
+
+        let backend = RecordingBackend::with_monitors(2);
+        for expected in [
+            vec![img_a.clone(), img_b.clone()],
+            vec![img_b.clone(), img_c.clone()],
+        ] {
+            try_switch_once(
+                &mut slots,
+                &cache,
+                &backend,
+                &Sink::Shell,
+                &config,
+                SwitchMode::CachedOnly,
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(backend.batches().last().cloned(), Some(expected));
+        }
     }
 
     /// A backend with fixed, non-default display ids, so a test's collection
@@ -5081,32 +5863,21 @@ mod tests {
             extensions: None,
         }];
 
-        let mut rotation = RotationManager::new();
-        rotation.rebuild_pool(vec![
-            ImageCandidate::local("in-a".to_string(), Origin::Directory, in_a.clone(), None),
-            ImageCandidate::local(
-                "outside".to_string(),
-                Origin::Directory,
-                outside.clone(),
-                None,
-            ),
-            ImageCandidate::local("in-b".to_string(), Origin::Directory, in_b, None),
-        ]);
-        rotation.restore_state(&PersistedState {
-            remaining_queue: vec![
-                "in-a".to_string(),
-                "outside".to_string(),
-                "in-b".to_string(),
+        // The bound display's own queue holds its collection; the other screen
+        // draws from a queue of its own.
+        let mut slots = slots_with_display_queues(
+            vec![
+                ImageCandidate::local("in-a".to_string(), Origin::Directory, in_a.clone(), None),
+                ImageCandidate::local(
+                    "outside".to_string(),
+                    Origin::Directory,
+                    outside.clone(),
+                    None,
+                ),
+                ImageCandidate::local("in-b".to_string(), Origin::Directory, in_b, None),
             ],
-            shown_ids: Vec::new(),
-            last_image_id: None,
-            favorites: Vec::new(),
-            blocked_cache_keys: Vec::new(),
-            monitor_profiles: Vec::new(),
-            monitor_order: Vec::new(),
-            wallpaper_order: Vec::new(),
-            wallpaper_usage: Vec::new(),
-        });
+            &[("bound-test-0", &["in-a"]), ("bound-test-1", &["outside"])],
+        );
 
         // Display "bound-test-0" was manually switched to a wallpaper from the
         // collection folder before, so it follows that collection now; the
@@ -5122,11 +5893,13 @@ mod tests {
 
         let backend = KeyedBackend::new(&["bound-test-0", "bound-test-1"]);
         let selected = try_switch_once(
-            &mut rotation,
+            &mut slots,
             &cache,
             &backend,
+            &Sink::Shell,
             &config,
             SwitchMode::AllowDownload,
+            None,
         )
         .await
         .unwrap();
@@ -5160,24 +5933,26 @@ mod tests {
             extensions: None,
         }];
 
-        let mut rotation = RotationManager::new();
-        rotation.rebuild_pool(vec![ImageCandidate::local(
-            "outside".to_string(),
-            Origin::Directory,
-            outside.clone(),
-            None,
-        )]);
-        rotation.restore_state(&PersistedState {
-            remaining_queue: vec!["outside".to_string()],
-            shown_ids: Vec::new(),
-            last_image_id: None,
-            favorites: Vec::new(),
-            blocked_cache_keys: Vec::new(),
-            monitor_profiles: Vec::new(),
-            monitor_order: Vec::new(),
-            wallpaper_order: Vec::new(),
-            wallpaper_usage: Vec::new(),
-        });
+        let mut slots = slot_store_with_state(
+            vec![ImageCandidate::local(
+                "outside".to_string(),
+                Origin::Directory,
+                outside.clone(),
+                None,
+            )],
+            &nvdesk_core::state::PersistedState {
+                remaining_queue: vec!["outside".to_string()],
+                shown_ids: Vec::new(),
+                last_image_id: None,
+                favorites: Vec::new(),
+                blocked_cache_keys: Vec::new(),
+                monitor_profiles: Vec::new(),
+                monitor_order: Vec::new(),
+                wallpaper_order: Vec::new(),
+                wallpaper_usage: Vec::new(),
+                slots: Vec::new(),
+            },
+        );
 
         // The display follows a collection with no candidates in the pool.
         nvdesk_core::state::record_monitor_apply(
@@ -5189,11 +5964,13 @@ mod tests {
 
         let backend = KeyedBackend::new(&["fallback-test-0"]);
         let selected = try_switch_once(
-            &mut rotation,
+            &mut slots,
             &cache,
             &backend,
+            &Sink::Shell,
             &config,
             SwitchMode::AllowDownload,
+            None,
         )
         .await
         .unwrap();
@@ -5238,27 +6015,20 @@ mod tests {
             None,
         );
 
-        let mut rotation = RotationManager::new();
-        rotation.rebuild_pool(vec![uncached, cached]);
-        rotation.restore_state(&PersistedState {
-            remaining_queue: vec!["uncached".to_string(), "cached".to_string()],
-            shown_ids: Vec::new(),
-            last_image_id: None,
-            favorites: Vec::new(),
-            blocked_cache_keys: Vec::new(),
-            monitor_profiles: Vec::new(),
-            monitor_order: Vec::new(),
-            wallpaper_order: Vec::new(),
-            wallpaper_usage: Vec::new(),
-        });
+        let mut slots = slots_with_display_queues(
+            vec![uncached, cached],
+            &[("显示器 1", &["uncached", "cached"])],
+        );
 
         let backend = RecordingBackend::default();
         let selected = try_switch_once(
-            &mut rotation,
+            &mut slots,
             &cache,
             &backend,
+            &Sink::Shell,
             &config,
             SwitchMode::CachedOnly,
+            None,
         )
         .await
         .unwrap();
@@ -5275,14 +6045,12 @@ mod tests {
             "the cached file is applied right away"
         );
 
-        // The candidate that was skipped is not burnt: it is still queued, so a
-        // later switch picks it up once the background prefetch has it.
-        let queued: Vec<String> = rotation
-            .upcoming(10)
-            .into_iter()
-            .map(|candidate| candidate.id)
-            .collect();
-        assert_eq!(queued, vec!["uncached".to_string()]);
+        // The candidate that was skipped is not burnt: it is still queued for
+        // that display, so a later switch picks it up once the prefetch has it.
+        assert_eq!(
+            slots.slot_upcoming_ids("显示器 1", 10),
+            vec!["uncached".to_string()]
+        );
     }
 
     #[tokio::test]
@@ -5301,27 +6069,31 @@ mod tests {
             download_dir,
             None,
         );
-        let mut rotation = RotationManager::new();
-        rotation.rebuild_pool(vec![only]);
-        rotation.restore_state(&PersistedState {
-            remaining_queue: vec!["only".to_string()],
-            shown_ids: Vec::new(),
-            last_image_id: None,
-            favorites: Vec::new(),
-            blocked_cache_keys: Vec::new(),
-            monitor_profiles: Vec::new(),
-            monitor_order: Vec::new(),
-            wallpaper_order: Vec::new(),
-            wallpaper_usage: Vec::new(),
-        });
+        let mut slots = slot_store_with_state(
+            vec![only],
+            &nvdesk_core::state::PersistedState {
+                remaining_queue: vec!["only".to_string()],
+                shown_ids: Vec::new(),
+                last_image_id: None,
+                favorites: Vec::new(),
+                blocked_cache_keys: Vec::new(),
+                monitor_profiles: Vec::new(),
+                monitor_order: Vec::new(),
+                wallpaper_order: Vec::new(),
+                wallpaper_usage: Vec::new(),
+                slots: Vec::new(),
+            },
+        );
 
         let backend = RecordingBackend::default();
         let selected = try_switch_once(
-            &mut rotation,
+            &mut slots,
             &cache,
             &backend,
+            &Sink::Shell,
             &config,
             SwitchMode::CachedOnly,
+            None,
         )
         .await
         .unwrap();
@@ -5352,8 +6124,7 @@ mod tests {
         )
         .unwrap();
 
-        let mut rotation = RotationManager::new();
-        rotation.rebuild_pool(
+        let slots = slot_store_with_state(
             ["/one.png", "/two.png", "/three.png", "/already.png"]
                 .iter()
                 .map(|path| {
@@ -5365,26 +6136,27 @@ mod tests {
                     )
                 })
                 .collect(),
+            &nvdesk_core::state::PersistedState {
+                remaining_queue: vec![
+                    "one".to_string(),
+                    "two".to_string(),
+                    "three".to_string(),
+                    "already".to_string(),
+                ],
+                shown_ids: Vec::new(),
+                last_image_id: None,
+                favorites: Vec::new(),
+                blocked_cache_keys: Vec::new(),
+                monitor_profiles: Vec::new(),
+                monitor_order: Vec::new(),
+                wallpaper_order: Vec::new(),
+                wallpaper_usage: Vec::new(),
+                slots: Vec::new(),
+            },
         );
-        rotation.restore_state(&PersistedState {
-            remaining_queue: vec![
-                "one".to_string(),
-                "two".to_string(),
-                "three".to_string(),
-                "already".to_string(),
-            ],
-            shown_ids: Vec::new(),
-            last_image_id: None,
-            favorites: Vec::new(),
-            blocked_cache_keys: Vec::new(),
-            monitor_profiles: Vec::new(),
-            monitor_order: Vec::new(),
-            wallpaper_order: Vec::new(),
-            wallpaper_usage: Vec::new(),
-        });
 
         spawn_remote_prefetch(
-            &rotation,
+            slots.all_candidates(),
             &_cache,
             nvdesk_core::config::OutputFormat::Png,
             90,
@@ -5442,6 +6214,10 @@ mod tests {
         fn batches(&self) -> Vec<Vec<PathBuf>> {
             self.batches.lock().unwrap().clone()
         }
+
+        fn single_calls(&self) -> Vec<PathBuf> {
+            self.calls.lock().unwrap().clone()
+        }
     }
 
     impl WallpaperBackend for RecordingBackend {
@@ -5465,6 +6241,292 @@ mod tests {
                 .push(wallpapers.iter().map(|p| p.to_path_buf()).collect());
             Ok(())
         }
+    }
+
+    #[test]
+    fn media_slot_command_addresses_the_right_display() {
+        use nvdesk_bridge::abi::{
+            NV_EFFECT_CLOUDS, NV_EFFECT_NONE, NV_EFFECT_RAIN, NV_SET_MEDIA_FLAGS_CLOUDS,
+            NV_SET_MEDIA_SLOT,
+        };
+        use nvdesk_core::config::VideoEffect;
+
+        let cmd = media_slot_cmd(Path::new(r"C:\pics\a.jpg"), 2, VideoEffect::Clouds, 1500);
+        assert_eq!(cmd.type_, NV_SET_MEDIA_SLOT);
+        assert_eq!(cmd.monitor, 3, "slots are 1-based display indices");
+        assert_eq!(cmd.path_str(), r"C:\pics\a.jpg");
+        assert_eq!(cmd.rgba, NV_EFFECT_CLOUDS, "the effect id rides in rgba");
+        assert_eq!(
+            cmd.flags & NV_SET_MEDIA_FLAGS_CLOUDS,
+            NV_SET_MEDIA_FLAGS_CLOUDS,
+            "clouds also keep the legacy bit for older engines"
+        );
+        assert_eq!(cmd.a[3], 1500);
+
+        // A different overlay travels by id alone.
+        let rain = media_slot_cmd(Path::new(r"C:\pics\r.jpg"), 1, VideoEffect::Rain, 800);
+        assert_eq!(rain.rgba, NV_EFFECT_RAIN);
+        assert_eq!(rain.flags, 0);
+        assert_eq!(rain.a[3], 800);
+
+        // No effect at all: a deliberately still frame.
+        let plain = media_slot_cmd(Path::new(r"C:\pics\b.jpg"), 0, VideoEffect::None, 900);
+        assert_eq!(plain.monitor, 1);
+        assert_eq!(plain.rgba, NV_EFFECT_NONE);
+        assert_eq!(plain.flags, 0);
+        assert_eq!(plain.a[3], 0);
+
+        // An out-of-range speed is clamped instead of reaching the engine raw.
+        assert_eq!(
+            media_slot_cmd(Path::new("x"), 0, VideoEffect::Snow, 9000).a[3],
+            4000
+        );
+    }
+
+    fn healed(seconds_ago: u64) -> Option<std::time::Instant> {
+        Some(std::time::Instant::now() - Duration::from_secs(seconds_ago))
+    }
+
+    #[test]
+    fn a_lost_engine_with_known_wallpapers_is_healed_once() {
+        let never = None;
+        assert!(
+            should_heal(0, 3, never),
+            "an engine with no slots while we know three wallpapers"
+        );
+        assert!(
+            !should_heal(2, 3, never),
+            "a healthy engine must be left alone"
+        );
+        assert!(
+            !should_heal(0, 0, never),
+            "nothing to restore is not worth a pass"
+        );
+        // Cooldown: just restored, so the next poll waits.
+        assert!(!should_heal(0, 3, healed(5)));
+        assert!(
+            should_heal(0, 3, healed(31)),
+            "after the cooldown it retries"
+        );
+    }
+
+    /// A manual pick reaches every display through the shell backend and is
+    /// remembered per display (clock armed, history recorded).
+    #[test]
+    fn a_manual_pick_applies_to_every_display() {
+        let tmp = tempdir().unwrap();
+        let img = tmp.path().join("pick.png");
+        fs::write(&img, tiny_png_bytes()).unwrap();
+        let config = test_config(tmp.path());
+        let backend = RecordingBackend::with_monitors(2);
+        let no_renderer: Option<VideoRenderer> = None;
+        let mut slots = SlotStore::new();
+
+        apply_manual_wallpaper(
+            ActiveMode::Image,
+            &img,
+            None,
+            &backend,
+            &no_renderer,
+            &mut slots,
+            &config,
+        )
+        .unwrap();
+
+        assert_eq!(backend.batches().len(), 1, "one whole-desktop batch");
+        assert_eq!(backend.batches()[0].len(), 1, "the same picture everywhere");
+        let later = std::time::Instant::now() + Duration::from_secs(400);
+        assert_eq!(
+            slots.due_keys(later).len(),
+            2,
+            "both displays got their clock restarted"
+        );
+    }
+
+    /// Addressing one display must not touch the others.
+    #[test]
+    fn a_manual_pick_on_one_display_leaves_the_other_alone() {
+        let tmp = tempdir().unwrap();
+        let img = tmp.path().join("pick.png");
+        fs::write(&img, tiny_png_bytes()).unwrap();
+        let config = test_config(tmp.path());
+        let backend = RecordingBackend::with_monitors(2);
+        let no_renderer: Option<VideoRenderer> = None;
+        let mut slots = SlotStore::new();
+
+        apply_manual_wallpaper(
+            ActiveMode::Image,
+            &img,
+            Some("显示器 2"),
+            &backend,
+            &no_renderer,
+            &mut slots,
+            &config,
+        )
+        .unwrap();
+
+        assert_eq!(backend.calls(), 1, "only the addressed display is applied");
+        assert!(backend.batches().is_empty(), "no whole-desktop batch");
+        let later = std::time::Instant::now() + Duration::from_secs(400);
+        assert_eq!(slots.due_keys(later), vec!["显示器 2".to_string()]);
+    }
+
+    /// An unknown display id is an error, not a silent no-op.
+    #[test]
+    fn a_manual_pick_on_a_missing_display_is_an_error() {
+        let tmp = tempdir().unwrap();
+        let img = tmp.path().join("pick.png");
+        fs::write(&img, tiny_png_bytes()).unwrap();
+        let config = test_config(tmp.path());
+        let backend = RecordingBackend::with_monitors(1);
+        let no_renderer: Option<VideoRenderer> = None;
+        let mut slots = SlotStore::new();
+
+        assert!(apply_manual_wallpaper(
+            ActiveMode::Image,
+            &img,
+            Some("gone"),
+            &backend,
+            &no_renderer,
+            &mut slots,
+            &config,
+        )
+        .is_err());
+    }
+
+    /// `screenEffects` is positional: entry i belongs to display i+1 in the
+    /// engine's numbering, and screens past the list keep the global effect.
+    #[test]
+    fn each_screen_can_carry_its_own_effect() {
+        let tmp = tempdir().unwrap();
+        let mut config = test_config(tmp.path());
+        config.video.effect = nvdesk_core::config::VideoEffect::Clouds;
+        config.video.screen_effects = vec![
+            nvdesk_core::config::VideoEffect::Rain,
+            nvdesk_core::config::VideoEffect::None,
+        ];
+
+        assert_eq!(
+            effect_for_display(&config, 1),
+            nvdesk_core::config::VideoEffect::Rain
+        );
+        assert_eq!(
+            effect_for_display(&config, 2),
+            nvdesk_core::config::VideoEffect::None
+        );
+        assert_eq!(
+            effect_for_display(&config, 3),
+            nvdesk_core::config::VideoEffect::Clouds,
+            "screens without an entry fall back to the global effect"
+        );
+    }
+
+    /// A switch pass pushes exactly one slot command per display it picked for,
+    /// addressed by the display's 1-based index.
+    #[test]
+    fn engine_slots_get_one_command_per_display() {
+        use nvdesk_bridge::abi::NV_SET_MEDIA_FLAGS_CLOUDS;
+
+        let tmp = tempdir().unwrap();
+        let mut config = test_config(tmp.path());
+        config.video.effect = nvdesk_core::config::VideoEffect::Clouds;
+        config.video.effect_speed = 1500;
+
+        let applied = vec![(0, PathBuf::from("a.jpg")), (2, PathBuf::from("c.jpg"))];
+        let mut sent = Vec::new();
+        push_display_slots(
+            &mut |cmd| {
+                sent.push(*cmd);
+                Ok(())
+            },
+            &applied,
+            &config,
+        )
+        .unwrap();
+
+        assert_eq!(sent.len(), 2, "one command per display, nothing else");
+        assert_eq!(sent[0].type_, nvdesk_bridge::abi::NV_SET_MEDIA_SLOT);
+        assert_eq!(sent[0].monitor, 1);
+        assert_eq!(sent[0].path_str(), "a.jpg");
+        assert_eq!(sent[1].monitor, 3, "the index is 1-based per display");
+        assert_eq!(sent[1].path_str(), "c.jpg");
+        for cmd in &sent {
+            assert_eq!(
+                cmd.flags & NV_SET_MEDIA_FLAGS_CLOUDS,
+                NV_SET_MEDIA_FLAGS_CLOUDS
+            );
+            assert_eq!(cmd.a[3], 1500);
+        }
+    }
+
+    /// A failing send stops the pass instead of silently skipping screens.
+    #[test]
+    fn a_failing_slot_send_reports_the_error() {
+        let tmp = tempdir().unwrap();
+        let config = test_config(tmp.path());
+        let applied = vec![(0, PathBuf::from("a.jpg"))];
+        let mut calls = 0_usize;
+        let result = push_display_slots(
+            &mut |_cmd| {
+                calls += 1;
+                Err(anyhow::anyhow!("pipe gone"))
+            },
+            &applied,
+            &config,
+        );
+        assert!(result.is_err());
+        assert_eq!(calls, 1, "the failing display was attempted");
+    }
+
+    #[test]
+    fn per_display_rotation_follows_the_renderer() {
+        let tmp = tempdir().unwrap();
+        let mut config = test_config(tmp.path());
+        assert!(rotates_per_display(ActiveMode::Image, &config));
+        assert!(!rotates_per_display(ActiveMode::Shader, &config));
+
+        // Still-wallpaper media mode rotates; a configured video playlist owns
+        // the single media path and must be left alone.
+        assert!(rotates_per_display(ActiveMode::Video, &config));
+        config
+            .video
+            .sources
+            .push(nvdesk_core::config::VideoSourceConfig::Directory {
+                path: PathBuf::from("videos"),
+                recursive: true,
+            });
+        assert!(!rotates_per_display(ActiveMode::Video, &config));
+    }
+
+    /// A slot store with one shared queue: the shape these tests had before
+    /// per-display slots existed (a single rotation manager).
+    fn slot_store_with_state(candidates: Vec<ImageCandidate>, state: &PersistedState) -> SlotStore {
+        let mut slots = SlotStore::new();
+        slots.rebuild_pools(candidates);
+        slots.restore_shared_queue(&state.remaining_queue, &state.shown_ids);
+        slots
+    }
+
+    /// A slot store whose per-display queues are pinned, so a test says exactly
+    /// what each screen shows instead of depending on the cycle shuffle.
+    fn slots_with_display_queues(
+        candidates: Vec<ImageCandidate>,
+        queues: &[(&str, &[&str])],
+    ) -> SlotStore {
+        let mut slots = SlotStore::new();
+        slots.rebuild_pools(candidates);
+        let saved: Vec<PersistedSlot> = queues
+            .iter()
+            .map(|(key, queue)| PersistedSlot {
+                monitor_key: (*key).to_string(),
+                monitor_name: String::new(),
+                remaining_queue: queue.iter().map(|id| (*id).to_string()).collect(),
+                shown_ids: Vec::new(),
+                last_path: None,
+            })
+            .collect();
+        slots.restore_slots(&saved);
+        slots
     }
 
     fn test_config(base: &Path) -> NvdeskConfig {
@@ -5608,7 +6670,8 @@ mod tests {
 
         set_hcl_section_enabled(&path, "stocks", true).expect("flip stocks");
 
-        let loaded = nvdesk_core::config::load_from_path_with_warnings(&path).expect("parse config");
+        let loaded =
+            nvdesk_core::config::load_from_path_with_warnings(&path).expect("parse config");
         assert!(loaded.config.stocks.enabled);
         assert_eq!(loaded.config.stocks.value, "1.000001");
         assert_eq!(loaded.config.stocks.refresh_sec, 60);

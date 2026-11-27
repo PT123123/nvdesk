@@ -27,7 +27,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tracing::{info, warn};
 use windows_sys::Win32::Foundation::POINT;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
-use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
+use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForSystem, MDT_EFFECTIVE_DPI};
 use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
 
 // --- panel geometry constants ------------------------------------------------
@@ -50,15 +50,42 @@ fn ceil_div(a: i32, b: i32) -> i32 {
 
 /// Physical-pixel scale of the self-drawn icon layer (96 DPI = 1.0). The
 /// daemon and the card painter are Per-Monitor-V2 aware, so a fixed 96x116
-/// grid makes icons and labels tiny on a 125%/150% laptop screen. The painter
-/// reads the same scale from the system DPI, so geometry and drawing stay in
-/// step. Clamped to avoid absurd layouts on exotic DPI settings.
+/// grid makes icons and labels tiny on a 125%/150% laptop screen. Clamped to
+/// avoid absurd layouts on exotic DPI settings.
 pub fn ui_scale() -> f32 {
-    let dpi = unsafe { GetDpiForSystem() } as f32;
-    if dpi <= 0.0 {
+    dpi_to_scale(unsafe { GetDpiForSystem() })
+}
+
+fn dpi_to_scale(dpi: u32) -> f32 {
+    if dpi == 0 {
         1.0
     } else {
-        (dpi / 96.0).clamp(1.0, 2.5)
+        (dpi as f32 / 96.0).clamp(1.0, 2.5)
+    }
+}
+
+/// Scale for a SPECIFIC monitor. `GetDpiForSystem` reports the primary
+/// monitor's DPI even in a Per-Monitor-V2 process: on a mixed-DPI desktop the
+/// cards were always laid out at the primary's scale, so a 200% screen got
+/// 96x116 physical-pixel cells (48x58 logical) and the painter shrank with
+/// them. Ask the monitor we are actually arranging instead.
+pub fn ui_scale_for_monitor(hmonitor: isize) -> f32 {
+    let mut dpi_x = 0u32;
+    let mut dpi_y = 0u32;
+    if hmonitor != 0
+        && unsafe {
+            GetDpiForMonitor(
+                hmonitor as *mut std::ffi::c_void,
+                MDT_EFFECTIVE_DPI,
+                &mut dpi_x,
+                &mut dpi_y,
+            )
+        } == 0
+        && dpi_x > 0
+    {
+        dpi_to_scale(dpi_x)
+    } else {
+        ui_scale()
     }
 }
 
@@ -103,8 +130,12 @@ impl GroupSpec {
 }
 
 /// Organizer-wide knobs that are not per-card.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct OrganizerOptions {
+    /// Physical-pixel scale of the card grid. `arrange_*` fills this from the
+    /// target monitor so layout and painting use one value; callers/tests may
+    /// leave it at 1.0.
+    pub scale: f32,
     /// Card fill opacity (0..=255).
     pub fill_alpha: u8,
     /// Names/extensions left untouched (`*.tmp`, `desktop.ini`, ...).
@@ -116,7 +147,7 @@ pub struct OrganizerOptions {
 
 impl Default for OrganizerOptions {
     fn default() -> Self {
-        Self { fill_alpha: 52, ignored: Vec::new(), overrides: Vec::new() }
+        Self { scale: 1.0, fill_alpha: 52, ignored: Vec::new(), overrides: Vec::new() }
     }
 }
 
@@ -467,6 +498,10 @@ pub struct Panel {
     pub title: String,
     /// Raw card title (no "· N 项") — drag-to-regroup matches on this.
     pub group_title: String,
+    /// Stable persistence key: `"{group_title}#{chunk_index}"`. Unlike the
+    /// display title it does not contain the item count, so adding/removing a
+    /// desktop file cannot invalidate a drag-moved card's saved offset.
+    pub layout_key: String,
     /// Rounded-rect (left, top, right, bottom) in list-view client coords.
     pub rect_client: (i32, i32, i32, i32),
     /// Same rect in screen coordinates.
@@ -520,15 +555,22 @@ fn compute_panels(
     let (sx, sy) = (snap.spacing.0.max(8), snap.spacing.1.max(8));
     let (lx, ly) = snap.lattice;
     let (_m_left, m_top, m_right, m_bottom) = monitor_client;
+    // The title strip and padding are design pixels; at 200% the painted
+    // header is twice as tall, so the reserved lattice rows must grow too
+    // or the pill cuts into the first icon row.
+    let title_h = scaled_px(TITLE_H, options.scale);
+    let panel_edge = scaled_px(PANEL_EDGE, options.scale);
+    let pad_x = scaled_px(PANEL_PAD_X, options.scale);
+    let margin = scaled_px(SCREEN_MARGIN, options.scale);
 
     // rightmost lattice column whose CELL fully fits inside the monitor
-    let last_col = ((m_right - PANEL_PAD_X - sx - lx).max(0)) / sx;
+    let last_col = ((m_right - pad_x - sx - lx).max(0)) / sx;
     if last_col < COLS_PER_PANEL as i32 - 1 {
         return Vec::new(); // monitor too narrow for even one panel
     }
     let mut c0 = last_col - (COLS_PER_PANEL as i32 - 1);
     // first lattice row whose slot clears the top margin + title strip
-    let first_slot_top = m_top + TITLE_H + PANEL_EDGE;
+    let first_slot_top = m_top + title_h + panel_edge;
     let mut r_cursor = ceil_div(first_slot_top - ly, sy).max(0);
     let slot_x = |c: i32| lx + c * sx;
     let slot_y = |r: i32| ly + r * sy;
@@ -541,7 +583,7 @@ fn compute_panels(
         while !queue.is_empty() {
             // rows that still fit above the monitor bottom
             let rows_capacity =
-                (((m_bottom - SCREEN_MARGIN - slot_y(r_cursor)).max(0)) / sy) as usize;
+                (((m_bottom - margin - slot_y(r_cursor)).max(0)) / sy) as usize;
             if rows_capacity == 0 {
                 // column exhausted → wrap to the next one on the left
                 c0 -= COLS_PER_PANEL as i32 + 1; // +1 lattice col = panel gutter
@@ -583,6 +625,7 @@ fn compute_panels(
                 // reports its own share, so split groups stay honest).
                 title: format!("{title} · {} 项", chunk.len()),
                 group_title: title.to_string(),
+                layout_key: String::new(), // filled once the chunk count is known
                 rect_client: (0, 0, 0, 0),
                 rect_screen: (0, 0, 0, 0),
                 slots_client: slots,
@@ -594,9 +637,9 @@ fn compute_panels(
                 fill_alpha: options.fill_alpha,
             };
             panel.rect_client = (
-                slot_x(c0) - PANEL_PAD_X,
-                slot_y(r_cursor) - TITLE_H - PANEL_EDGE,
-                slot_x(last_c) + sx + PANEL_PAD_X,
+                slot_x(c0) - pad_x,
+                slot_y(r_cursor) - title_h - panel_edge,
+                slot_x(last_c) + sx + pad_x,
                 slot_y(last_r) + sy - 6,
             );
             panels.push(panel);
@@ -604,9 +647,9 @@ fn compute_panels(
             // row only put the pill 66 px inside the previous panel's last
             // icon row, so the border and title of the next box cut through
             // the icons above it.
-            let title_rows = 1 + (TITLE_H + PANEL_EDGE + sy - 1) / sy;
+            let title_rows = 1 + (title_h + panel_edge + sy - 1) / sy;
             r_cursor += used_rows + title_rows;
-            if slot_y(r_cursor) + sy > m_bottom - SCREEN_MARGIN {
+            if slot_y(r_cursor) + sy > m_bottom - margin {
                 // wrap: next column to the left (+1 gutter column)
                 c0 -= COLS_PER_PANEL as i32 + 1;
                 r_cursor = ceil_div(first_slot_top - ly, sy).max(0);
@@ -619,8 +662,11 @@ fn compute_panels(
         // 12 项 (1/3)". Two cards with the same plain count were
         // indistinguishable on the desktop.
         let chunks = panels.len() - group_start;
-        if chunks > 1 {
-            for (offset, panel) in panels[group_start..].iter_mut().enumerate() {
+        for (offset, panel) in panels[group_start..].iter_mut().enumerate() {
+            // Chunk index is stable across count changes; the count in the
+            // display title is not (and must never be a persistence key).
+            panel.layout_key = format!("{title}#{offset}");
+            if chunks > 1 {
                 panel.title =
                     format!("{title} · {} 项 ({}/{})", panel.labels.len(), offset + 1, chunks);
             }
@@ -1053,7 +1099,10 @@ fn resolve_drag_collisions(
                 }
                 let other = if target == b { a } else { b };
                 let drag = if moved.contains(&panels[other].group_title) {
-                    offsets.get(&panels[other].group_title).copied()
+                    offsets
+                        .get(&panels[other].layout_key)
+                        .or_else(|| offsets.get(&panels[other].title))
+                        .copied()
                 } else {
                     None
                 };
@@ -1194,14 +1243,15 @@ fn horizontal_limits(panels: &[Panel], index: usize) -> (i32, i32) {
 /// and a minimum width — and a card that grows into its neighbour is exactly
 /// what made the desktop look broken (two glass boxes crossing each other).
 /// So the growth is limited to the free space around the card.
-fn widen_panels(panels: &mut [Panel], monitor: (i32, i32, i32, i32)) {
+fn widen_panels(panels: &mut [Panel], monitor: (i32, i32, i32, i32), scale: f32) {
     let (m_left, _m_top, m_right, _m_bottom) = monitor;
+    let min_width = scaled_px(MIN_PANEL_W, scale);
     for index in 0..panels.len() {
         let (l, t, r, b) = panels[index].rect_client;
-        if r - l >= MIN_PANEL_W {
+        if r - l >= min_width {
             continue;
         }
-        let grow = MIN_PANEL_W - (r - l);
+        let grow = min_width - (r - l);
         let (limit_left, limit_right) = horizontal_limits(panels, index);
         let free_right = limit_right.saturating_sub(r).max(0);
         let free_left = l.saturating_sub(limit_left).max(0);
@@ -1216,8 +1266,8 @@ fn widen_panels(panels: &mut [Panel], monitor: (i32, i32, i32, i32)) {
         let mut new_left = (l - take_left).max(m_left);
         let new_right = (r + take_right).min(m_right);
         // Keep the requested width when the monitor edge eats into it.
-        if new_right - new_left < MIN_PANEL_W && new_right == m_right && new_left > m_left {
-            new_left = (m_right - MIN_PANEL_W).max(m_left);
+        if new_right - new_left < min_width && new_right == m_right && new_left > m_left {
+            new_left = (m_right - min_width).max(m_left);
         }
         panels[index].rect_client = (new_left, t, new_right, b);
     }
@@ -1521,9 +1571,11 @@ pub fn arrange(
     // classification is label-stable across passes — compute once
     let first_snap = snapshot_icons().context("icon snapshot failed")?;
     let mon = pick_monitor(monitor)?;
+    let mut options = options.clone();
+    options.scale = ui_scale_for_monitor(mon.handle);
     let scan = scan_desktop(&desktop_dir());
     let labels: Vec<String> = first_snap.icons.iter().map(|i| i.label.clone()).collect();
-    let cards = classify_labels(&labels, &scan, group_specs, options);
+    let cards = classify_labels(&labels, &scan, group_specs, &options);
 
     // group movable icons per configured card (display order), skipping
     // specials. Entries carry the ListView index — duplicate labels stay
@@ -1557,7 +1609,7 @@ pub fn arrange(
     // Recorded for the live drag follower: between arrange passes it clamps
     // its quick-move targets to the same on-monitor range.
     *LAST_MONITOR_CLIENT.lock().unwrap_or_else(|e| e.into_inner()) = monitor_client;
-    let mut panels = compute_panels(&groups, &first_snap, monitor_client, options);
+    let mut panels = compute_panels(&groups, &first_snap, monitor_client, &options);
 
     // Drag-moved cards: shift their icon slots by the persisted cell offset so
     // the real icons follow the glass card. Panel rects are re-derived from
@@ -1568,7 +1620,13 @@ pub fn arrange(
         let (sx, sy) = (first_snap.spacing.0.max(8), first_snap.spacing.1.max(8));
         let (m_left, m_top, m_right, m_bottom) = monitor_client;
         for panel in &mut panels {
-            let Some(&(dc, dr)) = saved_offsets.get(&panel.group_title) else {
+            // Offsets use the stable "组#块" key so split chunks drag
+            // independently AND survive a file-count change. Fall back to the
+            // old full-title key for offsets saved by earlier builds.
+            let Some(&(dc, dr)) = saved_offsets
+                .get(&panel.layout_key)
+                .or_else(|| saved_offsets.get(&panel.title))
+            else {
                 continue;
             };
             if dc == 0 && dr == 0 {
@@ -1801,7 +1859,7 @@ pub fn arrange(
     }
     // A one-column card is too narrow for its title — widen it into the free
     // space around it, never into a neighbour.
-    widen_panels(&mut panels, monitor_client);
+    widen_panels(&mut panels, monitor_client, options.scale);
     for panel in &mut panels {
         panel.rect_screen = (
             panel.rect_client.0 + cox,
@@ -1853,7 +1911,7 @@ pub fn arrange_virtual(
     }
 
     let labels: Vec<String> = scan.iter().map(|i| i.name.clone()).collect();
-    let cards = classify_labels(&labels, &scan, group_specs, options);
+    let cards = classify_labels(&labels, &scan, group_specs, &options);
 
     let mut groups: Vec<PanelGroup> = Vec::new();
     for (index, spec) in group_specs.iter().enumerate() {
@@ -1880,10 +1938,12 @@ pub fn arrange_virtual(
 
     // Synthetic snapshot: the layout math is identical, the grid is ours.
     // 96x116 px at 96 DPI fits a 44 px icon plus a one-line label; both the
-    // grid and the painter scale with the system DPI so a 150% laptop screen
-    // gets 144x174 cells and a proportionally larger icon/label instead of
-    // the old tiny 44 px icon floating in a huge empty cell.
-    let scale = ui_scale();
+    // grid and the painter scale with the TARGET MONITOR's DPI (system DPI is
+    // the primary's, useless on a mixed-DPI desktop) so a 150% laptop screen
+    // gets 144x174 cells and a proportionally larger icon/label.
+    let scale = ui_scale_for_monitor(mon.handle);
+    let mut options = options.clone();
+    options.scale = scale;
     let synthetic = crate::icons::IconSnapshot {
         icons: Vec::new(),
         spacing: (scaled_px(96, scale), scaled_px(116, scale)),
@@ -1892,12 +1952,19 @@ pub fn arrange_virtual(
         client_origin_screen: (0, 0),
     };
     let monitor_client = (mon.left, mon.top, mon.right, mon.bottom);
-    let mut panels = compute_panels(&groups, &synthetic, monitor_client, options);
+    let mut panels = compute_panels(&groups, &synthetic, monitor_client, &options);
+    // A 1~2 item folder used to be a 116px sliver: the real path widens cards
+    // to a readable minimum, virtual mode must do the same.
+    widen_panels(&mut panels, monitor_client, scale);
 
     // Persisted card offsets: shift slots AND rects (client == screen here).
+    // Stable chunk key; the legacy full-title key is still honoured.
     let saved_offsets = load_offsets();
     for panel in &mut panels {
-        let Some(&(dc, dr)) = saved_offsets.get(&panel.group_title) else {
+        let Some(&(dc, dr)) = saved_offsets
+            .get(&panel.layout_key)
+            .or_else(|| saved_offsets.get(&panel.title))
+        else {
             continue;
         };
         if dc == 0 && dr == 0 {
@@ -1952,13 +2019,14 @@ pub fn arrange_virtual(
             continue;
         }
         let rect = (
-            min_x - PANEL_PAD_X,
-            min_y - TITLE_H - PANEL_EDGE,
-            max_x + panel.cell.0 + PANEL_PAD_X,
+            min_x - scaled_px(PANEL_PAD_X, scale),
+            min_y - scaled_px(TITLE_H, scale) - scaled_px(PANEL_EDGE, scale),
+            max_x + panel.cell.0 + scaled_px(PANEL_PAD_X, scale),
             max_y + panel.cell.1 - 6,
         );
         panel.rect_client = rect;
         panel.rect_screen = rect;
+        panel.show_title = rect.1 > mon.top;
     }
 
     // The real icon layer is hidden: the cards ARE the desktop now.
@@ -1992,6 +2060,8 @@ fn desktop_dir() -> PathBuf {
 }
 
 pub struct MonitorRect {
+    /// Win32 HMONITOR — needed to ask this monitor (not the primary) for DPI.
+    pub handle: isize,
     pub left: i32,
     pub top: i32,
     pub right: i32,
@@ -2030,6 +2100,7 @@ pub fn monitors() -> Vec<MonitorRect> {
             };
             if GetMonitorInfoW(hmon, &mut mi) != 0 {
                 out.push(MonitorRect {
+                    handle: hmon as isize,
                     left: mi.rcMonitor.left,
                     top: mi.rcMonitor.top,
                     right: mi.rcMonitor.right,
@@ -2061,6 +2132,7 @@ fn pick_monitor(monitor: u32) -> Result<MonitorRect> {
         &list[(monitor as usize - 1).min(list.len() - 1)]
     };
     Ok(MonitorRect {
+        handle: mon.handle,
         left: mon.left,
         top: mon.top,
         right: mon.right,
@@ -2128,6 +2200,47 @@ mod tests {
         assert_eq!(scaled_px(116, 1.5), 174);
         assert_eq!(scaled_px(116, 2.0), 232);
         assert_eq!(scaled_px(1, 0.5), 1, "a cell dimension can never round to zero");
+        assert_eq!(dpi_to_scale(96), 1.0);
+        assert_eq!(dpi_to_scale(120), 1.25);
+        assert_eq!(dpi_to_scale(192), 2.0);
+        assert_eq!(dpi_to_scale(0), 1.0, "a failed DPI query must not collapse the grid");
+        assert_eq!(dpi_to_scale(999), 2.5, "exotic DPI is clamped");
+    }
+
+    #[test]
+    fn card_layout_key_survives_item_count_changes() {
+        let s = snap((0, 0), (96, 116), (2560, 1440));
+        let mon = (0, 0, 2560, 1440);
+        let few = compute_panels(&groups(&[("文件夹", 2)]), &s, mon, &opts());
+        let many = compute_panels(&groups(&[("文件夹", 12)]), &s, mon, &opts());
+        assert_eq!(few[0].layout_key, "文件夹#0");
+        assert_eq!(many[0].layout_key, "文件夹#0", "the drag-offset key must not contain the count");
+        assert_ne!(few[0].title, many[0].title, "the display title still shows the count");
+    }
+
+    #[test]
+    fn dpi_scale_grows_title_strip_and_widens_one_item_cards() {
+        let mon = (0, 0, 2560, 1440);
+        let g = groups(&[("文件夹", 2)]);
+        let low = compute_panels(&g, &snap((0, 0), (96, 116), (2560, 1440)), mon, &opts());
+        let mut hi_opts = opts();
+        hi_opts.scale = 2.0;
+        let hi = compute_panels(
+            &g,
+            &snap((0, 0), (192, 232), (2560, 1440)),
+            mon,
+            &hi_opts,
+        );
+        assert!(hi[0].slots_client[0].1 > low[0].slots_client[0].1,
+            "a 200% monitor must reserve a taller title strip");
+
+        let mut narrow = compute_panels(&g, &snap((0, 0), (96, 116), (2560, 1440)), mon, &opts());
+        widen_panels(&mut narrow, mon, 1.0);
+        let w1 = narrow[0].rect_client.2 - narrow[0].rect_client.0;
+        assert!(w1 >= MIN_PANEL_W, "one-item folders must not be a sliver");
+        widen_panels(&mut narrow, mon, 2.0);
+        let w2 = narrow[0].rect_client.2 - narrow[0].rect_client.0;
+        assert!(w2 >= scaled_px(MIN_PANEL_W, 2.0), "widen_panels honours monitor DPI");
     }
 
     fn temp_scan_dir(tag: &str) -> PathBuf {
@@ -2377,7 +2490,7 @@ mod tests {
         let dropped_position = panels[0].slots_client.clone();
         let moved: HashSet<String> = [panels[0].group_title.clone()].into_iter().collect();
         let offsets: HashMap<String, (i32, i32)> =
-            [(panels[0].group_title.clone(), (-dx_cells, 0))].into_iter().collect();
+            [(panels[0].title.clone(), (-dx_cells, 0))].into_iter().collect();
         let dropped = resolve_drag_collisions(
             &mut panels,
             &moved,
@@ -2423,7 +2536,7 @@ mod tests {
         }
         let moved: HashSet<String> = [panels[0].group_title.clone()].into_iter().collect();
         let offsets: HashMap<String, (i32, i32)> =
-            [(panels[0].group_title.clone(), (-dx_cells, 0))].into_iter().collect();
+            [(panels[0].title.clone(), (-dx_cells, 0))].into_iter().collect();
         let dropped = resolve_drag_collisions(
             &mut panels,
             &moved,
@@ -2625,7 +2738,7 @@ mod tests {
                 panel.rect_client = rect;
             }
         }
-        widen_panels(&mut panels, (4400, 0, 6960, 2169));
+        widen_panels(&mut panels, (4400, 0, 6960, 2169), 1.0);
         for (i, a) in panels.iter().enumerate() {
             for (j, b) in panels.iter().enumerate() {
                 if i == j {
@@ -2738,7 +2851,7 @@ mod tests {
         let slots = panels[0].slots_client.clone();
         panels[0].rect_client =
             rect_from_slots(&slots, (75, 103), (4400, 0, 6960, 2169)).unwrap();
-        widen_panels(&mut panels, (4400, 0, 6960, 2169));
+        widen_panels(&mut panels, (4400, 0, 6960, 2169), 1.0);
         assert!(
             panels[0].rect_client.2 - panels[0].rect_client.0 >= MIN_PANEL_W,
             "one-column panel too narrow for its title: {:?}",
@@ -2803,7 +2916,7 @@ mod tests {
                 panel.rect_client = rect;
             }
         }
-        widen_panels(&mut panels, (3800, 85, 6360, 1525));
+        widen_panels(&mut panels, (3800, 85, 6360, 1525), 1.0);
         for (i, a) in panels.iter().enumerate() {
             assert!(a.rect_client.0 >= 3800 && a.rect_client.2 <= 6360, "card {i} escapes monitor");
             for (j, b) in panels.iter().enumerate() {

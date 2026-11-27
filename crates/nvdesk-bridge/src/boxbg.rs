@@ -1,119 +1,186 @@
-//! Organizer panel backgrounds (格子背景): translucent "glass" cards above the
+//! Organizer panel backgrounds (格子背景): translucent graphite cards above the
 //! wallpaper, drawn with plain GDI + window regions so they are guaranteed to
 //! composite on this 25H2 desktop. They are click-through: the user must keep
-//! being able to open the folders inside the cards. The look is a vertical
-//! glass gradient (accent-tinted top fading to white), a double-edge rim
-//! (bright outer line + faint inner line) and a capsule title pill with a
-//! full-colour accent dot.
+//! being able to open the folders inside the cards. The look is a dark glass
+//! gradient tinted by the group accent, a 1 px hairline rim, and an in-card
+//! header row (accent bar + title + count).
 //!
-//! Why three windows: a layered window has ONE uniform opacity
-//! (`SetLayeredWindowAttributes` + `LWA_ALPHA`). The earlier single window had
-//! to use a 65 % milky fill so the title stayed readable — that was the "ugly"
-//! version. Splitting the chrome into three windows gives each element its own
-//! opacity: 20 % fill, ~51 % hairline rim, ~92 % title pill. `UpdateLayeredWindow`
-//! would allow that in one window, but it did not composite here (the user saw
-//! no cards at all), so this stays on the proven GDI path.
+//! Why two windows: the title strip is a separate hit-only overlay so the card
+//! body can keep its icon click-through holes. Both surfaces blend through
+//! `SetLayeredWindowAttributes` + `LWA_ALPHA`. Per-pixel alpha via
+//! `UpdateLayeredWindow` was tried and rejected on this machine: it returns
+//! success but composites nothing (probe example `ulw_probe` also invisible),
+//! so the cards stay on the proven GDI path.
 //!
-//! Threading: Win32 destroys windows with their owning thread, so all three
-//! windows live on a dedicated worker thread that blocks on a command channel
-//! and never exits.
+//! Threading: Win32 destroys windows with their owning thread, so both windows
+//! live on a dedicated worker thread that blocks on a command channel and
+//! never exits.
 
 #![cfg(windows)]
 
 use crate::organizer::{LiveDrag, Panel, VirtualItem};
 use anyhow::{anyhow, Result};
 use std::collections::HashMap;
+use std::os::windows::ffi::OsStrExt;
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Mutex, OnceLock};
-use std::os::windows::ffi::OsStrExt;
 use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, ClientToScreen, CombineRgn, CreateFontW, CreateRectRgn, CreateRoundRectRgn,
-    CreateSolidBrush, DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect, FrameRgn, GetDC,
-    RedrawWindow, ReleaseDC,
-    SelectObject, SetBkMode, SetTextColor, SetWindowRgn, DT_END_ELLIPSIS, DT_SINGLELINE,
-    DT_VCENTER, InvalidateRect, RGN_DIFF, RGN_OR, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW,
+    BeginPaint, BitBlt, ClientToScreen, CombineRgn, CreateCompatibleBitmap, CreateCompatibleDC,
+    CreateFontW, CreateRectRgn, CreateRoundRectRgn, CreateSolidBrush, DeleteDC, DeleteObject,
+    DrawTextW, EndPaint, FillRect, FillRgn, FrameRgn, GetDC, InvalidateRect,
+    RedrawWindow, ReleaseDC, SelectObject, SetBkMode, SetTextColor, SetWindowRgn, DT_CENTER,
+    DT_END_ELLIPSIS, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, RDW_INVALIDATE, RDW_NOERASE,
+    RDW_UPDATENOW, RGN_DIFF, RGN_OR, SRCCOPY,
 };
 use windows_sys::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::HiDpi::SetProcessDpiAwarenessContext;
+
+// `SetWinEventHook` 不在 nvdesk-bridge 启用的 windows-sys feature 里，按 SDK
+// 签名手写声明（user32）。
+#[allow(non_snake_case)]
+#[link(name = "user32")]
+extern "system" {
+    fn SetWinEventHook(
+        event_min: u32,
+        event_max: u32,
+        module: *mut core::ffi::c_void,
+        callback: Option<unsafe extern "system" fn(isize, u32, HWND, i32, i32, u32, u32)>,
+        id_process: u32,
+        id_thread: u32,
+        flags: u32,
+    ) -> isize;
+}
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, TME_LEAVE, TrackMouseEvent, TRACKMOUSEEVENT,
+    ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
 };
+use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
-    DispatchMessageW, DrawIconEx, FindWindowW, GetClientRect, GetCursorPos, GetWindow,
-    GetWindowLongPtrW,
-    HTCLIENT, HTTRANSPARENT,
-    HICON, IDC_ARROW, IsIconic, IsWindow, LoadCursorW, PeekMessageW, PM_REMOVE, PostMessageW,
-    RegisterClassW, SetCursor, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, TrackPopupMenu,
-    TranslateMessage, CS_DBLCLKS, DI_NORMAL, GWLP_USERDATA, GW_HWNDPREV, HWND_TOP, IDC_SIZEALL,
+    DispatchMessageW, DrawIconEx, FindWindowW, GetClientRect, GetWindow,
+    GetWindowRect, GetWindowLongPtrW, IsIconic, IsWindow, IsWindowVisible, LoadCursorW,
+    PeekMessageW,
+    PostMessageW, RegisterClassW,
+    SetCursor, SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos,
     LWA_ALPHA,
-    MF_SEPARATOR, MF_STRING, SC_MINIMIZE, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE,
-    SW_SHOWNA, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, TPM_LEFTALIGN, TPM_RETURNCMD,
-    TPM_TOPALIGN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCDESTROY,
-    WM_NCHITTEST, WM_PAINT, WM_RBUTTONDOWN, WM_SETCURSOR,
-    WM_SYSCOMMAND, WM_WINDOWPOSCHANGING, WNDCLASSW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_NOPARENTNOTIFY, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
+    ShowWindow, TrackPopupMenu, TranslateMessage, CS_DBLCLKS, DI_NORMAL, GWLP_USERDATA,
+    GW_HWNDPREV, HICON, HTCLIENT, HWND_TOP, IDC_ARROW, IDC_SIZEALL,
+    MF_SEPARATOR, MF_STRING, PM_REMOVE, SC_MINIMIZE, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOZORDER,
+    SW_HIDE, SW_SHOWNA, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, TPM_LEFTALIGN, TPM_RETURNCMD,
+    TPM_TOPALIGN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_NCDESTROY, WM_NCHITTEST, WM_PAINT, WM_RBUTTONDOWN, WM_SETCURSOR, WM_SYSCOMMAND,
+    WM_WINDOWPOSCHANGING, WNDCLASSW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_NOPARENTNOTIFY, WS_EX_TOOLWINDOW, WS_POPUP,
 };
-use windows_sys::Win32::UI::Shell::ShellExecuteW;
 
-/// Panel corner radius (px).
-const RADIUS: i32 = 20;
+/// Panel corner radius (design px, scaled by DPI).
+const RADIUS: i32 = 16;
 /// WM_MOUSELEAVE is 0x02A3; windows-sys does not export it by name.
 const WM_MOUSELEAVE: u32 = 0x02A3;
-/// Cool glass tint for cards without an accent colour, blended into white at
-/// the top of the fill gradient.
-const GLASS_TINT_RGB: u32 = 0x00EE_C4_9E; // 0x00BBGGRR → #9EC4EE
-/// Top-of-card tint strength; hover raises it so the card visibly reacts.
-const TINT_TOP: f32 = 0.20;
-const TINT_TOP_HOVER: f32 = 0.35;
-/// Extra pill width for the accent dot on the title.
-const TITLE_DOT_ROOM: i32 = 12;
+/// WM_ERASEBKGND (0x0014), same situation.
+const WM_ERASEBKGND: u32 = 0x0014;
+
+// --- palette: dark glass card + per-group accent ----------------------------
+// The old look was near-white frost (#FFF-ish gradient at ~58 % alpha) with a
+// white title pill and BROWN hover/selection washes. On a photo wallpaper that
+// read as milky smudge + orange sticker. The redesign commits to one material:
+// a deep neutral graphite panel (like Win11 mica/vibrancy), a hairline light
+// rim, and the group's accent colour used sparingly (header bar, hover/press
+// wash, selection edge). All colours are Windows COLORREF `0x00BBGGRR`.
+const CARD_TOP_RGB: u32 = 0x002C_26_23; // #23262C
+const CARD_BOTTOM_RGB: u32 = 0x001D_18_16; // #16181D
+const CARD_MID_RGB: u32 = 0x0036_2F_2B; // #2B2F36 — base for hover/selection washes
+/// Accent tint strength at the top of the fill.
+const TINT_TOP: f32 = 0.10;
+/// Wash strengths for icon cells, blended from `CARD_MID_RGB` towards the
+/// group accent.
+const WASH_HOVER: f32 = 0.14;
+const WASH_SELECTED: f32 = 0.26;
+/// Fallback accent for cards without a configured colour.
+const ACCENT_DEFAULT: u32 = 0x00FF_B4_7F; // #7FB4FF
+
+// --- header row --------------------------------------------------------------
+/// Header strip: accent bar + bold title + muted count, then a hairline
+/// divider. It replaces the floating white capsule (an iOS-ism that fought the
+/// card corners); the whole strip is still the drag handle.
+const HEADER_PAD_X: i32 = 12;
+const HEADER_TOP_PAD: i32 = 6;
+const HEADER_H: i32 = 34;
+const BAR_W: i32 = 4;
+const BAR_H: i32 = 16;
+const BAR_GAP: i32 = 8;
+const TITLE_FONT_H: i32 = -15;
+const TEXT_TITLE_RGB: u32 = 0x00F7_F4_F2; // #F2F4F7
+const TEXT_MUTED_RGB: u32 = 0x00AE_A3_9A; // #9AA3AE
+
+/// Icon cells: 52 px artwork (design) inside the measured lattice cell, light
+/// slate label that flips to white on hover/selection.
+const ICON_SIZE: i32 = 52;
+const ICON_TOP_PAD: i32 = 10;
+const CELL_RADIUS: i32 = 8;
+const LABEL_TEXT_RGB: u32 = 0x00D8_CF_C9; // #C9CFD8
+const LABEL_TEXT_HOT_RGB: u32 = 0x00FF_FF_FF;
+
+/// Pointer travel (px) before a press becomes a drag. Below it the gesture is
+/// a click: too small a threshold made hand jitter on a plain click commit a
+/// one-cell card move.
+const DRAG_THRESHOLD_PX: i32 = 10;
 /// How long a released drag holds its snapped cell while the daemon re-arranges
 /// the real icons (a cross-process arrange with shoves can take seconds).
 const PENDING_HOLD_MS: u64 = 10_000;
-/// Fill: barely-there frost (20 % white).
-const FILL_ALPHA: u8 = 52;
-/// Card frame: crisp translucent cool white (a single 2 px band).
-const RIM_ALPHA: u8 = 150;
-const RIM_RGB: u32 = 0x00FF_FA_F7; // 0x00BBGGRR → #F7FAFF
-/// Title pill: iOS-style white tag, dark text, nearly opaque.
-const TITLE_ALPHA: u8 = 235;
-const TITLE_TEXT_RGB: u32 = 0x001E_1C_1C; // #1C1C1E
-const TITLE_FONT_H: i32 = -14;
-const TITLE_PILL_H: i32 = 26;
-const TITLE_PAD_X: i32 = 10;
+/// Fill fallback opacity if a panel arrives without one: 70 % — the dark
+/// graphite only reads as a deliberate panel when the wallpaper stays mostly
+/// behind it.
+const FILL_ALPHA: u8 = 178;
+/// Rim: a single soft hairline painted into the fill bitmap (its brightness is
+/// modulated by the same per-pixel pass as everything else).
+const RIM_RGB: u32 = 0x00FF_FA_F7; // #F7FAFF
 /// Re-assert/re-paint cadence while cards are on screen. Short enough that a
 /// card hidden by the desktop or a fullscreen app comes back imperceptibly.
-const REFRESH_MS: u64 = 400;
+const REFRESH_MS: u64 = 1000;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
+    /// Card bodies: gradient, shadow, rim, headers, icons — one bitmap.
     Fill = 0,
-    Rim = 1,
-    Title = 2,
+    /// Header-strip hit overlay (drag / double-click); paints nothing.
+    Title = 1,
 }
 
 impl Kind {
     fn class(self) -> &'static str {
         match self {
             Kind::Fill => "nvdesk_boxbg",
-            Kind::Rim => "nvdesk_boxrim",
             Kind::Title => "nvdesk_boxtitle",
         }
     }
 }
 
+/// One header strip: the drag handle and the painted title row of a card.
+#[derive(Clone)]
+struct Header {
+    /// Strip rect in window-local coords (the click/drag hit area).
+    rect: RECT,
+    /// Group title without the "· N 项" count.
+    title: String,
+    /// Count suffix ("12 项"), drawn muted; empty when absent.
+    count: String,
+    /// Resolved accent colour for washes/bar.
+    accent: u32,
+    /// Owning panel so the strip drives the same drag state as the body.
+    panel: usize,
+}
+
 /// Painted data owned by one window (freed on WM_NCDESTROY / replacement).
+/// Clone is used for the untouched drag-frame base copy.
+#[derive(Clone)]
 struct PaintData {
     kind: Kind,
-    /// (pill rect, label, accent colour, owning panel index) — Title only.
-    /// The panel index lets the pill drive the same drag state as the body.
-    pills: Vec<(RECT, String, u32, usize)>,
-    font: windows_sys::Win32::Graphics::Gdi::HFONT,
+    /// Header strips (window-local). Title window uses them as pure hit
+    /// regions; Fill paints them.
+    headers: Vec<Header>,
     /// Physical-pixel scale shared with the virtual grid (1.0 at 96 DPI).
     scale: f32,
     /// Per-panel fill rect (client coords) and its accent colour.
@@ -131,6 +198,7 @@ struct PaintData {
 }
 
 /// One self-drawn icon cell of a virtual card (window-local rect).
+#[derive(Clone)]
 struct IconCell {
     rect: RECT,
     label: String,
@@ -138,6 +206,8 @@ struct IconCell {
     icon: HICON,
     /// Owning card, needed by the per-card item menu.
     panel: usize,
+    /// Group accent for the hover/selection wash.
+    accent: u32,
 }
 
 /// Hovered virtual item, keyed by its real path rather than a slot index. A
@@ -155,7 +225,9 @@ static SELECTED_ITEM: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
 /// on it makes the next same-named file look selected before it is clicked.
 fn prune_item_state(items: &HashMap<String, Vec<crate::organizer::VirtualItem>>) {
     let still_there = |path: &std::path::PathBuf| {
-        items.values().any(|card| card.iter().any(|item| &item.path == path))
+        items
+            .values()
+            .any(|card| card.iter().any(|item| &item.path == path))
     };
     let mut hover = HOVER_ITEM.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(path) = hover.as_ref() {
@@ -180,7 +252,9 @@ fn prune_item_state(items: &HashMap<String, Vec<crate::organizer::VirtualItem>>)
 /// Cache entries hold (mtime in nanoseconds, HICON, last use) so a file
 /// replaced within the same second still refreshes, and bounded so a long
 /// daemon lifetime cannot accumulate hundreds of leaked GDI handles.
-const ICON_CACHE_LIMIT: usize = 256;
+/// Jumbo icons are ~256 KB each (32 bpp, 256×256), so the cache stays small:
+/// 96 entries ≈ 25 MB of GDI objects, well under the report's texture budget.
+const ICON_CACHE_LIMIT: usize = 96;
 static ICON_CACHE: OnceLock<Mutex<HashMap<String, (u128, isize, std::time::Instant)>>> =
     OnceLock::new();
 
@@ -193,6 +267,70 @@ fn file_stamp(path: &std::path::Path) -> u128 {
         .unwrap_or(0)
 }
 
+// shell32's `SHGetImageList`: the system's own icon image lists.
+#[allow(non_snake_case)]
+#[link(name = "shell32")]
+extern "system" {
+    fn SHGetImageList(
+        i_image_list: i32,
+        riid: *const windows_sys::core::GUID,
+        ppv: *mut *mut std::ffi::c_void,
+    ) -> i32;
+}
+
+/// `IImageList` vtable prefix, per commoncontrols.idl: after the three IUnknown
+/// slots come Add, ReplaceIcon, SetOverlayImage, Replace, AddMasked, Draw,
+/// Remove — and **GetIcon** at slot 10. Only that method is used here.
+#[repr(C)]
+struct ImageListVtbl {
+    query_interface: usize,
+    add_ref: usize,
+    release: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32,
+    _add: usize,
+    _replace_icon: usize,
+    _set_overlay_image: usize,
+    _replace: usize,
+    _add_masked: usize,
+    _draw: usize,
+    _remove: usize,
+    get_icon: unsafe extern "system" fn(*mut std::ffi::c_void, i32, u32, *mut HICON) -> i32,
+}
+
+const IID_IUNKNOWN: windows_sys::core::GUID = windows_sys::core::GUID {
+    data1: 0,
+    data2: 0,
+    data3: 0,
+    data4: [0xC0, 0, 0, 0, 0, 0, 0, 0x46],
+};
+// SHIL_EXTRALARGE / SHIL_JUMBO from shellapi.h.
+const SHIL_EXTRALARGE: i32 = 2;
+const SHIL_JUMBO: i32 = 4;
+
+/// One icon from a shell image list (`jumbo` = 256 px, `extralarge` = 48 px),
+/// handed back as an HICON the caller owns.
+///
+/// `SHGetFileInfoW` can only produce the 32 px large icon, which the cards
+/// upscale to ~66 px on a 150 % display — the softness that made the folder
+/// icons look smudged. The image list keeps the real resource behind the icon.
+unsafe fn image_list_icon(index: i32, list_id: i32) -> Option<HICON> {
+    let mut ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+    if SHGetImageList(list_id, &IID_IUNKNOWN, &mut ptr) < 0 || ptr.is_null() {
+        return None;
+    }
+    let vtbl = *(ptr as *mut *mut ImageListVtbl);
+    let mut icon: HICON = std::ptr::null_mut();
+    // ILD_NORMAL: no transparency flags, the icon carries its own alpha.
+    let hr = ((*vtbl).get_icon)(ptr, index, 0, &mut icon);
+    ((*vtbl).release)(ptr);
+    if hr >= 0 && !icon.is_null() {
+        Some(icon)
+    } else {
+        None
+    }
+}
+
+/// The best available icon for `path`: jumbo, then extra-large, then the plain
+/// 32 px large icon as a last resort.
 fn cached_icon(path: &std::path::Path) -> HICON {
     let key = path.to_string_lossy().to_string();
     let stamp = file_stamp(path);
@@ -209,18 +347,55 @@ fn cached_icon(path: &std::path::Path) -> HICON {
             }
         }
     }
-    let wide_path: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let wide_path: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    // Preferred route: the file's own entry in the shell's image lists, so a
+    // folder keeps its real icon resource (and its overlays) instead of the
+    // fixed 32 px bitmap `SHGetFileInfoW` hands out.
     let mut info: SHFILEINFOW = unsafe { std::mem::zeroed() };
-    let ok = unsafe {
-        SHGetFileInfoW(
+    const SHGFI_SYSICONINDEX: u32 = 0x4000;
+    let index = unsafe {
+        let ok = SHGetFileInfoW(
             wide_path.as_ptr(),
             0,
             &mut info,
             std::mem::size_of::<SHFILEINFOW>() as u32,
-            SHGFI_ICON | SHGFI_LARGEICON,
-        )
+            SHGFI_SYSICONINDEX,
+        );
+        if ok != 0 {
+            info.iIcon
+        } else {
+            -1
+        }
     };
-    let icon = if ok != 0 && !info.hIcon.is_null() { info.hIcon as isize } else { 0 };
+
+    let mut fetched: Option<HICON> = None;
+    if index >= 0 {
+        fetched = unsafe { image_list_icon(index, SHIL_JUMBO) }
+            .or_else(|| unsafe { image_list_icon(index, SHIL_EXTRALARGE) });
+    }
+
+    // Last resort: the classic 32 px large icon.
+    if fetched.is_none() {
+        let mut info: SHFILEINFOW = unsafe { std::mem::zeroed() };
+        let ok = unsafe {
+            SHGetFileInfoW(
+                wide_path.as_ptr(),
+                0,
+                &mut info,
+                std::mem::size_of::<SHFILEINFOW>() as u32,
+                SHGFI_ICON | SHGFI_LARGEICON,
+            )
+        };
+        if ok != 0 && !info.hIcon.is_null() {
+            fetched = Some(info.hIcon);
+        }
+    }
+    let icon = fetched.map(|icon| icon as isize).unwrap_or(0);
     if guard.len() >= ICON_CACHE_LIMIT {
         let oldest = guard
             .iter()
@@ -242,24 +417,26 @@ fn cached_icon(path: &std::path::Path) -> HICON {
 
 /// The icon cell under a window-local point, if any.
 fn item_under<'a>(data: &'a PaintData, x: i32, y: i32) -> Option<&'a IconCell> {
-    data.icon_cells.iter().find(|c| {
-        x >= c.rect.left && x < c.rect.right && y >= c.rect.top && y < c.rect.bottom
-    })
+    data.icon_cells
+        .iter()
+        .find(|c| x >= c.rect.left && x < c.rect.right && y >= c.rect.top && y < c.rect.bottom)
 }
 
 /// The three card windows, published by the worker so the wnd proc can
 /// invalidate all of them when hover / drag state changes.
 // Raw isize handles (not HWND/*mut c_void) so the state is Send across the
 // worker thread boundary.
-static WINDOWS: OnceLock<Mutex<(isize, isize, isize)>> = OnceLock::new();
+static WINDOWS: OnceLock<Mutex<(isize, isize)>> = OnceLock::new();
 
-fn windows() -> &'static Mutex<(isize, isize, isize)> {
-    WINDOWS.get_or_init(|| Mutex::new((0, 0, 0)))
+fn windows() -> &'static Mutex<(isize, isize)> {
+    WINDOWS.get_or_init(|| Mutex::new((0, 0)))
 }
 
 fn repaint_cards() {
+    count_event("rc");
+    // Only the fill window owns pixels; the title overlay never repaints.
     let wins = *windows().lock().unwrap_or_else(|e| e.into_inner());
-    for handle in [wins.0, wins.1, wins.2] {
+    for handle in [wins.0] {
         if handle == 0 {
             continue;
         }
@@ -268,7 +445,7 @@ fn repaint_cards() {
                 handle as HWND,
                 std::ptr::null(),
                 std::ptr::null_mut(),
-                RDW_INVALIDATE | RDW_UPDATENOW | RDW_ERASE,
+                RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOERASE,
             )
         };
     }
@@ -313,11 +490,13 @@ fn virtual_items_digest(items: Option<&[VirtualItem]>) -> u64 {
 /// it forces a rebuild on renames as well as count changes, and distinguishes
 /// virtual cards from real-icon panels (digest 0).
 #[derive(Debug, Clone, PartialEq)]
-struct Signature(Vec<(i32, i32, i32, i32, Option<String>, Option<u32>, u8, u64)>, bool);
+struct Signature(
+    Vec<(i32, i32, i32, i32, Option<String>, Option<u32>, u8, u64)>,
+    bool,
+);
 
 struct RenderState {
     fill: Option<HWND>,
-    rim: Option<HWND>,
     title: Option<HWND>,
     signature: Option<Signature>,
     panels: Vec<Panel>,
@@ -331,6 +510,16 @@ struct RenderState {
     /// Live drag follower (dedicated thread) + the last cell offset queued
     /// for it. Some only while the button is down.
     live: Option<(LiveDrag, i32, i32)>,
+    /// Last layered-window alpha pair actually applied (fill, title). Setting
+    /// `SetLayeredWindowAttributes` again with the same value re-composites the
+    /// surface for nothing and reads as a per-second blink, so it is guarded.
+    chrome: Option<(u8, u8)>,
+    /// Window-local origin of the current fill paint data (== window left/top).
+    origin: (i32, i32),
+    /// While a drag is live the band window is kept larger than the tight card
+    /// union so following the pointer doesn't resize the layered surface every
+    /// few frames (a resize forces a full DWM re-composite and feels janky).
+    drag_pad: Option<(i32, i32, i32, i32)>,
 }
 
 enum BgCmd {
@@ -351,14 +540,23 @@ static CMD_TX: OnceLock<Mutex<Sender<BgCmd>>> = OnceLock::new();
 pub enum BoxEvent {
     Rearrange,
     HideCards,
-    MoveCard { group: String, dx_cells: i32, dy_cells: i32 },
+    /// Commit a drag of ONE card (chunk): the key is the panel's full title
+    /// ("文件夹 · 12 项 (1/3)"), not the bare group, so split chunks move
+    /// independently instead of hauling their siblings along.
+    MoveCard {
+        title: String,
+        dx_cells: i32,
+        dy_cells: i32,
+    },
 }
 
 static EVENT_TX: OnceLock<Mutex<Sender<BoxEvent>>> = OnceLock::new();
 
 /// Register the daemon's event receiver. Safe to call once.
 pub fn set_event_sender(tx: Sender<BoxEvent>) -> Result<()> {
-    EVENT_TX.set(Mutex::new(tx)).map_err(|_| anyhow!("boxbg event sender already set"))
+    EVENT_TX
+        .set(Mutex::new(tx))
+        .map_err(|_| anyhow!("boxbg event sender already set"))
 }
 
 fn emit(ev: BoxEvent) {
@@ -369,7 +567,6 @@ fn emit(ev: BoxEvent) {
 
 #[derive(Default)]
 struct UiState {
-    hover: Option<usize>,
     drag: Option<Drag>,
     /// Released drag held at its snapped cell until the daemon publishes the
     /// re-arranged layout; prevents the "snap back, then jump" flicker.
@@ -384,9 +581,9 @@ struct Drag {
     start_y: i32,
     dx: i32,
     dy: i32,
-    /// Started on the title pill: a plain release stays silent (the pill's
+    /// Started on the header strip: a plain release stays silent (the header's
     /// gestures are drag and double-click, not the body's click menu).
-    from_pill: bool,
+    from_header: bool,
 }
 
 static UI: OnceLock<Mutex<UiState>> = OnceLock::new();
@@ -439,7 +636,8 @@ pub fn reassert(panels: &[Panel]) {
 
 fn send(cmd: BgCmd) -> Result<()> {
     let tx = worker();
-    tx.send(cmd).map_err(|_| anyhow!("boxbg worker thread is gone"))
+    tx.send(cmd)
+        .map_err(|_| anyhow!("boxbg worker thread is gone"))
 }
 
 fn worker() -> std::sync::MutexGuard<'static, Sender<BgCmd>> {
@@ -459,16 +657,19 @@ fn worker_loop(rx: std::sync::mpsc::Receiver<BgCmd>) {
         SetProcessDpiAwarenessContext(-4isize as _);
         // The shell context menu (virtual items) needs COM on this thread.
         CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
+        hook_shell_events();
     }
     let mut state = RenderState {
         fill: None,
-        rim: None,
         title: None,
         signature: None,
         panels: Vec::new(),
         items: HashMap::new(),
         last_active: None,
         live: None,
+        chrome: None,
+        origin: (0, 0),
+        drag_pad: None,
     };
     let mut last_refresh = std::time::Instant::now();
     let mut was_dragging = false;
@@ -536,13 +737,26 @@ fn worker_loop(rx: std::sync::mpsc::Receiver<BgCmd>) {
                 DispatchMessageW(&msg);
             }
         }
+        // A shell z-order event (Win+D, minimize/restore of any window) can put
+        // the cards behind the wallpaper. Re-assert immediately instead of
+        // waiting for the periodic refresh; `force=false` keeps it cheap when
+        // nothing about the layout changed.
+        if SHELL_NUDGE.swap(false, std::sync::atomic::Ordering::Relaxed)
+            && !state.panels.is_empty()
+        {
+            let panels = state.panels.clone();
+            if let Err(error) = show_on_worker(&mut state, &panels, false, true) {
+                tracing::warn!(error = %error, "boxbg re-assert failed");
+            }
+            last_refresh = std::time::Instant::now();
+        }
         // Mouse interaction is driven here rather than in the window proc: a
         // single 30 ms poll handles hover-highlight (including entering from
         // / leaving to an icon hole) and live drag feedback in one place.
         if !state.panels.is_empty() {
-            let (drag, pending, pending_at, hover_before) = {
+            let (drag, pending, pending_at) = {
                 let guard = ui().lock().unwrap_or_else(|e| e.into_inner());
-                (guard.drag.clone(), guard.pending.clone(), guard.pending_at, guard.hover)
+                (guard.drag.clone(), guard.pending.clone(), guard.pending_at)
             };
             let expired = pending.is_some()
                 && pending_at
@@ -553,40 +767,27 @@ fn worker_loop(rx: std::sync::mpsc::Receiver<BgCmd>) {
                 guard.pending = None;
                 guard.pending_at = None;
             }
-            let hold = if expired { None } else { pending };
+            let has_hold = !expired && pending.is_some();
             let drag_card = drag.as_ref().map(|d| d.card);
-            let active = drag.or(hold);
-            let mut point = POINT { x: 0, y: 0 };
-            let cursor = unsafe { GetCursorPos(&mut point) } != 0;
-            let hover = if cursor {
-                state
-                    .panels
-                    .iter()
-                    .position(|p| {
-                        point.x >= p.rect_screen.0
-                            && point.x < p.rect_screen.2
-                            && point.y >= p.rect_screen.1
-                            && point.y < p.rect_screen.3
-                    })
-            } else {
-                None
-            };
+            let active = drag.clone().or(pending);
             if let Some(active) = &active {
+                // A press that never crosses the movement threshold is a plain
+                // click, not a drag: skip the drag machinery entirely so a
+                // simple click doesn't pad/rebase the window (that read as a
+                // jump). Pending holds always repaint (post-release snap).
+                let engaged = has_hold || active.dx.abs() > DRAG_THRESHOLD_PX || active.dy.abs() > DRAG_THRESHOLD_PX;
                 // The glass tracks the pointer smoothly; the icons follow in
                 // whole cells behind it (live drag on its own thread) and the
-                // release snaps to the nearest cell. Drag frames repaint
-                // WITHOUT the icon holes: the mouse is captured here anyway,
-                // and punching 90+ holes per frame on top of the icon stream
-                // is what made dragging feel sluggish.
-                let with_holes = drag_card.is_none(); // hold frames keep holes
+                // release snaps to the nearest cell. Drag frames only move the
+                // dragged panel's tile — no region rebuild, no re-render (the
+                // old path re-punched ~90 holes and repainted every icon per
+                // frame, which was the drag jank).
                 let key = (active.card, active.dx, active.dy);
                 let refresh_due =
                     last_refresh.elapsed() >= std::time::Duration::from_millis(REFRESH_MS);
-                if state.last_active != Some(key) || refresh_due {
-                    let display = panels_with_drag(&state.panels, &Some(active.clone()));
-                    if let Err(error) = show_on_worker(&mut state, &display, true, with_holes) {
-                        tracing::warn!(error = %error, "boxbg drag repaint failed");
-                    }
+                if engaged && (state.last_active != Some(key) || refresh_due) {
+                    count_event("drag");
+                    unsafe { drag_repaint(&mut state, active) };
                     last_refresh = std::time::Instant::now();
                 }
                 // Carry the REAL icons along cell by cell on the follower
@@ -606,38 +807,34 @@ fn worker_loop(rx: std::sync::mpsc::Receiver<BgCmd>) {
                         // commits the cell offset via MoveCard as usual.
                         state.live = None;
                     } else {
-                    let (cw, ch) = state
-                        .panels
-                        .get(card)
-                        .map(|p| p.cell)
-                        .unwrap_or((75, 122));
-                    let (cells_x, cells_y) = (
-                        ((active.dx as f32 / cw.max(1) as f32).round() as i32),
-                        ((active.dy as f32 / ch.max(1) as f32).round() as i32),
-                    );
-                    let mut live = state.live.take();
-                    if live.is_none() {
-                        // Start tracking from the BASE plan (0,0) — exactly what
-                        // the follower thread assumes its icons sit at. Seeding
-                        // with the current cells instead would swallow the first
-                        // shift of a fast flick (first frame already >0 cells),
-                        // leaving the icons behind until the NEXT cell change.
-                        live = crate::organizer::begin_live_drag()
-                            .ok()
-                            .map(|handle| (handle, 0, 0));
-                    }
-                    if let Some((handle, from_x, from_y)) = &mut live {
-                        if (*from_x, *from_y) != (cells_x, cells_y) {
-                            if let Some(group) =
-                                state.panels.get(card).map(|p| p.group_title.clone())
-                            {
-                                handle.shift(&state.panels, &group, (cells_x, cells_y));
-                            }
-                            *from_x = cells_x;
-                            *from_y = cells_y;
+                        let (cw, ch) = state.panels.get(card).map(|p| p.cell).unwrap_or((75, 122));
+                        let (cells_x, cells_y) = (
+                            ((active.dx as f32 / cw.max(1) as f32).round() as i32),
+                            ((active.dy as f32 / ch.max(1) as f32).round() as i32),
+                        );
+                        let mut live = state.live.take();
+                        if live.is_none() {
+                            // Start tracking from the BASE plan (0,0) — exactly what
+                            // the follower thread assumes its icons sit at. Seeding
+                            // with the current cells instead would swallow the first
+                            // shift of a fast flick (first frame already >0 cells),
+                            // leaving the icons behind until the NEXT cell change.
+                            live = crate::organizer::begin_live_drag()
+                                .ok()
+                                .map(|handle| (handle, 0, 0));
                         }
-                    }
-                    state.live = live;
+                        if let Some((handle, from_x, from_y)) = &mut live {
+                            if (*from_x, *from_y) != (cells_x, cells_y) {
+                                if let Some(group) =
+                                    state.panels.get(card).map(|p| p.group_title.clone())
+                                {
+                                    handle.shift(&state.panels, &group, (cells_x, cells_y));
+                                }
+                                *from_x = cells_x;
+                                *from_y = cells_y;
+                            }
+                        }
+                        state.live = live;
                     }
                 }
                 state.last_active = Some(key);
@@ -656,24 +853,31 @@ fn worker_loop(rx: std::sync::mpsc::Receiver<BgCmd>) {
                         tracing::warn!(error = %error, "boxbg drag restore failed");
                     }
                 }
-                if hover != hover_before {
-                    ui().lock().unwrap_or_else(|e| e.into_inner()).hover = hover;
-                    repaint_cards();
-                }
                 // Keep the cards on screen without waiting for the daemon's
                 // 2 s poll. Progman can raise itself above them when a
                 // fullscreen app or "show desktop" ends, and a layered window
                 // whose surface was discarded paints nothing until invalidated.
                 if last_refresh.elapsed() >= std::time::Duration::from_millis(REFRESH_MS) {
                     last_refresh = std::time::Instant::now();
+                    // Recover from the shell raising Progman above the cards
+                    // (fullscreen app ending, Win+D), but without forcing a
+                    // region rebuild: `force` made this repaint every second and
+                    // the erase in RedrawWindow turned it into a visible blink.
                     let panels = state.panels.clone();
-                    if let Err(error) = show_on_worker(&mut state, &panels, true, true) {
+                    if let Err(error) = show_on_worker(&mut state, &panels, false, true) {
                         tracing::warn!(error = %error, "boxbg refresh failed");
                     }
                 }
             }
         }
-        std::thread::sleep(std::time::Duration::from_millis(30));
+        // Faster poll while a drag is live so the glass tracks the pointer
+        // tightly; idle keeps the cheap 30 ms cadence.
+        let tick = if ui().lock().unwrap_or_else(|e| e.into_inner()).drag.is_some() {
+            16
+        } else {
+            30
+        };
+        std::thread::sleep(std::time::Duration::from_millis(tick));
     }
 }
 
@@ -681,7 +885,7 @@ fn hide_all(state: &RenderState) {
     // Our own hide must go through; only the shell's show-desktop hides are
     // refused (see WM_WINDOWPOSCHANGING).
     ALLOW_HIDE.store(true, std::sync::atomic::Ordering::Relaxed);
-    for hwnd in [state.fill, state.rim, state.title].into_iter().flatten() {
+    for hwnd in [state.fill, state.title].into_iter().flatten() {
         unsafe { ShowWindow(hwnd, SW_HIDE) };
     }
     ALLOW_HIDE.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -690,13 +894,67 @@ fn hide_all(state: &RenderState) {
 /// The engine's video-wallpaper window (raised, bottom band). Virtual cards
 /// anchor directly above it so they ride on top of the video.
 fn engine_video_window() -> HWND {
-    let class: Vec<u16> = "nvdesk_engine_window".encode_utf16().chain(std::iter::once(0)).collect();
+    let class: Vec<u16> = "nvdesk_engine_window"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
     unsafe { FindWindowW(class.as_ptr(), std::ptr::null_mut()) }
 }
 
 /// Set while we hide the cards ourselves so the veto in
 /// `WM_WINDOWPOSCHANGING` does not block it.
 static ALLOW_HIDE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Shell z-order events set this; the worker loop re-asserts the band on it
+/// instead of waiting for the next periodic refresh (which was up to a second
+/// late — Win+D looked like the cards had been hidden).
+static SHELL_NUDGE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+const EVENT_SYSTEM_FOREGROUND: u32 = 0x0003;
+const EVENT_SYSTEM_MINIMIZESTART: u32 = 0x0016;
+const EVENT_SYSTEM_MINIMIZEEND: u32 = 0x0017;
+const WINEVENT_OUTOFCONTEXT: u32 = 0x0000;
+const WINEVENT_SKIPOWNPROCESS: u32 = 0x0002;
+
+unsafe extern "system" fn shell_event_hook(
+    _hook: isize,
+    event: u32,
+    _hwnd: HWND,
+    _id_object: i32,
+    _id_child: i32,
+    _event_thread: u32,
+    _event_time: u32,
+) {
+    if matches!(
+        event,
+        EVENT_SYSTEM_FOREGROUND | EVENT_SYSTEM_MINIMIZESTART | EVENT_SYSTEM_MINIMIZEEND
+    ) {
+        SHELL_NUDGE.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Install the shell-event hooks on the worker thread. The callbacks are only
+/// delivered while the thread pumps messages, which the worker loop does every
+/// ~30 ms, so re-assertion lands within a frame of the shell moving.
+unsafe fn hook_shell_events() {
+    [
+        EVENT_SYSTEM_FOREGROUND,
+        EVENT_SYSTEM_MINIMIZESTART,
+        EVENT_SYSTEM_MINIMIZEEND,
+    ]
+    .iter()
+    .for_each(|event| {
+        let _ = SetWinEventHook(
+            *event,
+            *event,
+            std::ptr::null_mut(),
+            Some(shell_event_hook),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        );
+    });
+}
 
 fn show_on_worker(
     state: &mut RenderState,
@@ -713,7 +971,11 @@ fn show_on_worker(
     } else {
         crate::icons::shell_host_window() as HWND
     };
-    if !virtual_mode && host.is_null() {
+    // Virtual cards anchor on the ENGINE window. If it is not up yet (or
+    // crashed/restarted), the old code fell through with a NULL host and
+    // placed the cards at HWND_TOP — on top of every application window.
+    // Keep the payload and wait for the engine to come back.
+    if host.is_null() {
         hide_all(state);
         state.signature = None;
         return Ok(());
@@ -757,76 +1019,96 @@ fn show_on_worker(
         with_holes,
     );
     let changed = state.signature.as_ref() != Some(&signature);
+    // A layout rebuild ends any padded drag bounds and re-bases the paint
+    // data's window-local origin.
+    state.origin = (left, top);
+    state.drag_pad = None;
 
     let fill = ensure_window(&mut state.fill, Kind::Fill)?;
-    let rim = ensure_window(&mut state.rim, Kind::Rim)?;
     let title = ensure_window(&mut state.title, Kind::Title)?;
-    *windows().lock().unwrap_or_else(|e| e.into_inner()) = (fill as isize, rim as isize, title as isize);
+    *windows().lock().unwrap_or_else(|e| e.into_inner()) = (fill as isize, title as isize);
 
     if changed {
         let offset = (left, top);
         apply_regions(fill, Kind::Fill, panels, offset, with_holes, &state.items);
-        apply_regions(rim, Kind::Rim, panels, offset, with_holes, &state.items);
         apply_regions(title, Kind::Title, panels, offset, with_holes, &state.items);
         state.signature = Some(signature);
     }
 
     // Desktop band: directly above Progman, below every normal window.
     unsafe {
-        place_above_desktop(host, fill, rim, title, (left, top, width, height));
-        for (hwnd, alpha) in [
-            (fill, panels.first().map(|p| p.fill_alpha).unwrap_or(FILL_ALPHA)),
-            (rim, RIM_ALPHA),
-            (title, TITLE_ALPHA),
-        ] {
-            SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA);
+        place_above_desktop(host, fill, title, (left, top, width, height));
+        // The whole fill surface blends at the panel opacity; the title
+        // overlay carries only hit regions and paints nothing.
+        let fill_alpha = panels.first().map(|p| p.fill_alpha).unwrap_or(FILL_ALPHA);
+        if state.chrome != Some((fill_alpha, 255)) {
+            count_event("lwa");
+            SetLayeredWindowAttributes(fill, 0, fill_alpha, LWA_ALPHA);
+            SetLayeredWindowAttributes(title, 0, 255, LWA_ALPHA);
+            state.chrome = Some((fill_alpha, 255));
+        }
+        for hwnd in [fill, title] {
             // The shell can also park the cards as minimised windows (Win+D);
-            // SW_SHOWNA leaves those minimised, so restore without activating.
-            if IsIconic(hwnd) != 0 {
-                ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            } else {
-                ShowWindow(hwnd, SW_SHOWNA);
-            }
-            if changed || force {
-                // Re-paint synchronously: a layered window that lost its
-                // surface (fullscreen app, DWM restart) would otherwise stay
-                // blank until something else invalidates it.
-                RedrawWindow(
-                    hwnd,
-                    std::ptr::null(),
-                    std::ptr::null_mut(),
-                    RDW_INVALIDATE | RDW_UPDATENOW | RDW_ERASE,
-                );
+            // restore without activating. Already-visible windows are left
+            // alone — re-issuing show commands every second made the cards
+            // blink even with nothing changing.
+            {
+                if IsIconic(hwnd) != 0 {
+                    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                } else if IsWindowVisible(hwnd) == 0 {
+                    ShowWindow(hwnd, SW_SHOWNA);
+                }
+                if changed || force {
+                    // Re-paint synchronously: a layered window that lost its
+                    // surface (fullscreen app, DWM restart) would otherwise
+                    // stay blank until something else invalidates it.
+                    RedrawWindow(
+                        hwnd,
+                        std::ptr::null(),
+                        std::ptr::null_mut(),
+                        RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOERASE,
+                    );
+                }
             }
         }
     }
     Ok(())
 }
 
-/// Stack `fill` < `rim` < `title` immediately above the desktop host.
+/// Stack `fill` < `title` immediately above the desktop host.
 ///
 /// `HWND_BOTTOM` alone is not enough: pressing Win+D raises the desktop above
 /// the normal windows, so a bottom-placed window ends up *behind* the
 /// wallpaper. Inserting directly below whatever sits above the desktop keeps
 /// the cards in the desktop band in both states. Virtual mode anchors on the
 /// ENGINE's raised video window instead — same band, above the video layer.
-unsafe fn place_above_desktop(
-    host: HWND,
-    fill: HWND,
-    rim: HWND,
-    title: HWND,
-    rect: (i32, i32, i32, i32),
-) {
+unsafe fn place_above_desktop(host: HWND, fill: HWND, title: HWND, rect: (i32, i32, i32, i32)) {
+    if host.is_null() {
+        return; // never promote our layered windows to HWND_TOP
+    }
     let (left, top, width, height) = rect;
-    let ours = [fill, rim, title];
+    let ours = [fill, title];
     let anchor = if host.is_null() {
         std::ptr::null_mut()
     } else {
         GetWindow(host, GW_HWNDPREV)
     };
+    // Repositioning a layered window every second re-composites it; skip when
+    // the band and geometry already match.
+    let mut cur: RECT = std::mem::zeroed();
+    if !fill.is_null() {
+        GetWindowRect(fill, &mut cur);
+    }
+    let same_rect = cur.left == left
+        && cur.top == top
+        && cur.right - cur.left == width
+        && cur.bottom - cur.top == height;
     if ours.contains(&anchor) {
-        // Already in the band: keep the relative order, only reposition.
-        for hwnd in [title, rim, fill] {
+        if same_rect {
+            return;
+        }
+        // Same band: keep the relative order, only reposition.
+        for hwnd in [title, fill] {
             SetWindowPos(
                 hwnd,
                 std::ptr::null_mut(),
@@ -839,17 +1121,176 @@ unsafe fn place_above_desktop(
         }
         return;
     }
-    // Every insert lands directly below `anchor`, pushing earlier windows down,
-    // so the list is reversed; with HWND_TOP the last insert is the highest.
-    let order: [HWND; 3] = if anchor.is_null() {
-        [fill, rim, title]
-    } else {
-        [title, rim, fill]
-    };
-    for hwnd in order {
+    // Each insert goes directly BELOW `anchor`: the last one inserted ends up
+    // closest to the anchor, i.e. highest. Insert `fill` first so the title
+    // overlay stays above it — otherwise the fill region (which covers the
+    // whole card in virtual mode) swallows title double-click/drag hits.
+    // Same order works for HWND_TOP, where the last insert is highest too.
+    for hwnd in [fill, title] {
         let after = if anchor.is_null() { HWND_TOP } else { anchor };
         SetWindowPos(hwnd, after, left, top, width, height, SWP_NOACTIVATE);
     }
+}
+
+/// Clone the fill paint data with every entry translated by `all`, plus one
+/// panel (the dragged card) translated further by `card_delta`.
+fn shifted_paint_data(
+    base: &PaintData,
+    all: (i32, i32),
+    card: usize,
+    card_delta: (i32, i32),
+) -> PaintData {
+    let shift = |r: &mut RECT, extra: (i32, i32)| {
+        r.left += all.0 + extra.0;
+        r.top += all.1 + extra.1;
+        r.right += all.0 + extra.0;
+        r.bottom += all.1 + extra.1;
+    };
+    let mut fills = base.fills.clone();
+    for (i, (r, _)) in fills.iter_mut().enumerate() {
+        let extra = if i == card { card_delta } else { (0, 0) };
+        shift(r, extra);
+    }
+    let mut cards = base.cards.clone();
+    for (i, r) in cards.iter_mut().enumerate() {
+        let extra = if i == card { card_delta } else { (0, 0) };
+        shift(r, extra);
+    }
+    let headers = base
+        .headers
+        .iter()
+        .map(|h| {
+            let mut h = h.clone();
+            let extra = if h.panel == card { card_delta } else { (0, 0) };
+            shift(&mut h.rect, extra);
+            h
+        })
+        .collect();
+    let icon_cells = base
+        .icon_cells
+        .iter()
+        .map(|c| {
+            let mut c = c.clone();
+            let extra = if c.panel == card { card_delta } else { (0, 0) };
+            shift(&mut c.rect, extra);
+            c
+        })
+        .collect();
+    PaintData {
+        kind: base.kind,
+        headers,
+        scale: base.scale,
+        fills,
+        cards,
+        panels: base.panels.clone(),
+        icon_cells,
+        origin: base.origin,
+    }
+}
+
+/// Drag frame: keep the band window (padded once) and republish a shifted copy
+/// of the fill paint data. Tiles stay cached, so a frame costs a few BitBlts
+/// instead of a full re-render + region rebuild / surface resize — that churn
+/// was the drag jank.
+unsafe fn drag_repaint(state: &mut RenderState, active: &Drag) {
+    let (fill, title) = match (state.fill, state.title) {
+        (Some(f), Some(t)) => (f, t),
+        _ => return,
+    };
+    // Padded target rect: grow generously once, then keep it — resizes force
+    // a layered-surface realloc and read as stutter.
+    let pad_x = (state.panels.first().map(|p| p.rect_screen.2 - p.rect_screen.0).unwrap_or(400) / 2)
+        .max(200);
+    let pad_y = (state.panels.first().map(|p| p.rect_screen.3 - p.rect_screen.1).unwrap_or(600) / 2)
+        .max(200);
+    let mut target = state.drag_pad.unwrap_or_else(|| {
+        let mut l = i32::MAX;
+        let mut t = i32::MAX;
+        let mut r = i32::MIN;
+        let mut b = i32::MIN;
+        for (i, p) in state.panels.iter().enumerate() {
+            let (dx, dy) = if i == active.card { (active.dx, active.dy) } else { (0, 0) };
+            l = l.min(p.rect_screen.0 + dx);
+            t = t.min(p.rect_screen.1 + dy);
+            r = r.max(p.rect_screen.2 + dx);
+            b = b.max(p.rect_screen.3 + dy);
+        }
+        (l - pad_x, t - pad_y, r + pad_x, b + pad_y)
+    });
+    // If the dragged card outgrows the pad, expand once to fit.
+    let mut l = i32::MAX;
+    let mut t = i32::MAX;
+    let mut r = i32::MIN;
+    let mut b = i32::MIN;
+    for (i, p) in state.panels.iter().enumerate() {
+        let (dx, dy) = if i == active.card { (active.dx, active.dy) } else { (0, 0) };
+        l = l.min(p.rect_screen.0 + dx);
+        t = t.min(p.rect_screen.1 + dy);
+        r = r.max(p.rect_screen.2 + dx);
+        b = b.max(p.rect_screen.3 + dy);
+    }
+    let needed = (l - pad_x, t - pad_y, r + pad_x, b + pad_y);
+    target = (
+        target.0.min(needed.0),
+        target.1.min(needed.1),
+        target.2.max(needed.2),
+        target.3.max(needed.3),
+    );
+    state.drag_pad = Some(target);
+    let width = target.2 - target.0;
+    let height = target.3 - target.1;
+    if width <= 0 || height <= 0 {
+        return;
+    }
+    let virtual_mode = state.items.values().any(|items| !items.is_empty());
+    let host = if virtual_mode {
+        engine_video_window()
+    } else {
+        crate::icons::shell_host_window() as HWND
+    };
+    place_above_desktop(host, fill, title, target);
+    for hwnd in [fill, title] {
+        if IsIconic(hwnd) != 0 {
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        } else if IsWindowVisible(hwnd) == 0 {
+            ShowWindow(hwnd, SW_SHOWNA);
+        }
+    }
+    let base = BASE_FILL.with(|cell| cell.borrow().clone());
+    let Some(base) = base else {
+        return;
+    };
+    // Re-base window-local coordinates on the (possibly moved) window origin,
+    // then apply the dragged card's CUMULATIVE pointer delta.
+    let all = (state.origin.0 - target.0, state.origin.1 - target.1);
+    let shifted = Box::new(shifted_paint_data(
+        &base,
+        all,
+        active.card,
+        (active.dx, active.dy),
+    ));
+    let ptr = Box::into_raw(shifted);
+    if let Some((r, _)) = base.fills.get(active.card) {
+        let rr = RECT {
+            left: r.left + all.0 + active.dx,
+            top: r.top + all.1 + active.dy,
+            right: r.right + all.0 + active.dx,
+            bottom: r.bottom + all.1 + active.dy,
+        };
+        count_rect("dragcard", rr);
+    }
+    let old = GetWindowLongPtrW(fill, GWLP_USERDATA);
+    SetWindowLongPtrW(fill, GWLP_USERDATA, ptr as isize);
+    if old != 0 {
+        drop(Box::from_raw(old as *mut PaintData));
+    }
+    state.origin = (target.0, target.1);
+    RedrawWindow(
+        fill,
+        std::ptr::null(),
+        std::ptr::null_mut(),
+        RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOERASE,
+    );
 }
 
 fn ensure_window(slot: &mut Option<HWND>, kind: Kind) -> Result<HWND> {
@@ -877,36 +1318,49 @@ fn apply_regions(
     items: &HashMap<String, Vec<VirtualItem>>,
 ) {
     let (ox, oy) = offset;
-    let scale = crate::organizer::ui_scale();
+    // Virtual cards carry the scale used by the layout (target monitor DPI)
+    // in their cell size; the system DPI is only the primary monitor's and
+    // would paint a 200% screen with 100% chrome. Real icon panels keep the
+    // system scale because their cells come from Explorer's own spacing.
+    let scale = if items.values().any(|items| !items.is_empty()) {
+        panels
+            .first()
+            .map(|p| p.cell.0 as f32 / 96.0)
+            .unwrap_or_else(crate::organizer::ui_scale)
+    } else {
+        crate::organizer::ui_scale()
+    };
     let radius = crate::organizer::scaled_px(RADIUS, scale);
-    let pill_h = crate::organizer::scaled_px(TITLE_PILL_H, scale);
     let region = unsafe { CreateRectRgn(0, 0, 0, 0) };
-    let mut pills: Vec<(RECT, String, u32, usize)> = Vec::new();
+    let mut headers: Vec<Header> = Vec::new();
     let mut fills: Vec<(RECT, u32)> = Vec::new();
     let mut cards: Vec<RECT> = Vec::new();
     let mut icon_cells: Vec<IconCell> = Vec::new();
-
-    let measure_dc = if kind == Kind::Title {
-        unsafe { GetDC(hwnd) }
-    } else {
-        std::ptr::null_mut()
-    };
-    // The Fill window needs a font too: it draws the virtual item labels.
-    // Without it every self-drawn icon was an unlabelled picture.
-    let font = unsafe { create_font(scale) };
-    let old_font = if measure_dc.is_null() || font.is_null() {
-        std::ptr::null_mut()
-    } else {
-        unsafe { SelectObject(measure_dc, font) }
-    };
 
     for (panel_index, panel) in panels.iter().enumerate() {
         let l = panel.rect_screen.0 - ox;
         let t = panel.rect_screen.1 - oy;
         let r = panel.rect_screen.2 - ox;
         let b = panel.rect_screen.3 - oy;
+        let accent = panel.color.unwrap_or(ACCENT_DEFAULT);
         let panel_items = items.get(&panel.title);
         let is_virtual = panel_items.map(|i| !i.is_empty()).unwrap_or(false);
+        let header_rect = if panel.show_title {
+            let pad_x = crate::organizer::scaled_px(HEADER_PAD_X, scale);
+            let top_pad = crate::organizer::scaled_px(HEADER_TOP_PAD, scale);
+            let head_h = crate::organizer::scaled_px(HEADER_H, scale);
+            let (title, count) = split_title(&panel.title);
+            let rect = RECT {
+                left: l + pad_x,
+                top: t + top_pad,
+                right: r - pad_x,
+                bottom: t + top_pad + head_h,
+            };
+            headers.push(Header { rect, title, count, accent, panel: panel_index });
+            Some(rect)
+        } else {
+            None
+        };
         match kind {
             Kind::Fill => {
                 let piece = unsafe { CreateRoundRectRgn(l, t, r + 1, b + 1, radius, radius) };
@@ -918,7 +1372,8 @@ fn apply_regions(
                 // below still gets mouse messages. Slots are list-view client
                 // coords; shift by the client→screen delta, then by the
                 // window origin to land in our window-local space. Drag
-                // frames skip the punching entirely — and virtual cards                // (self-drawn icons) never punch at all.
+                // frames skip the punching entirely — and virtual cards
+                // (self-drawn icons) never punch at all.
                 if with_holes && !is_virtual {
                     let (cw, ch) = panel.cell;
                     let dx_screen = panel.rect_screen.0 - panel.rect_client.0 - ox;
@@ -939,10 +1394,20 @@ fn apply_regions(
                     }
                 }
                 fills.push((
-                    RECT { left: l, top: t, right: r, bottom: b },
-                    panel.color.unwrap_or(0x00FF_FFFF),
+                    RECT {
+                        left: l,
+                        top: t,
+                        right: r,
+                        bottom: b,
+                    },
+                    accent,
                 ));
-                cards.push(RECT { left: l, top: t, right: r, bottom: b });
+                cards.push(RECT {
+                    left: l,
+                    top: t,
+                    right: r,
+                    bottom: b,
+                });
                 if is_virtual {
                     let list = panel_items.unwrap();
                     let dx_screen = panel.rect_screen.0 - panel.rect_client.0 - ox;
@@ -959,90 +1424,44 @@ fn apply_regions(
                             path: item.path.clone(),
                             icon: cached_icon(&item.path),
                             panel: panel_index,
+                            accent,
                         });
                     }
                 }
             }
-            Kind::Rim => {
-                // Single 2 px frame. The old 1 px ring plus an inner hairline
-                // turned into two blurry grey smudges once DWM scaled the
-                // DPI-unaware window — the "特别丑" edge.
-                let outer = unsafe { CreateRoundRectRgn(l, t, r + 1, b + 1, radius, radius) };
-                let hole = unsafe {
-                    CreateRoundRectRgn(
-                        l + 2,
-                        t + 2,
-                        r - 1,
-                        b - 1,
-                        (radius - 4).max(2),
-                        (radius - 4).max(2),
-                    )
-                };
-                unsafe {
-                    CombineRgn(outer, outer, hole, RGN_DIFF);
-                    CombineRgn(region, region, outer, RGN_OR);
-                    DeleteObject(outer);
-                    DeleteObject(hole);
-                }
-                // The rect list drives the plain paint below (colour unused).
-                fills.push((RECT { left: l, top: t, right: r, bottom: b }, 0));
-            }
             Kind::Title => {
-                if !panel.show_title {
-                    continue;
+                // Hit-only overlay: the strip claims mouse for drag/dblclick,
+                // the Fill window underneath does all the painting.
+                if let Some(rect) = header_rect {
+                    let corner = crate::organizer::scaled_px(CELL_RADIUS, scale);
+                    let piece = unsafe {
+                        CreateRoundRectRgn(
+                            rect.left,
+                            rect.top,
+                            rect.right + 1,
+                            rect.bottom + 1,
+                            corner,
+                            corner,
+                        )
+                    };
+                    unsafe {
+                        CombineRgn(region, region, piece, RGN_OR);
+                        DeleteObject(piece);
+                    }
                 }
-                let text_w = measure_text(measure_dc, &panel.title);
-                let text_w = text_w.clamp(40, (r - l - 2 * TITLE_PAD_X - TITLE_DOT_ROOM).max(40));
-                let pill = RECT {
-                    left: l + TITLE_PAD_X,
-                    top: t + 7,
-                    right: l + TITLE_PAD_X + text_w + 2 * TITLE_PAD_X + TITLE_DOT_ROOM,
-                    bottom: t + 7 + pill_h,
-                };
-                let piece = unsafe {
-                    CreateRoundRectRgn(
-                        pill.left,
-                        pill.top,
-                        pill.right + 1,
-                        pill.bottom + 1,
-                        pill_h / 2,
-                        pill_h / 2,
-                    )
-                };
-                unsafe {
-                    CombineRgn(region, region, piece, RGN_OR);
-                    DeleteObject(piece);
-                }
-                pills.push((
-                    pill,
-                    panel.title.clone(),
-                    panel.color.unwrap_or(GLASS_TINT_RGB),
-                    panel_index,
-                ));
             }
         }
     }
 
-    if !old_font.is_null() {
-        unsafe { SelectObject(measure_dc, old_font) };
-    }
-    if !measure_dc.is_null() {
-        unsafe { ReleaseDC(hwnd, measure_dc) };
-    }
-
-    // Publish the new paint data (drop the previous box, free its font).
-    // Title carries the panels too: its pills drive the same drag state as
+    // Publish the new paint data. PaintData owns no GDI resources (the font
+    // lives in the `UI_FONT` cache), so replacing it is a cheap drop.
+    // Title carries the panels too: its strips drive the same drag state as
     // the card body, and the release handler reads panel info from here.
-    let panels = if matches!(kind, Kind::Fill | Kind::Title) {
-        panels.to_vec()
-    } else {
-        Vec::new()
-    };
+    let panels = if matches!(kind, Kind::Fill | Kind::Title) { panels.to_vec() } else { Vec::new() };
     let icon_cells = if kind == Kind::Fill { icon_cells } else { Vec::new() };
     let data = Box::new(PaintData {
         kind,
-        pills,
-        font,
+        headers,
         scale,
         fills,
         cards,
@@ -1050,17 +1469,23 @@ fn apply_regions(
         icon_cells,
         origin: (ox, oy),
     });
+    // Untouched base for drag frames: `drag_repaint` re-shifts from this copy
+    // every frame. Shifting from the previously shifted data would compound
+    // the cumulative pointer delta and fling the card off-screen.
+    if kind == Kind::Fill {
+        BASE_FILL.with(|cell| *cell.borrow_mut() = Some((*data).clone()));
+    }
     let ptr = Box::into_raw(data);
     unsafe {
         let old = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
         if old != 0 {
-            let old = Box::from_raw(old as *mut PaintData);
-            if !old.font.is_null() {
-                DeleteObject(old.font);
-            }
+            drop(Box::from_raw(old as *mut PaintData));
         }
         SetWindowRgn(hwnd, region, 0); // region is empty for an empty title set
+    }
+    if kind == Kind::Fill {
+        mark_tiles_dirty();
     }
 }
 
@@ -1069,9 +1494,20 @@ fn measure_text(dc: windows_sys::Win32::Graphics::Gdi::HDC, text: &str) -> i32 {
         return 80;
     }
     let label: Vec<u16> = text.encode_utf16().collect();
-    let mut rc = RECT { left: 0, top: 0, right: 2000, bottom: 40 };
+    let mut rc = RECT {
+        left: 0,
+        top: 0,
+        right: 2000,
+        bottom: 40,
+    };
     unsafe {
-        DrawTextW(dc, label.as_ptr(), label.len() as i32, &mut rc, 0x400 | 0x20); // CALCRECT|SINGLELINE
+        DrawTextW(
+            dc,
+            label.as_ptr(),
+            label.len() as i32,
+            &mut rc,
+            0x400 | 0x20,
+        ); // CALCRECT|SINGLELINE
     }
     (rc.right - rc.left).max(0)
 }
@@ -1082,9 +1518,7 @@ unsafe fn create_font(scale: f32) -> windows_sys::Win32::Graphics::Gdi::HFONT {
         .chain(std::iter::once(0))
         .collect();
     let height = -crate::organizer::scaled_px(-TITLE_FONT_H, scale);
-    CreateFontW(
-        height, 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr(),
-    )
+    CreateFontW(height, 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr())
 }
 
 unsafe fn create_window(kind: Kind) -> Result<HWND> {
@@ -1107,15 +1541,11 @@ unsafe fn create_window(kind: Kind) -> Result<HWND> {
         CLASSES.with(|set| set.borrow_mut().insert(kind.class()));
     }
 
-    // Rim stays click-through (it is just a 1px outline). Fill and Title are
-    // interactive: Fill's region has the real icon slots punched out, so the
-    // card body around the icons can be hovered / dragged / right-clicked
-    // while every icon itself still receives the click.
-    let mut ex_style =
-        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_NOPARENTNOTIFY;
-    if kind == Kind::Rim {
-        ex_style |= WS_EX_TRANSPARENT;
-    }
+    // Both remaining windows are interactive: Fill's region has the real icon
+    // slots punched out, so the card body around the icons can be hovered /
+    // dragged / right-clicked while every icon itself still receives the click.
+    // Title carries only the header-strip hit regions.
+    let ex_style = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_NOPARENTNOTIFY;
     let hwnd = CreateWindowExW(
         ex_style as u32,
         class_name.as_ptr(),
@@ -1169,51 +1599,21 @@ fn open_settings_window() {
     }
 }
 
-/// Which card's title pill contains this window-local point? Returns the
-/// owning panel index (pills remember their panel so the pill can drive the
-/// same drag state as the card body).
-fn pill_at(data: &PaintData, x: i32, y: i32) -> Option<usize> {
-    data.pills
+/// Which header strip contains this window-local point? Returns the owning
+/// panel index (headers remember their panel so the strip can drive the same
+/// drag state as the card body).
+fn header_at(data: &PaintData, x: i32, y: i32) -> Option<usize> {
+    data.headers
         .iter()
-        .find(|(r, _, _, _)| x >= r.left && x < r.right && y >= r.top && y < r.bottom)
-        .map(|p| p.3)
+        .find(|h| x >= h.rect.left && x < h.rect.right && y >= h.rect.top && y < h.rect.bottom)
+        .map(|h| h.panel)
 }
 
 /// Which card rect contains this window-local point?
 fn card_at(data: &PaintData, x: i32, y: i32) -> Option<usize> {
-    data.cards.iter().position(|r| x >= r.left && x < r.right && y >= r.top && y < r.bottom)
-}
-
-/// Panels with the currently dragged card shifted by its pixel delta. The
-/// worker uses this for live drag feedback so the glass card follows the
-/// pointer; on release the delta is snapped to icon cells and committed.
-fn panels_with_drag(base: &[Panel], drag: &Option<Drag>) -> Vec<Panel> {
-    let mut panels = base.to_vec();
-    if let Some(d) = drag {
-        let (dx, dy) = (d.dx, d.dy);
-        let group = panels.get(d.card).map(|p| p.group_title.clone());
-        if let Some(group) = group {
-            for p in &mut panels {
-                if p.group_title == group {
-                    p.rect_screen.0 += dx;
-                    p.rect_screen.1 += dy;
-                    p.rect_screen.2 += dx;
-                    p.rect_screen.3 += dy;
-                    // Keep the client↔screen delta intact so apply_regions
-                    // punches the icon holes at the shifted slot positions.
-                    p.rect_client.0 += dx;
-                    p.rect_client.1 += dy;
-                    p.rect_client.2 += dx;
-                    p.rect_client.3 += dy;
-                    for slot in &mut p.slots_client {
-                        slot.0 += dx;
-                        slot.1 += dy;
-                    }
-                }
-            }
-        }
-    }
-    panels
+    data.cards
+        .iter()
+        .position(|r| x >= r.left && x < r.right && y >= r.top && y < r.bottom)
 }
 
 /// Open a card item by its exact path. The virtual scanner already resolved
@@ -1243,10 +1643,25 @@ unsafe fn show_card_menu(hwnd: HWND, data: &PaintData, idx: usize, x: i32, y: i3
     if menu.is_null() {
         return;
     }
-    AppendMenuW(menu, MF_STRING, MENU_SETTINGS, wide("编辑卡片（打开设置）").as_ptr());
-    AppendMenuW(menu, MF_STRING, MENU_REARRANGE, wide("重新整理桌面").as_ptr());
+    AppendMenuW(
+        menu,
+        MF_STRING,
+        MENU_SETTINGS,
+        wide("编辑卡片（打开设置）").as_ptr(),
+    );
+    AppendMenuW(
+        menu,
+        MF_STRING,
+        MENU_REARRANGE,
+        wide("重新整理桌面").as_ptr(),
+    );
     AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
-    AppendMenuW(menu, MF_STRING, MENU_HIDE, wide("隐藏卡片（显示图标）").as_ptr());
+    AppendMenuW(
+        menu,
+        MF_STRING,
+        MENU_HIDE,
+        wide("隐藏卡片（显示图标）").as_ptr(),
+    );
     // Real item list: each row carries the exact path from the virtual scan.
     // Prefer icon_cells (path-resolved) and fall back to labels only for the
     // classic real-icon route, which has no self-drawn cells.
@@ -1262,7 +1677,13 @@ unsafe fn show_card_menu(hwnd: HWND, data: &PaintData, idx: usize, x: i32, y: i3
         } else {
             data.panels
                 .get(idx)
-                .map(|p| p.labels.iter().take(64).map(|l| (l.clone(), None)).collect())
+                .map(|p| {
+                    p.labels
+                        .iter()
+                        .take(64)
+                        .map(|l| (l.clone(), None))
+                        .collect()
+                })
                 .unwrap_or_default()
         }
     };
@@ -1272,6 +1693,10 @@ unsafe fn show_card_menu(hwnd: HWND, data: &PaintData, idx: usize, x: i32, y: i3
             AppendMenuW(menu, MF_STRING, MENU_ITEM_BASE + i, wide(label).as_ptr());
         }
     }
+    // TrackPopupMenu needs a foreground owner or an outside click will not
+    // dismiss it (the same fix shell_menu.rs already applies). The owner is a
+    // NOACTIVATE layered window, so make it foreground explicitly.
+    SetForegroundWindow(hwnd);
     let cmd = TrackPopupMenu(
         menu,
         TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD,
@@ -1330,25 +1755,20 @@ unsafe extern "system" fn boxbg_wnd_proc(hwnd: HWND, msg: u32, wp: usize, lp: is
     let mx = (lp as u32 as u16 as i16) as i32;
     let my = ((lp as u32 >> 16) as u16 as i16) as i32;
     match msg {
-        // Fill (with icon holes punched out) and title pills both claim the
-        // mouse; the rim is a 1px outline and stays transparent.
-        WM_NCHITTEST => {
-            if kind == Some(Kind::Rim) {
-                HTTRANSPARENT as isize
-            } else {
-                HTCLIENT as isize
-            }
-        }
+        // Fill (with icon holes punched out) and the header strips both claim
+        // the mouse.
+        WM_NCHITTEST => HTCLIENT as isize,
         WM_SETCURSOR => {
-            // Card body AND title pill are drag handles: show the move cursor
-            // over them — EXCEPT over a virtual item, where the arrow signals
-            // “this icon opens/context-menus, the card does not drag from
-            // here”. Icon holes sit outside the window region, so the icons
-            // under them keep Explorer's own cursor.
+            // Card body AND header strip are drag handles: show the move
+            // cursor over them — EXCEPT over a virtual item, where the arrow
+            // signals “this icon opens/context-menus, the card does not drag
+            // from here”. Icon holes sit outside the window region, so the
+            // icons under them keep Explorer's own cursor.
             if matches!(kind, Some(Kind::Fill) | Some(Kind::Title))
                 && (wp & 0xFFFF) == HTCLIENT as usize
             {
-                if kind == Some(Kind::Fill) && !ptr.is_null() && item_under(&*ptr, mx, my).is_some() {
+                if kind == Some(Kind::Fill) && !ptr.is_null() && item_under(&*ptr, mx, my).is_some()
+                {
                     SetCursor(LoadCursorW(std::ptr::null_mut(), IDC_ARROW as _));
                 } else {
                     SetCursor(LoadCursorW(std::ptr::null_mut(), IDC_SIZEALL as _));
@@ -1359,10 +1779,10 @@ unsafe extern "system" fn boxbg_wnd_proc(hwnd: HWND, msg: u32, wp: usize, lp: is
             }
         }
         WM_LBUTTONDOWN => {
-            // Card body drags the card; the title pill drags it too (Fences
-            // style) — both share the same drag state and the worker loop
-            // does the rest. The rim stays click-through. A press that lands
-            // on a VIRTUAL item never drags the card: the icon owns the
+            // Card body drags the card; the header strip drags it too
+            // (Fences style) — both share the same drag state and the worker
+            // loop does the rest. The rim stays click-through. A press that
+            // lands on a VIRTUAL item never drags the card: the icon owns the
             // gesture (double-click opens, right-click context-menus).
             if kind == Some(Kind::Fill) && !ptr.is_null() {
                 if let Some(cell) = item_under(&*ptr, mx, my) {
@@ -1379,31 +1799,29 @@ unsafe extern "system" fn boxbg_wnd_proc(hwnd: HWND, msg: u32, wp: usize, lp: is
                 if let Some(idx) = card_at(&*ptr, mx, my) {
                     SetCapture(hwnd);
                     *ui().lock().unwrap_or_else(|e| e.into_inner()) = UiState {
-                        hover: Some(idx),
                         drag: Some(Drag {
                             card: idx,
                             start_x: mx,
                             start_y: my,
                             dx: 0,
                             dy: 0,
-                            from_pill: false,
+                            from_header: false,
                         }),
                         ..Default::default()
                     };
                     SetCursor(LoadCursorW(std::ptr::null_mut(), IDC_SIZEALL as _));
                 }
             } else if kind == Some(Kind::Title) && !ptr.is_null() {
-                if let Some(idx) = pill_at(&*ptr, mx, my) {
+                if let Some(idx) = header_at(&*ptr, mx, my) {
                     SetCapture(hwnd);
                     *ui().lock().unwrap_or_else(|e| e.into_inner()) = UiState {
-                        hover: Some(idx),
                         drag: Some(Drag {
                             card: idx,
                             start_x: mx,
                             start_y: my,
                             dx: 0,
                             dy: 0,
-                            from_pill: true,
+                            from_header: true,
                         }),
                         ..Default::default()
                     };
@@ -1413,6 +1831,7 @@ unsafe extern "system" fn boxbg_wnd_proc(hwnd: HWND, msg: u32, wp: usize, lp: is
             0
         }
         WM_MOUSEMOVE => {
+            count_event("move");
             let mut state = ui().lock().unwrap_or_else(|e| e.into_inner());
             if let Some(d) = state.drag.as_mut() {
                 d.dx = mx - d.start_x;
@@ -1437,6 +1856,7 @@ unsafe extern "system" fn boxbg_wnd_proc(hwnd: HWND, msg: u32, wp: usize, lp: is
                     }
                     *hover_slot = found;
                     drop(hover_slot);
+                    count_event("mv_inv");
                     unsafe {
                         InvalidateRect(hwnd, std::ptr::null(), 0);
                     }
@@ -1458,13 +1878,11 @@ unsafe extern "system" fn boxbg_wnd_proc(hwnd: HWND, msg: u32, wp: usize, lp: is
         WM_LBUTTONUP => {
             let dialog = {
                 let mut state = ui().lock().unwrap_or_else(|e| e.into_inner());
-                let drag = state.drag.take();
-                state.hover = None;
-                drag
+                state.drag.take()
             };
             ReleaseCapture();
             if let (Some(d), Some(data)) = (dialog, (!ptr.is_null()).then(|| &*ptr)) {
-                if d.dx.abs() > 6 || d.dy.abs() > 6 {
+                if d.dx.abs() > DRAG_THRESHOLD_PX || d.dy.abs() > DRAG_THRESHOLD_PX {
                     // Commit the move, snapped to whole icon cells.
                     if let Some(panel) = data.panels.get(d.card) {
                         let (cw, ch) = panel.cell;
@@ -1472,7 +1890,7 @@ unsafe extern "system" fn boxbg_wnd_proc(hwnd: HWND, msg: u32, wp: usize, lp: is
                         let dy_cells = ((d.dy as f32 / ch.max(1) as f32).round()) as i32;
                         if dx_cells != 0 || dy_cells != 0 {
                             emit(BoxEvent::MoveCard {
-                                group: panel.group_title.clone(),
+                                title: panel.layout_key.clone(),
                                 dx_cells,
                                 dy_cells,
                             });
@@ -1486,23 +1904,16 @@ unsafe extern "system" fn boxbg_wnd_proc(hwnd: HWND, msg: u32, wp: usize, lp: is
                                 start_y: d.start_y,
                                 dx: dx_cells * cw,
                                 dy: dy_cells * ch,
-                                from_pill: d.from_pill,
+                                from_header: d.from_header,
                             });
                             state.pending_at = Some(std::time::Instant::now());
                         }
                     }
-                } else if !d.from_pill {
-                    // No movement → a click on the card BODY: open the detail
-                    // menu. (A plain release on the pill stays silent — the
-                    // pill's gestures are drag and double-click.)
-                    let mut pt = POINT { x: mx, y: my };
-                    let (ox, oy) = data.origin;
-                    if ClientToScreen(hwnd, &mut pt) != 0 {
-                        show_card_menu(hwnd, data, d.card, pt.x, pt.y);
-                    } else {
-                        show_card_menu(hwnd, data, d.card, mx + ox, my + oy);
-                    }
                 }
+                // A press that never crossed the drag threshold is a plain
+                // click: selection was already handled on button-down. It must
+                // NOT spin up the drag machinery (which padded/rebased the
+                // window) or pop any menu — right-click has the card menu.
             }
             repaint_cards();
             0
@@ -1510,7 +1921,7 @@ unsafe extern "system" fn boxbg_wnd_proc(hwnd: HWND, msg: u32, wp: usize, lp: is
         WM_RBUTTONDOWN => {
             // A VIRTUAL item under the cursor gets Explorer's own context
             // menu (open-with / properties / delete-to-recycle-bin); anything
-            // else keeps the card menu on body and pill.
+            // else keeps the card menu on body and header.
             if kind == Some(Kind::Fill) && !ptr.is_null() {
                 if let Some(cell) = item_under(&*ptr, mx, my) {
                     let path = cell.path.clone();
@@ -1525,12 +1936,12 @@ unsafe extern "system" fn boxbg_wnd_proc(hwnd: HWND, msg: u32, wp: usize, lp: is
                     return 0;
                 }
             }
-            // Body and pill both open the card menu on right-click.
+            // Body and header both open the card menu on right-click.
             if !ptr.is_null() && matches!(kind, Some(Kind::Fill) | Some(Kind::Title)) {
                 let idx = if kind == Some(Kind::Fill) {
                     card_at(&*ptr, mx, my)
                 } else {
-                    pill_at(&*ptr, mx, my)
+                    header_at(&*ptr, mx, my)
                 };
                 if let Some(idx) = idx {
                     let mut pt = POINT { x: mx, y: my };
@@ -1554,8 +1965,12 @@ unsafe extern "system" fn boxbg_wnd_proc(hwnd: HWND, msg: u32, wp: usize, lp: is
                 // real desktop.
                 if let Some(cell) = item_under(&*ptr, mx, my) {
                     let verb: Vec<u16> = "open".encode_utf16().chain(std::iter::once(0)).collect();
-                    let target: Vec<u16> =
-                        cell.path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+                    let target: Vec<u16> = cell
+                        .path
+                        .as_os_str()
+                        .encode_wide()
+                        .chain(std::iter::once(0))
+                        .collect();
                     unsafe {
                         ShellExecuteW(
                             hwnd,
@@ -1590,196 +2005,459 @@ unsafe extern "system" fn boxbg_wnd_proc(hwnd: HWND, msg: u32, wp: usize, lp: is
             DefWindowProcW(hwnd, msg, wp, lp)
         }
         WM_PAINT => {
-            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const PaintData;
+            // Title windows are hit-only overlays and paint nothing. Fill
+            // composites a cached static layer (gradient/rim/header/icons)
+            // plus a cheap hover/selection overlay — a full GDI re-render of
+            // ~90 icons took ~19 ms per pointer step, which read as flicker.
             let mut ps: windows_sys::Win32::Graphics::Gdi::PAINTSTRUCT = std::mem::zeroed();
             BeginPaint(hwnd, &mut ps);
-            let mut rc: RECT = std::mem::zeroed();
-            GetClientRect(hwnd, &mut rc);
-            let hover = ui().lock().unwrap_or_else(|e| e.into_inner()).hover;
-            let kind = (!ptr.is_null()).then(|| (*ptr).kind);
-            let fills: &[(RECT, u32)] = if matches!(kind, Some(Kind::Fill) | Some(Kind::Rim)) {
-                &(*ptr).fills
-            } else {
-                &[]
-            };
-            if fills.is_empty() {
-                // Title windows paint their pills below; this plain fill only
-                // serves a degenerate empty region.
-                let brush = CreateSolidBrush(0x00FF_FFFF);
-                FillRect(ps.hdc, &rc, brush);
-                DeleteObject(brush);
-            } else if kind == Some(Kind::Rim) {
-                for (rect, _) in fills {
-                    let brush = CreateSolidBrush(RIM_RGB);
-                    FillRect(ps.hdc, rect, brush);
-                    DeleteObject(brush);
-                }
-            } else {
-                // Vertical glass gradient: accent-tinted top fading to white.
-                for (i, (rect, color)) in fills.iter().enumerate() {
-                    let hovered = hover == Some(i);
-                    // 24 bands keeps the frost smooth enough that no colour
-                    // steps are visible on a 300px-tall card at 150% DPI.
-                    let bands = 24;
-                    let height = (rect.bottom - rect.top).max(bands);
-                    let band_h = height / bands;
-                    for k in 0..bands {
-                        let c = fill_band_color(*color, k as f32 / (bands - 1) as f32, hovered);
-                        let brush = CreateSolidBrush(c);
-                        let band = RECT {
-                            left: rect.left,
-                            top: rect.top + k * band_h,
-                            right: rect.right,
-                            bottom: if k == bands - 1 {
-                                rect.bottom
-                            } else {
-                                rect.top + (k + 1) * band_h
-                            },
-                        };
-                        FillRect(ps.hdc, &band, brush);
-                        DeleteObject(brush);
-                    }
-                }
-            }
-            if !ptr.is_null() {
-                let data = &*ptr;
-                // Virtual cards: self-drawn icon + label per cell, with the
-                // live hover highlight (HOVER_ITEM is read here directly — a
-                // hover flip just invalidates, no re-layout).
-                if data.kind == Kind::Fill && !data.icon_cells.is_empty() {
-                    let hover_slot = HOVER_ITEM.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                    if !data.font.is_null() {
-                        SelectObject(ps.hdc, data.font);
-                        SetBkMode(ps.hdc, 1); // TRANSPARENT
-                    }
-                    let selection = SELECTED_ITEM.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                    for cell in &data.icon_cells {
-                        let hovered = hover_slot.as_ref() == Some(&cell.path);
-                        let selected = selection.as_ref() == Some(&cell.path);
-                        if selected {
-                            // Selected: brighter wash + a 2px accent border so
-                            // the choice stays visible even with the pointer
-                            // parked somewhere else.
-                            let brush = CreateSolidBrush(0x0046_3424);
-                            FillRect(ps.hdc, &cell.rect, brush);
-                            DeleteObject(brush);
-                            // Rounded frame to match the card chrome: a square
-                            // FrameRect looked like a sticker on a 20px-radius card.
-                            let edge = CreateSolidBrush(0x00D9_8B4A);
-                            let corner = crate::organizer::scaled_px(10, data.scale);
-                            let outline = CreateRoundRectRgn(
-                                cell.rect.left,
-                                cell.rect.top,
-                                cell.rect.right + 1,
-                                cell.rect.bottom + 1,
-                                corner,
-                                corner,
-                            );
-                            FrameRgn(ps.hdc, outline, edge, 2, 2);
-                            DeleteObject(outline);
-                            DeleteObject(edge);
-                        } else if hovered {
-                            let brush = CreateSolidBrush(0x0032_2818);
-                            FillRect(ps.hdc, &cell.rect, brush);
-                            DeleteObject(brush);
-                        }
-                        let cw = cell.rect.right - cell.rect.left;
-                        let size = crate::organizer::scaled_px(44, data.scale);
-                        let ix = cell.rect.left + (cw - size) / 2;
-                        let iy = cell.rect.top + crate::organizer::scaled_px(12, data.scale);
-                        if !cell.icon.is_null() {
-                            unsafe {
-                                DrawIconEx(
-                                    ps.hdc,
-                                    ix,
-                                    iy,
-                                    cell.icon,
-                                    size,
-                                    size,
-                                    0,
-                                    std::ptr::null_mut(),
-                                    DI_NORMAL,
-                                );
-                            }
-                        } else {
-                            let brush = CreateSolidBrush(0x004A_3E30);
-                            let spot = RECT {
-                                left: ix,
-                                top: iy,
-                                right: ix + size,
-                                bottom: iy + size,
-                            };
-                            FillRect(ps.hdc, &spot, brush);
-                            DeleteObject(brush);
-                        }
-                        if !data.font.is_null() {
-                            // Darker label on the pale frost: the old light
-                            // grey was nearly invisible on a bright wallpaper.
-                            SetTextColor(ps.hdc, if hovered || selected { 0x00F5_F2EF } else { 0x0080_8C98 });
-                            let mut label_rect = RECT {
-                                left: cell.rect.left + 2,
-                                top: iy + size + crate::organizer::scaled_px(6, data.scale),
-                                right: cell.rect.right - 2,
-                                bottom: cell.rect.bottom - crate::organizer::scaled_px(4, data.scale),
-                            };
-                            let label: Vec<u16> = cell.label.encode_utf16().collect();
-                            unsafe {
-                                DrawTextW(
-                                    ps.hdc,
-                                    label.as_ptr(),
-                                    label.len() as i32,
-                                    &mut label_rect,
-                                    DT_SINGLELINE | DT_END_ELLIPSIS | DT_VCENTER,
-                                );
-                            }
-                        }
-                    }
-                }
-                if data.kind == Kind::Title && !data.font.is_null() {
-                    SelectObject(ps.hdc, data.font);
-                    SetBkMode(ps.hdc, 1); // TRANSPARENT
-                    SetTextColor(ps.hdc, TITLE_TEXT_RGB);
-                    for (pill, text, accent, _) in &data.pills {
-                        // Tinted capsule + full-colour dot: the card's accent
-                        // stays legible even when the tint reads as white.
-                        let brush = CreateSolidBrush(mix(0x00FF_FFFF, *accent, 0.18));
-                        FillRect(ps.hdc, pill, brush);
-                        DeleteObject(brush);
-                        let dot = CreateSolidBrush(*accent);
-                        let old = SelectObject(ps.hdc, dot);
-                        let cy = (pill.top + pill.bottom) / 2;
-                        Ellipse(ps.hdc, pill.left + 7, cy - 3, pill.left + 13, cy + 3);
-                        SelectObject(ps.hdc, old);
-                        DeleteObject(dot);
-                        let mut r = *pill;
-                        r.left += TITLE_PAD_X + TITLE_DOT_ROOM;
-                        r.right -= 4;
-                        let label: Vec<u16> = text.encode_utf16().collect();
-                        DrawTextW(
-                            ps.hdc,
-                            label.as_ptr(),
-                            label.len() as i32,
-                            &mut r,
-                            0x20 | 0x4 | 0x0 | 0x8000, // SINGLELINE | VCENTER | LEFT | END_ELLIPSIS
-                        );
-                    }
-                }
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const PaintData;
+            if !ptr.is_null() && (*ptr).kind == Kind::Fill {
+                let t0 = std::time::Instant::now();
+                count_event("paint");
+                unsafe { present_cached_fill(hwnd, ps.hdc, &*ptr) };
+                count_ms("paint_us", t0.elapsed().as_micros() as u64);
+            } else if ptr.is_null() || (*ptr).kind == Kind::Title {
+                count_event("tpaint");
             }
             EndPaint(hwnd, &mut ps);
             0
         }
+        WM_ERASEBKGND => 1, // the fill window repaints every pixel it owns
         WM_NCDESTROY => {
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut PaintData;
             if !ptr.is_null() {
-                let data = Box::from_raw(ptr);
-                if !data.font.is_null() {
-                    DeleteObject(data.font);
-                }
+                drop(Box::from_raw(ptr));
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             }
             DefWindowProcW(hwnd, msg, wp, lp)
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+// --- per-panel cached tiles + cheap dynamic overlay ---------------------------
+//
+// A full GDI repaint of the card set (gradient, rims, headers, ~90 shell
+// icons, labels) cost ~25-45 ms on this machine. Pointer movement triggered
+// it on every icon-cell crossing and drags rebuilt everything per frame,
+// which read as flicker/jank. Each panel is now rendered ONCE into its own
+// offscreen tile; a frame is a handful of BitBlts plus, when the pointer
+// hovers/selects, a small accent wash for the affected cells. Dragging moves
+// one tile's destination only — no re-render, no region rebuild.
+
+/// One panel's rendered content in window-local coordinates.
+struct PanelTile {
+    dc: windows_sys::Win32::Graphics::Gdi::HDC,
+    bmp: windows_sys::Win32::Graphics::Gdi::HBITMAP,
+    w: i32,
+    h: i32,
+}
+
+thread_local! {
+    static PANEL_TILES: std::cell::RefCell<Option<Vec<PanelTile>>> = const { std::cell::RefCell::new(None) };
+    static TILES_DIRTY: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    static UI_FONT: std::cell::RefCell<Option<(u32, windows_sys::Win32::Graphics::Gdi::HFONT)>> =
+        const { std::cell::RefCell::new(None) };
+    /// Last applied fill paint data (window-local, unshifted). Drag frames
+    /// re-derive from this; the window's GWLP_USERDATA holds the shifted frame.
+    static BASE_FILL: std::cell::RefCell<Option<PaintData>> = const { std::cell::RefCell::new(None) };
+}
+
+fn mark_tiles_dirty() {
+    TILES_DIRTY.with(|flag| flag.set(true));
+}
+
+/// Shared label/title font for the current DPI scale (created once).
+unsafe fn ui_font(scale: f32) -> windows_sys::Win32::Graphics::Gdi::HFONT {
+    let key = (scale * 1000.0) as u32;
+    UI_FONT.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if let Some((k, font)) = *slot {
+            if k == key && !font.is_null() {
+                return font;
+            }
+        }
+        let font = create_font(scale);
+        if let Some((_, old)) = slot.replace((key, font)) {
+            DeleteObject(old);
+        }
+        font
+    })
+}
+
+/// Icon square of one cell (shared by the tile painter and the overlay pass).
+fn icon_square(cell: &IconCell, scale: f32) -> RECT {
+    let cw = cell.rect.right - cell.rect.left;
+    let size = crate::organizer::scaled_px(ICON_SIZE, scale);
+    let ix = cell.rect.left + (cw - size) / 2;
+    let iy = cell.rect.top + crate::organizer::scaled_px(ICON_TOP_PAD, scale);
+    RECT {
+        left: ix,
+        top: iy,
+        right: ix + size,
+        bottom: iy + size,
+    }
+}
+
+/// Present one frame: rebuild the tiles when the layout changed, copy each to
+/// its (possibly dragged) position, then draw hover/selection overlays.
+unsafe fn present_cached_fill(
+    hwnd: HWND,
+    target: windows_sys::Win32::Graphics::Gdi::HDC,
+    data: &PaintData,
+) {
+    let mut rc: RECT = std::mem::zeroed();
+    if GetClientRect(hwnd, &mut rc) == 0 {
+        return;
+    }
+    let screen = GetDC(std::ptr::null_mut());
+    if screen.is_null() {
+        return;
+    }
+    PANEL_TILES.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let recreate = TILES_DIRTY.with(|flag| flag.get()) || slot.is_none();
+        if recreate {
+            if let Some(tiles) = slot.take() {
+                for t in tiles {
+                    DeleteDC(t.dc);
+                    DeleteObject(t.bmp);
+                }
+            }
+            *slot = Some(build_panel_tiles(screen, data));
+            TILES_DIRTY.with(|flag| flag.set(false));
+        }
+        let tiles = slot.as_ref().expect("panel tiles");
+        for (tile, (rect, _)) in tiles.iter().zip(&data.fills) {
+            BitBlt(target, rect.left, rect.top, tile.w, tile.h, tile.dc, 0, 0, SRCCOPY);
+        }
+    });
+    ReleaseDC(std::ptr::null_mut(), screen);
+    paint_dynamic(target, data);
+}
+
+/// Render every panel once. Tile pixels are relative to the panel's own
+/// top-left so dragging only changes the destination of one BitBlt.
+unsafe fn build_panel_tiles(
+    screen: windows_sys::Win32::Graphics::Gdi::HDC,
+    data: &PaintData,
+) -> Vec<PanelTile> {
+    let mut tiles = Vec::with_capacity(data.fills.len());
+    for (index, (rect, _)) in data.fills.iter().enumerate() {
+        let w = (rect.right - rect.left).max(1);
+        let h = (rect.bottom - rect.top).max(1);
+        let dc = CreateCompatibleDC(screen);
+        let bmp = CreateCompatibleBitmap(screen, w, h);
+        if dc.is_null() || bmp.is_null() {
+            if !dc.is_null() {
+                DeleteDC(dc);
+            }
+            if !bmp.is_null() {
+                DeleteObject(bmp);
+            }
+            continue;
+        }
+        SelectObject(dc, bmp);
+        paint_panel(dc, w, h, data, index, *rect);
+        tiles.push(PanelTile { dc, bmp, w, h });
+    }
+    tiles
+}
+
+/// One panel: gradient body, hairline rim, header row, icons, normal labels.
+/// All coordinates are translated into the tile's local space.
+unsafe fn paint_panel(
+    dc: windows_sys::Win32::Graphics::Gdi::HDC,
+    w: i32,
+    h: i32,
+    data: &PaintData,
+    index: usize,
+    rect: RECT,
+) {
+    let origin = (rect.left, rect.top);
+    let loc = |r: RECT| RECT {
+        left: r.left - origin.0,
+        top: r.top - origin.1,
+        right: r.right - origin.0,
+        bottom: r.bottom - origin.1,
+    };
+    // Gradient body.
+    let (_, color) = data.fills[index];
+    let bands = 24;
+    let height = (rect.bottom - rect.top).max(bands);
+    let band_h = height / bands;
+    for k in 0..bands {
+        let c = fill_band_color(color, k as f32 / (bands - 1) as f32);
+        let brush = CreateSolidBrush(c);
+        let band = RECT {
+            left: 0,
+            top: k * band_h,
+            right: w,
+            bottom: if k == bands - 1 { h } else { (k + 1) * band_h },
+        };
+        FillRect(dc, &band, brush);
+        DeleteObject(brush);
+    }
+    // Hairline rim.
+    let rim = CreateSolidBrush(RIM_RGB);
+    let radius = crate::organizer::scaled_px(RADIUS, data.scale);
+    let outer = CreateRoundRectRgn(0, 0, w + 1, h + 1, radius, radius);
+    let inner = CreateRoundRectRgn(
+        1,
+        1,
+        w,
+        h,
+        (radius - 2).max(2),
+        (radius - 2).max(2),
+    );
+    CombineRgn(outer, outer, inner, RGN_DIFF);
+    FillRgn(dc, outer, rim);
+    DeleteObject(outer);
+    DeleteObject(inner);
+    DeleteObject(rim);
+
+    let font = ui_font(data.scale);
+    if !font.is_null() {
+        SelectObject(dc, font);
+        SetBkMode(dc, 1); // TRANSPARENT
+    }
+    // Header row (accent bar + title + count + divider), if this panel has one.
+    if let Some(hh) = data.headers.iter().find(|x| x.panel == index) {
+        let hr = loc(hh.rect);
+        let s = data.scale;
+        let bar_w = crate::organizer::scaled_px(BAR_W, s);
+        let bar_h = crate::organizer::scaled_px(BAR_H, s);
+        let cy = (hr.top + hr.bottom) / 2;
+        let bar = CreateSolidBrush(hh.accent);
+        let bar_rect = RECT {
+            left: hr.left,
+            top: cy - bar_h / 2,
+            right: hr.left + bar_w,
+            bottom: cy + (bar_h + 1) / 2,
+        };
+        FillRect(dc, &bar_rect, bar);
+        DeleteObject(bar);
+        let div = CreateSolidBrush(mix(CARD_MID_RGB, TEXT_TITLE_RGB, 0.10));
+        let line = RECT {
+            left: hr.left,
+            top: hr.bottom - 1,
+            right: hr.right,
+            bottom: hr.bottom,
+        };
+        FillRect(dc, &line, div);
+        DeleteObject(div);
+        let tx = hr.left + bar_w + crate::organizer::scaled_px(BAR_GAP, s);
+        let mut tr = RECT {
+            left: tx,
+            top: hr.top,
+            right: hr.right - 4,
+            bottom: hr.bottom - 1,
+        };
+        SetTextColor(dc, TEXT_TITLE_RGB);
+        let title: Vec<u16> = hh.title.encode_utf16().collect();
+        DrawTextW(
+            dc,
+            title.as_ptr(),
+            title.len() as i32,
+            &mut tr,
+            DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
+        );
+        if !hh.count.is_empty() {
+            let tw = measure_text(dc, &hh.title);
+            let count_w = measure_text(dc, &hh.count);
+            let left = hr.right - 4 - count_w - 2;
+            if left > tx + tw {
+                let mut cr = RECT {
+                    left,
+                    top: tr.top,
+                    right: hr.right - 4,
+                    bottom: tr.bottom,
+                };
+                SetTextColor(dc, TEXT_MUTED_RGB);
+                let count: Vec<u16> = hh.count.encode_utf16().collect();
+                DrawTextW(
+                    dc,
+                    count.as_ptr(),
+                    count.len() as i32,
+                    &mut cr,
+                    DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
+                );
+            }
+        }
+    }
+    // Icons + normal-colour labels for this panel's cells.
+    for cell in data.icon_cells.iter().filter(|c| c.panel == index) {
+        let sq = icon_square(cell, data.scale);
+        let sq = loc(sq);
+        if !cell.icon.is_null() {
+            DrawIconEx(
+                dc,
+                sq.left,
+                sq.top,
+                cell.icon,
+                sq.right - sq.left,
+                sq.bottom - sq.top,
+                0,
+                std::ptr::null_mut(),
+                DI_NORMAL,
+            );
+        } else {
+            let brush = CreateSolidBrush(mix(CARD_MID_RGB, cell.accent, 0.35));
+            FillRect(dc, &sq, brush);
+            DeleteObject(brush);
+        }
+        if !font.is_null() {
+            SetTextColor(dc, LABEL_TEXT_RGB);
+            let size = sq.bottom - sq.top;
+            let mut label_rect = RECT {
+                left: cell.rect.left - origin.0 + 2,
+                top: sq.top + size + crate::organizer::scaled_px(6, data.scale),
+                right: cell.rect.right - origin.0 - 2,
+                bottom: cell.rect.bottom - origin.1 - crate::organizer::scaled_px(4, data.scale),
+            };
+            let label: Vec<u16> = cell.label.encode_utf16().collect();
+            DrawTextW(
+                dc,
+                label.as_ptr(),
+                label.len() as i32,
+                &mut label_rect,
+                DT_WORDBREAK | DT_CENTER | DT_END_ELLIPSIS,
+            );
+        }
+    }
+}
+
+/// Dynamic pass: accent-tinted wash for hovered/selected cells (leaving the
+/// icon art uncovered so it stays crisp), the selection frame, and the hot
+/// label redraw. Coordinates come from `data`, so a shifted drag frame draws
+/// the overlay exactly where the dragged card currently sits.
+unsafe fn paint_dynamic(dc: windows_sys::Win32::Graphics::Gdi::HDC, data: &PaintData) {
+    let hover_slot = HOVER_ITEM.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let selection = SELECTED_ITEM
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if hover_slot.is_none() && selection.is_none() {
+        return;
+    }
+    let corner = crate::organizer::scaled_px(CELL_RADIUS, data.scale);
+    for cell in &data.icon_cells {
+        let hovered = hover_slot.as_ref() == Some(&cell.path);
+        let selected = selection.as_ref() == Some(&cell.path);
+        if !hovered && !selected {
+            continue;
+        }
+        let sq = icon_square(cell, data.scale);
+        // Cell outline (kept separate so the selection frame hugs the CELL —
+        // framing the diffed wash region would also outline the icon hole).
+        let cell_rgn = CreateRoundRectRgn(
+            cell.rect.left + 1,
+            cell.rect.top + 1,
+            cell.rect.right,
+            cell.rect.bottom,
+            corner,
+            corner,
+        );
+        // Wash covers the cell except the icon square.
+        let outer = CreateRoundRectRgn(
+            cell.rect.left + 1,
+            cell.rect.top + 1,
+            cell.rect.right,
+            cell.rect.bottom,
+            corner,
+            corner,
+        );
+        let hole = CreateRectRgn(sq.left - 2, sq.top - 2, sq.right + 2, sq.bottom + 2);
+        CombineRgn(outer, outer, hole, RGN_DIFF);
+        let brush = CreateSolidBrush(mix(
+            CARD_MID_RGB,
+            cell.accent,
+            if selected { WASH_SELECTED } else { WASH_HOVER },
+        ));
+        FillRgn(dc, outer, brush);
+        DeleteObject(brush);
+        DeleteObject(hole);
+        if selected {
+            let edge = CreateSolidBrush(cell.accent);
+            FrameRgn(dc, cell_rgn, edge, 2, 2);
+            DeleteObject(edge);
+        }
+        DeleteObject(outer);
+        DeleteObject(cell_rgn);
+        let font = ui_font(data.scale);
+        if !font.is_null() {
+            SelectObject(dc, font);
+            SetBkMode(dc, 1); // TRANSPARENT
+            SetTextColor(dc, LABEL_TEXT_HOT_RGB);
+            let size = sq.bottom - sq.top;
+            let mut label_rect = RECT {
+                left: cell.rect.left + 2,
+                top: sq.top + size + crate::organizer::scaled_px(6, data.scale),
+                right: cell.rect.right - 2,
+                bottom: cell.rect.bottom - crate::organizer::scaled_px(4, data.scale),
+            };
+            let label: Vec<u16> = cell.label.encode_utf16().collect();
+            DrawTextW(
+                dc,
+                label.as_ptr(),
+                label.len() as i32,
+                &mut label_rect,
+                DT_WORDBREAK | DT_CENTER | DT_END_ELLIPSIS,
+            );
+        }
+    }
+}
+
+
+
+
+
+/// Debug helper: append one line per presentation-related event when
+/// `NVDESK_BOXCOUNT=<path>` is set, so repaint cadence can be measured from
+/// outside the process.
+fn count_event(kind: &str) {
+    let Ok(path) = std::env::var("NVDESK_BOXCOUNT") else {
+        return;
+    };
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let _ = writeln!(f, "{ms} {kind}");
+    }
+}
+
+/// Env-gated rect logging for drag frames (NVDESK_BOXCOUNT).
+fn count_rect(kind: &str, r: RECT) {
+    let Ok(path) = std::env::var("NVDESK_BOXCOUNT") else {
+        return;
+    };
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(f, "{kind} {} {} {} {}", r.left, r.top, r.right, r.bottom);
+    }
+}
+
+/// Same env-gated log as `count_event`, for durations.
+fn count_ms(kind: &str, us: u64) {
+    let Ok(path) = std::env::var("NVDESK_BOXCOUNT") else {
+        return;
+    };
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(f, "{kind} {us}");
+    }
+}
+
+/// "文件夹 · 12 项" → ("文件夹", "12 项"); anything without the separator keeps
+/// the whole string as the title with an empty count.
+fn split_title(full: &str) -> (String, String) {
+    match full.rsplit_once(" · ") {
+        Some((title, count)) if !count.is_empty() => (title.to_string(), count.to_string()),
+        _ => (full.to_string(), String::new()),
     }
 }
 
@@ -1792,14 +2470,12 @@ fn mix(a: u32, b: u32, t: f32) -> u32 {
         | (blend(channel(a, 16), channel(b, 16)) << 16)
 }
 
-/// Vertical glass gradient for one card: accent-tinted white at the top
-/// fading to plain white at the bottom. Over the 20 % window alpha this reads
-/// as a soft top-lit sheen instead of a flat milky rectangle; hover deepens
-/// the tint (the old uniform `lighten` is gone with it).
-fn fill_band_color(accent: u32, t: f32, hovered: bool) -> u32 {
-    let tint = if accent == 0x00FF_FFFF { GLASS_TINT_RGB } else { accent };
-    let top = mix(0x00FF_FFFF, tint, if hovered { TINT_TOP_HOVER } else { TINT_TOP });
-    mix(top, 0x00FF_FFFF, t)
+/// Vertical gradient for one card: the group accent tints the graphite top,
+/// fading to the deep base at the bottom. (Card-level hover lift was removed:
+/// it forced a full re-render of the cached static layer on every pointer
+/// crossing between cards, which was part of the flicker.)
+fn fill_band_color(accent: u32, t: f32) -> u32 {
+    mix(mix(CARD_TOP_RGB, accent, TINT_TOP), CARD_BOTTOM_RGB, t)
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -1812,8 +2488,34 @@ mod tests {
     use crate::organizer::VirtualItem;
     use std::path::PathBuf;
 
+    #[test]
+    fn drag_shift_rebases_from_the_untouched_base_every_frame() {
+        // The drag delta is CUMULATIVE from the press point. Frames must be
+        // derived from the untouched base each time — shifting an already
+        // shifted frame would compound the delta and fling the card away.
+        let rect = RECT { left: 100, top: 200, right: 400, bottom: 900 };
+        let base = PaintData {
+            kind: Kind::Fill,
+            headers: Vec::new(),
+            scale: 1.0,
+            fills: vec![(rect, 0)],
+            cards: vec![rect],
+            panels: Vec::new(),
+            icon_cells: Vec::new(),
+            origin: (662, 44),
+        };
+        let first = shifted_paint_data(&base, (-10, -4), 0, (300, -90));
+        assert_eq!((first.fills[0].0.left, first.fills[0].0.top), (390, 106));
+        // A later frame with a bigger cumulative delta, still from the base:
+        let second = shifted_paint_data(&base, (-10, -4), 0, (600, -180));
+        assert_eq!((second.fills[0].0.left, second.fills[0].0.top), (690, 16));
+    }
+
     fn item(name: &str, label: &str) -> VirtualItem {
-        VirtualItem { path: PathBuf::from(name), label: label.to_string() }
+        VirtualItem {
+            path: PathBuf::from(name),
+            label: label.to_string(),
+        }
     }
 
     #[test]
@@ -1831,9 +2533,13 @@ mod tests {
         std::fs::write(&file, b"x").unwrap();
 
         let handle = std::fs::File::options().write(true).open(&file).unwrap();
-        handle.set_modified(UNIX_EPOCH + Duration::from_millis(1_200)).unwrap();
+        handle
+            .set_modified(UNIX_EPOCH + Duration::from_millis(1_200))
+            .unwrap();
         assert_eq!(file_stamp(&file), 1_200_000_000);
-        handle.set_modified(UNIX_EPOCH + Duration::from_millis(1_800)).unwrap();
+        handle
+            .set_modified(UNIX_EPOCH + Duration::from_millis(1_800))
+            .unwrap();
         assert_eq!(
             file_stamp(&file),
             1_800_000_000,
@@ -1853,7 +2559,10 @@ mod tests {
     fn item_digest_is_order_independent() {
         let a = [item("a.txt", "a"), item("b.txt", "b")];
         let b = [item("b.txt", "b"), item("a.txt", "a")];
-        assert_eq!(virtual_items_digest(Some(&a)), virtual_items_digest(Some(&b)));
+        assert_eq!(
+            virtual_items_digest(Some(&a)),
+            virtual_items_digest(Some(&b))
+        );
     }
 
     #[test]
