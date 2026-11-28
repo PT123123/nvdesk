@@ -5,7 +5,9 @@
 #![cfg(windows)]
 
 use anyhow::{Context, Result};
+use std::collections::HashSet;
 use std::ffi::c_void;
+use tracing::warn;
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, HANDLE, HWND, LPARAM, RECT, WPARAM,
@@ -241,11 +243,14 @@ struct LVITEMW {
 const _: () = assert!(size_of::<LVITEMW>() == 88);
 
 /// One saved icon position (list-view index + position at snapshot time).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// `label` is empty for snapshots written by older builds — restore then
+/// falls back to matching by index.
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct IconPosition {
     index: i32,
     x: i32,
     y: i32,
+    label: String,
 }
 
 /// What a tidy pass did.
@@ -291,10 +296,37 @@ fn list_message_delivered(hwnd: HWND, msg: u32, wparam: usize, lparam: isize) ->
     }
 }
 
+/// [`list_message`] for reads whose remote buffer would otherwise hold STALE
+/// data: a timed-out LVM_GETITEMPOSITION / LVM_GETITEMTEXTW never rewrites
+/// the shared buffer, so the next ReadProcessMemory returns the PREVIOUS
+/// icon's coordinates (or `(0,0)`) and the snapshot pairs icon N's position
+/// with icon N-1's label. Bail instead of guessing.
+fn list_message_strict(hwnd: HWND, msg: u32, wparam: usize, lparam: isize) -> Result<isize> {
+    let mut result: usize = 0;
+    let delivered = unsafe {
+        SendMessageTimeoutW(
+            hwnd,
+            msg,
+            wparam,
+            lparam,
+            SMTO_ABORTIFHUNG,
+            SMTO_ABORTIFHUNG_TIMEOUT_MS,
+            &mut result,
+        )
+    };
+    if delivered == 0 {
+        anyhow::bail!("list message timed out (msg={msg})");
+    }
+    Ok(result as isize)
+}
+
 /// The explorer process that owns `hwnd`, opened for cross-process ListView
 /// reads (LVM_GETITEMPOSITION writes the POINT through a remote buffer;
 /// LVM_GETITEMTEXTW writes through a remote LVITEMW + UTF-16 text buffer).
 struct RemoteProcess {
+    /// The list view the messages go to — needed by Drop to drain Explorer's
+    /// posted-message queue BEFORE freeing the remote bulk buffer.
+    list: HWND,
     process: HANDLE,
     buffer: *mut c_void,
     /// remote staging: [0..88) = LVITEMW, [128..) = label text buffer
@@ -349,7 +381,7 @@ impl RemoteProcess {
                 CloseHandle(process);
                 anyhow::bail!("VirtualAllocEx(text) failed");
             }
-            Ok(Self { process, buffer, text_buf, bulk: std::ptr::null_mut(), bulk_cap: 0 })
+            Ok(Self { list: hwnd, process, buffer, text_buf, bulk: std::ptr::null_mut(), bulk_cap: 0 })
         }
     }
 
@@ -383,7 +415,7 @@ impl RemoteProcess {
             {
                 anyhow::bail!("WriteProcessMemory(LVITEMW) failed win32={}", GetLastError());
             }
-            list_message(list, LVM_GETITEMTEXTW, index as usize, self.text_buf as isize);
+            list_message_strict(list, LVM_GETITEMTEXTW, index as usize, self.text_buf as isize)?;
             let mut raw = vec![0u8; TEXT_BUF_SIZE - TEXT_AREA_OFFSET];
             if ReadProcessMemory(
                 self.process,
@@ -405,10 +437,19 @@ impl RemoteProcess {
     }
 
     /// Send the message and read back the 8-byte struct the remote side wrote
-    /// through the shared buffer.
+    /// through the shared buffer. Strict delivery: on a timeout the buffer
+    /// keeps the previous icon's coordinates.
     fn get_position(&self, list: HWND, index: i32) -> Result<(i32, i32)> {
         unsafe {
-            list_message(list, LVM_GETITEMPOSITION, index as usize, self.buffer as isize);
+            let delivered = list_message_strict(
+                list,
+                LVM_GETITEMPOSITION,
+                index as usize,
+                self.buffer as isize,
+            )?;
+            if delivered == 0 {
+                anyhow::bail!("LVM_GETITEMPOSITION returned FALSE for icon {index}");
+            }
             let mut raw = [0u8; 8];
             if ReadProcessMemory(
                 self.process,
@@ -476,7 +517,31 @@ impl Drop for RemoteProcess {
                 VirtualFreeEx(self.process, self.text_buf, 0, MEM_RELEASE);
             }
             if !self.bulk.is_null() {
-                VirtualFreeEx(self.process, self.bulk, 0, MEM_RELEASE);
+                // Posted LVM_SETITEMPOSITION32 messages carry POINTERS into
+                // this buffer as their lparam. Freeing while Explorer still
+                // has one queued makes explorer.exe read freed remote memory.
+                // Send a synchronous message as a drain barrier: it only
+                // returns once Explorer's thread pumped its queue. If even
+                // that times out the shell is hung — LEAK the buffer (a few
+                // pages in a dying process) instead of risking a crash.
+                let mut result: usize = 0;
+                let drained = SendMessageTimeoutW(
+                    self.list,
+                    LVM_GETITEMCOUNT,
+                    0,
+                    0,
+                    SMTO_ABORTIFHUNG,
+                    2_000,
+                    &mut result,
+                );
+                if drained != 0 {
+                    // The barrier is best-effort: give any stragglers one
+                    // scheduling tick, then free.
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    VirtualFreeEx(self.process, self.bulk, 0, MEM_RELEASE);
+                } else {
+                    warn!("leaking the remote bulk buffer: Explorer's message queue did not drain");
+                }
             }
             if !self.process.is_null() {
                 CloseHandle(self.process);
@@ -485,13 +550,35 @@ impl Drop for RemoteProcess {
     }
 }
 
+/// `%LOCALAPPDATA%\nvdesk` — the state directory for icons/organizer
+/// journals. Falls back to `%USERPROFILE%\AppData\Local\nvdesk` and finally
+/// the temp dir; NEVER the current working directory (a daemon started from
+/// an arbitrary shell would otherwise scatter its state files there —
+/// lyrics.rs already fixed the same class of bug).
+pub(crate) fn state_dir() -> std::path::PathBuf {
+    let base = std::env::var("LOCALAPPDATA")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var("USERPROFILE").ok().and_then(|profile| {
+                if profile.is_empty() {
+                    None
+                } else {
+                    Some(std::path::PathBuf::from(profile)
+                        .join("AppData")
+                        .join("Local"))
+                }
+            })
+        })
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("nvdesk")
+}
+
 /// Snapshot file: one `index x y` line per icon, written before a tidy so
 /// `restore_icons` can put everything back.
 fn snapshot_path() -> std::path::PathBuf {
-    let base = std::env::var("LOCALAPPDATA")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| std::path::PathBuf::from("."));
-    let dir = base.join("nvdesk");
+    let dir = state_dir();
     let _ = std::fs::create_dir_all(&dir);
     dir.join("icon-positions.txt")
 }
@@ -499,7 +586,10 @@ fn snapshot_path() -> std::path::PathBuf {
 fn save_snapshot(positions: &[IconPosition]) -> Result<()> {
     let mut body = String::new();
     for p in positions {
-        body.push_str(&format!("{} {} {}\n", p.index, p.x, p.y));
+        // 4th column = label (may contain spaces); restore matches by label
+        // first so an index shift between snapshot and restore cannot move
+        // the wrong icons. Older snapshots without the column still load.
+        body.push_str(&format!("{} {} {} {}\n", p.index, p.x, p.y, p.label));
     }
     let path = snapshot_path();
     // Keep one generation of the previous layout: a tidy overwrites the
@@ -513,18 +603,28 @@ fn save_snapshot(positions: &[IconPosition]) -> Result<()> {
     std::fs::write(&path, body).context("writing icon position snapshot")
 }
 
-fn load_snapshot() -> Result<Vec<IconPosition>> {
-    let raw = std::fs::read_to_string(snapshot_path()).context("no icon position snapshot")?;
+/// Pure parser for the snapshot body: `index x y [label...]` per line. The
+/// label is optional (snapshots written by older builds) and may contain
+/// spaces; malformed lines are skipped.
+fn parse_snapshot(raw: &str) -> Vec<IconPosition> {
     let mut positions = Vec::new();
     for line in raw.lines() {
         let mut parts = line.split_whitespace();
         let (Some(index), Some(x), Some(y)) = (parts.next(), parts.next(), parts.next()) else {
             continue;
         };
+        // Optional 4th column: the label (may contain spaces → rest of line).
+        let label = parts.next().map(|_| line.splitn(4, ' ').nth(3).unwrap_or("")).unwrap_or("");
         if let (Ok(index), Ok(x), Ok(y)) = (index.parse(), x.parse(), y.parse()) {
-            positions.push(IconPosition { index, x, y });
+            positions.push(IconPosition { index, x, y, label: label.to_string() });
         }
     }
+    positions
+}
+
+fn load_snapshot() -> Result<Vec<IconPosition>> {
+    let raw = std::fs::read_to_string(snapshot_path()).context("no icon position snapshot")?;
+    let positions = parse_snapshot(&raw);
     if positions.is_empty() {
         anyhow::bail!("snapshot is empty");
     }
@@ -728,7 +828,10 @@ pub fn tidy_icons() -> Result<TidyReport> {
     let mut positions = Vec::with_capacity(count as usize);
     for i in 0..count {
         let (x, y) = remote.get_position(list, i as i32)?;
-        positions.push(IconPosition { index: i as i32, x, y });
+        // Labels go into the snapshot so restore_icons can match by label
+        // when Explorer shifted the item indices since the snapshot.
+        let label = remote.get_item_text(list, i as i32).unwrap_or_default();
+        positions.push(IconPosition { index: i as i32, x, y, label });
     }
     let Some((spacing, lattice, _hits)) = select_grid(&positions) else {
         anyhow::bail!("no usable icon spacing candidate");
@@ -781,13 +884,12 @@ pub fn tidy_icons() -> Result<TidyReport> {
         }
         match remote.set_position(list, item.index, gx, gy) {
             Ok((after, changed)) => {
-                if after == (gx, gy) || !changed {
-                    if !changed {
-                        stuck += 1;
-                    } else {
-                        moved += 1;
-                    }
+                if after == (gx, gy) {
+                    moved += 1; // landed exactly on its slot
+                } else if !changed {
+                    stuck += 1; // Explorer refused the move outright
                 } else {
+                    // Accepted a different cell (cascade) — still progress.
                     moved += 1;
                 }
             }
@@ -798,6 +900,41 @@ pub fn tidy_icons() -> Result<TidyReport> {
         anyhow::bail!("desktop refused most position changes ({stuck} stuck)");
     }
     Ok(TidyReport { total: positions.len(), moved, grid: (cols, rows) })
+}
+
+/// Pure restore planner: match snapshot entries to the current items by
+/// LABEL first and fall back to the raw index, returning the
+/// `(current_index, target_x, target_y)` moves. Label matching is what keeps
+/// a same-count add+remove or Explorer's re-sort from moving the WRONG icons
+/// (index matching silently scrambled the desktop while reporting success).
+/// Duplicates consume matches in snapshot order, so three files all showing
+/// "报告" still restore three distinct slots.
+fn match_restore_plan(
+    snapshot: &[IconPosition],
+    current: &[DesktopIcon],
+) -> Vec<(i32, i32, i32)> {
+    let mut matched: Vec<(i32, i32, i32)> = Vec::with_capacity(snapshot.len());
+    let mut taken: HashSet<i32> = HashSet::new();
+    for p in snapshot {
+        let label_match = if p.label.is_empty() {
+            None
+        } else {
+            current.iter().position(|c| {
+                !taken.contains(&c.index)
+                    && !c.label.is_empty()
+                    && c.label.eq_ignore_ascii_case(&p.label)
+            })
+        };
+        let slot = label_match.unwrap_or(p.index as usize);
+        let Some(item) = current.get(slot) else {
+            continue;
+        };
+        taken.insert(item.index);
+        if (item.x, item.y) != (p.x, p.y) {
+            matched.push((item.index, p.x, p.y));
+        }
+    }
+    matched
 }
 
 /// Put every icon back where `tidy_icons` found it. Requires the icon count
@@ -813,11 +950,18 @@ pub fn restore_icons() -> Result<usize> {
         );
     }
     let remote = RemoteProcess::for_window(list)?;
-    for p in &snapshot {
-        let (actual, _changed) = remote.set_position(list, p.index, p.x, p.y)?;
-        if actual != (p.x, p.y) {
+    // Measure where every icon is NOW (with labels when readable).
+    let mut current: Vec<DesktopIcon> = Vec::with_capacity(count as usize);
+    for i in 0..count as i32 {
+        let (x, y) = remote.get_position(list, i)?;
+        let label = remote.get_item_text(list, i).unwrap_or_default();
+        current.push(DesktopIcon { index: i, x, y, label });
+    }
+    for (index, x, y) in &match_restore_plan(&snapshot, &current) {
+        let (actual, _changed) = remote.set_position(list, *index, *x, *y)?;
+        if actual != (*x, *y) {
             // Snap may keep it one cell off; re-issue once.
-            remote.set_position(list, p.index, p.x, p.y)?;
+            remote.set_position(list, *index, *x, *y)?;
         }
     }
     // Positions are back to the pre-tidy layout; the slot order journal is
@@ -882,7 +1026,7 @@ pub fn snapshot_icons() -> Result<IconSnapshot> {
     for i in 0..count as i32 {
         let (x, y) = remote.get_position(list, i)?;
         let label = remote.get_item_text(list, i)?;
-        positions.push(IconPosition { index: i, x, y });
+        positions.push(IconPosition { index: i, x, y, label: label.clone() });
         icons.push(DesktopIcon { index: i, x, y, label });
     }
 
@@ -924,7 +1068,8 @@ pub fn save_restore_point() -> Result<usize> {
     let mut positions = Vec::with_capacity(count as usize);
     for i in 0..count as i32 {
         let (x, y) = remote.get_position(list, i)?;
-        positions.push(IconPosition { index: i, x, y });
+        let label = remote.get_item_text(list, i).unwrap_or_default();
+        positions.push(IconPosition { index: i, x, y, label });
     }
     save_snapshot(&positions)?;
     Ok(positions.len())
@@ -1022,6 +1167,86 @@ impl IconMover {
 mod tests {
     use super::*;
 
+    fn icon(index: i32, x: i32, y: i32, label: &str) -> IconPosition {
+        IconPosition { index, x, y, label: label.to_string() }
+    }
+
+    fn current(index: i32, x: i32, y: i32, label: &str) -> DesktopIcon {
+        DesktopIcon { index, x, y, label: label.to_string() }
+    }
+
+    #[test]
+    fn snapshot_parses_old_and_new_formats() {
+        // Old format: no label column.
+        let parsed = parse_snapshot("0 100 200\n1 300 400\nbroken\n\nx y z\n");
+        assert_eq!(
+            parsed,
+            vec![icon(0, 100, 200, ""), icon(1, 300, 400, "")]
+        );
+        // New format: label may contain spaces; shell junk rows are skipped.
+        let parsed = parse_snapshot("0 100 200 报告\n1 300 400 我的项目 v2\n");
+        assert_eq!(
+            parsed,
+            vec![icon(0, 100, 200, "报告"), icon(1, 300, 400, "我的项目 v2")]
+        );
+    }
+
+    #[test]
+    fn restore_matches_by_label_when_indices_shift() {
+        // Same count, but Explorer re-sorted: the snapshot's index 0 item
+        // ("报告") is now item index 2. Index matching would move the WRONG
+        // icon; label matching follows the file.
+        let snapshot = vec![icon(0, 100, 200, "报告"), icon(1, 300, 400, "工具")];
+        let now = vec![
+            current(0, 300, 400, "工具"),
+            current(1, 999, 999, "别的"),
+            current(2, 100, 200, "报告"),
+        ];
+        let plan = match_restore_plan(&snapshot, &now);
+        // Both are already at their target positions → no moves needed.
+        assert!(plan.is_empty(), "no moves when every icon is in place");
+
+        // Now displace them: the moved entries reference the CURRENT index.
+        let now = vec![
+            current(0, 0, 0, "工具"),
+            current(1, 1, 1, "别的"),
+            current(2, 2, 2, "报告"),
+        ];
+        let plan = match_restore_plan(&snapshot, &now);
+        assert_eq!(plan, vec![(2, 100, 200), (0, 300, 400)]);
+    }
+
+    #[test]
+    fn restore_falls_back_to_index_without_labels() {
+        // Snapshot written by an older build (no labels) — behaviour must be
+        // identical to the old index-based restore.
+        let snapshot = vec![icon(0, 100, 200, ""), icon(1, 300, 400, "")];
+        let now = vec![current(0, 0, 0, "无所谓"), current(1, 1, 1, "也无所谓")];
+        let plan = match_restore_plan(&snapshot, &now);
+        assert_eq!(plan, vec![(0, 100, 200), (1, 300, 400)]);
+    }
+
+    #[test]
+    fn restore_duplicate_labels_consume_matches_in_order() {
+        // Three files all showing "报告": each snapshot row gets a distinct
+        // current item instead of all three pointing at the first match.
+        let snapshot = vec![
+            icon(0, 100, 100, "报告"),
+            icon(1, 200, 100, "报告"),
+            icon(2, 300, 100, "报告"),
+        ];
+        let now = vec![
+            current(0, 9, 9, "报告"),
+            current(1, 9, 9, "报告"),
+            current(2, 9, 9, "报告"),
+        ];
+        let plan = match_restore_plan(&snapshot, &now);
+        let moved_indices: Vec<i32> = plan.iter().map(|(i, _, _)| *i).collect();
+        assert_eq!(moved_indices, vec![0, 1, 2], "one distinct slot per row");
+        let targets: Vec<(i32, i32)> = plan.iter().map(|&(_, x, y)| (x, y)).collect();
+        assert_eq!(targets, vec![(100, 100), (200, 100), (300, 100)]);
+    }
+
     /// Measured on this machine (2026-11): the desktop runs on a 75x122 grid
     /// while the API reports 150x244 / 75x103. The half-cell candidate must
     /// win, or every planned slot lands two cells away from where Explorer
@@ -1036,6 +1261,7 @@ mod tests {
                     index,
                     x: 4411 + col * 75,
                     y: 171 + row * 122,
+                    label: String::new(),
                 });
                 index += 1;
             }
@@ -1052,7 +1278,12 @@ mod tests {
     fn full_cell_grid_still_wins_when_that_is_what_is_measured() {
         // A classic desktop on the raw spacing must keep selecting it.
         let positions: Vec<IconPosition> = (0..30)
-            .map(|k| IconPosition { index: k, x: 22 + (k / 5) * 150, y: 171 + (k % 5) * 244 })
+            .map(|k| IconPosition {
+                index: k,
+                x: 22 + (k / 5) * 150,
+                y: 171 + (k % 5) * 244,
+                label: String::new(),
+            })
             .collect();
         let candidates = vec![(150, 244), (75, 122)];
         let (spacing, _, hits) =
