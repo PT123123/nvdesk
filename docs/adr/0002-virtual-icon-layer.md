@@ -134,6 +134,15 @@ refresh 原来是 400ms 一次且 `force=true`（无条件重建窗口区域）�
 图标方块保持图标清晰）；卡片级 hover 提亮移除（它曾强制整层重渲染）；标题命中层
 不再参与 repaint。单次绘制从 ~28 ms 降到 **~2.6 ms**（p50，env 计数实测）。
 
+**「点一下就出问题」（2026-11-27 五次反馈后修，v1.3.45–1.3.48）**：简单点击卡片
+空白处原本也会启动拖拽机制（窗体一次性外扩 + 原点重基 = 整卡瞬移）并在松手时弹
+出卡片详情菜单。修复：① worker 只在位移超过 `DRAG_THRESHOLD_PX=10`（按下点算起）
+或有 pending hold 时才进入拖拽帧；② 左键松手的菜单弹出删除（右键保留同样的卡片
+菜单）；③ 选中框改为贴**卡片**外圆角——旧实现对水洗区域描边会连图标洞一起描出
+双重框。验证（env 计数 + PrintWindow 分阶段 diff）：点图标 → 仅该格出现选中态
+（bbox = 单格）；点空白 → 恢复原样、零拖拽帧；拖拽 → 仅被拖卡位移，松手布局重建
+一次。
+
 **拖拽位移叠加 bug（2026-11-27 五次反馈后修，v1.3.43–1.3.44）**：拖拽帧原来从
 「窗口当前安装的绘制数据」（上一帧已平移过的）再叠加**累计**指针 delta——每帧
 位置翻倍式外飘，拖一点卡片就飞。修复：新增 `BASE_FILL` thread_local 保存最近一次
@@ -163,3 +172,120 @@ resize**（实测拖拽中窗口矩形变化 0 次），松手后随布局重建
   （IUnknown 之后第 8 个方法）——未来系统若改动 IImageList 布局需要重新核对
   SDK 的 commoncontrols.idl；
 - 与暂停策略/图标显隐/25H2 抬升桌面的组合行为需要专项验证。
+
+## 8. 文件级交互补全（2026-11-28，v1.3.50 第二轮完善）
+
+### 8.1 拖拽文件换卡（Fences 核心动作，此前完全缺失）
+
+按下图标格 → 位移超过 `DRAG_THRESHOLD_PX=10` → 进入文件拖拽（与整卡拖拽互斥，
+两套状态独立：`UiState.drag` vs `UiState.item_drag`）→ 松手落在另一卡上 →
+`BoxEvent::MoveItem { label, target }` → daemon 写 `group-overrides.txt`
+（`organizer::set_override`，与真图标路线共用同一存储）→ 重新 arrange。
+classify 的 override 检查本来就是最高优先级，无需改动。
+
+- **落点语义**：另一卡 = 归入该卡；拖回源卡 = 无操作；落到卡片间缝隙/空白桌面
+  或「未归类」兜底卡 = **清除显式归类**（回归自然分类）。「未归类」是合成卡
+  （无 GroupSpec），daemon 侧仅在用户配置里恰好有同名真实卡时才当作真实目标。
+- **右键/失捕获兜底取消**（WM_RBUTTONDOWN / WM_CAPTURECHANGED），纯点击
+  （未过阈值）仍是选中，不触发任何拖拽机制。
+
+### 8.2 幽灵必须用独立窗口（真机教训）
+
+第一版把幽灵画进 FILL 窗口的 `paint_dynamic`——boxcount 证明绘制代码执行了
+（一次拖拽 24 次 ghost 事件）但**屏幕上不可见**：FILL 窗口的 SetWindowRgn =
+卡片圆角矩形并集，光标跨过卡片间缝隙时幽灵被整段裁掉（缝隙占比可观，卡片
+并排布局下拖拽路径大部分在缝隙里）。**教训：分层窗口的 region 是绘制硬边界，
+任何要跟光标出卡片的东西都不能画在带 region 的窗口里。**
+
+最终形态：`nvdesk_boxghost` 独立小窗（WS_EX_TRANSPARENT+NOACTIVATE+LAYERED，
+不抢输入），内容 = 强调色圆角描边 + 深色底板 + 拖拽项图标 + 标签，位置由
+worker 循环按 `item_drag.pos`（FILL 窗口本地坐标）+ `state.origin` 换算屏幕
+坐标驱动，16ms 节奏。拖拽 engage 时定位/显示/重绘，结束（松手/取消/失捕获）
+隐藏并清 `GHOST_CONTENT`。z 序并入 `place_above_desktop`（fill < title <
+ghost）。目标卡强调色描边仍画在 FILL 窗口（在卡片区域内部，无裁剪问题）。
+
+### 8.3 槽位顺序稳定（文件增删不再整体洗牌）
+
+`arrange_virtual` 原来每次重扫都按字母全排序：新文件落在字母表前部时，其后
+整卡图标全部跳位。现在持久化 `card-item-order.txt`（`卡名<TAB>label`，面板
+顺序即槽位顺序）：重扫时按持久化序列排位，**新条目追加到卡末尾**（字母序
+只影响新条目之间），消失条目自然落出。真机验证：新增 .txt → 追加为文档卡
+第 4 行、其余不动；删除 → 条目移除（94→93 行）。
+
+### 8.4 测试资产（tools/）
+
+- `item_drag_test.ps1`：注入 WM_LBUTTONDOWN/MOUSEMOVE/LBUTTONUP 完整手势，
+  对比 `group-overrides.txt` 前后差异；最密 32px 块聚类找图标格（**朴素全图
+  质心会落在卡片间缝隙上导致手势完全无效果**——踩过的坑）。
+- `ghost_probe.ps1`：SendInput 真实输入版。注意本机桌面常被 Chrome 等
+  普通窗口覆盖（WindowFromPoint 返回 Chrome_RenderWidgetHostHWND），真实
+  输入会被它们吃掉——PostMessage 注入才是可靠路径。
+- `rename_test.ps1`：重命名端到端（全实时坐标：GetWindowRgn 读卡片矩形 →
+  卡内像素扫图标 → 注入选中 → 右键卡头 → MN_GETHMENU 枚举菜单 → 真实点击
+  「重命名选中项」→ SendInput 完整 Unicode 打新名 → 磁盘 diff → 还原）。
+
+## 9. 重命名 + shell 菜单崩溃隔离（2026-11-28 第三轮）
+
+### 9.1 重命名（此前是个陷阱）
+
+原生菜单的「重命名」动词会在 Explorer **隐藏的图标层**里开编辑框——用户盲打。
+方案：卡片菜单新增「重命名选中项(&R)」（仅当该卡有选中项时出现）；
+shell_menu 加 vtable slot 5 `GetCommandString` 检测 rename 动词（子进程内），
+检出则不调用，回传父进程弹**自建输入框**（`nvdesk_renamebox`：Edit 子类化
+拦截 Enter/Esc、词干预选中、Enter → `fs::rename` → 指纹看板 2s 内自动重扫）。
+后缀保留行为与 Explorer 一致（词干选中替换、.html 等后缀自动保留）。
+非法字符校验 + 同名冲突 + 失败弹窗。真机验证：一个带扩展名的桌面文件 →
+新名 + 原扩展名保留，磁盘生效（未记录具体文件名）。
+
+### 9.2 ⚠️ shell 扩展能把 daemon 带崩 → 子进程隔离（P0 修复）
+
+首次真机走通「右键图标 → 原生 IContextMenu」时，**windows.storage.dll 在
+nvdesk.exe 进程内 AV（0xC0000005，dump 2026-11-28）**——IContextMenu 会把
+shell 扩展加载进我们的进程，扩展崩溃 = daemon 崩溃 = 桌面卡片全消失。
+修复：`nvdesk.exe --shell-menu-worker <hwnd> <x> <y> <path>` 一次性子进程
+模式——boxbg worker 派生自己 + 读 stdout（invoked/rename/dismissed），
+扩展崩溃只带走子进程。重命名对话框仍回父进程执行（纯 Win32 + fs 操作，
+无 shell COM）。**daemon 真机验证：崩溃隔离后 daemon 全程存活。**
+
+已知限制（本机测试环境产物，生产用户不受影响）：① 后台进程的
+SetForegroundWindow 会被前台锁拒绝——**用户真实点击卡片会授予前台权**，
+菜单可正常显示；注入测试（PostMessage）没有这条权利，菜单会落到覆盖窗口
+（本机 Chrome）后面收不到输入，TrackPopupMenu 卡住 worker——测试时需
+重启 daemon 解卡。② 菜单键盘助记符在后台线程的菜单上不可靠——测试用
+MN_GETHMENU+GetMenuItemRect+真实点击代替；生产用户鼠标点击菜单不受影响。
+
+### 9.3 真机注入测试方法学（续）
+
+- `0x0205` 是 WM_RBUTTON**UP**，`0x0204` 才是 RBUTTONDOWN——发错消息
+  DefWindowProc 静默吞掉，症状是「一切都好但右键无反应」（浪费了一轮排查）。
+- `keybd_event` 扫描码是 byte，中文经 KEYEVENTF_UNICODE 截断（改→'9'）；
+  中文输入必须走 SendInput 的 KEYBINPUT（完整 wchar）。
+- GetWindowRgn+GetRegionData 可从外部读到卡片并集（活真值），但扫描线矩形
+  是切片——被裁剪/堆叠卡的切片 top ≠ 卡顶，盲瞄准会点进卡身。
+- bash heredoc 写 PowerShell 脚本会被 CRLF/转义坑截断——用 Write 工具 +
+  事后补 BOM（PS5.1 无 BOM 按 GBK 读，中文注释直接弄坏花括号）。
+- `py tools/deploy_workshop.py` 的优雅退出依赖 FindWindowW（本机不可靠），
+  失败后 exed 被锁 → PermissionError。可靠重启 = taskkill //F daemon +
+  engine 后再 --launch。
+
+## 10. 空卡保留 + 释放吸附动画（2026-11-28 第四轮）
+
+**空卡保留**：`compute_panels(keep_empty)`（仅虚拟路线 true）——0 项的启用卡
+渲染为 header-only 小卡（「音乐 · 0 项」），占 header+1 格，光标正常推进、
+换列规则不变；真图标路线保持跳过空组。配套把 boxbg 的 `is_virtual` 语义从
+「items 非空」改为「items 表含该卡键」——否则空卡会被当真图标卡处理（抠洞、
+且拖空卡会去移动真实图标）。真机验证：面板从 7 → 12 张（视频/音乐等空卡
+出现），拖空卡走 MoveCard 正常、落位精确（1248+288=1536）。
+
+**释放吸附动画**：松手提交 MoveCard 后，玻璃从释放点 ease-out 滑到格位
+（160ms，`PendingAnim`，worker 16ms 节奏驱动插值帧），pending 本身保持精确
+格位，动画结束帧即权威位置。虚拟模式 daemon 重排快（<100ms），动画常被
+权威布局提前接管（只播 1-2 帧）——无碍；真图标模式重排秒级，动画全程播放
+（这正是原来「松手跳一下」的场景）。
+
+**ghost 创建即隐藏**：CreateWindowExW 出来的窗口在 worker 首个 hide tick
+之前会在 (0,0) 处闪一帧（启动日志有 gpaint）——ensure_window 对 Ghost
+立即 SW_HIDE。
+
+boxcount 新增 `panel`/`cell`/`rbtn`/`cardmenu`/`gpaint` 计数（env 门控），
+外部测试可从日志拿到真实面板与图标格矩形。

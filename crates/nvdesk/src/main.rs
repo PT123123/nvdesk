@@ -52,6 +52,12 @@ enum DesktopCardEvent {
     Rearrange,
     HideCards,
     MoveCard(String, i32, i32),
+    /// A file dragged between cards (virtual mode): `label` joins `target`;
+    /// `None` clears any explicit assignment (drop on 未归类 / desktop).
+    MoveItem {
+        label: String,
+        target: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1677,6 +1683,31 @@ async fn main() {
         );
     }
 
+    // Shell-menu worker mode: the native IContextMenu dance runs shell
+    // extensions IN-PROCESS, and windows.storage.dll has proven it can AV
+    // there (crash dump 2026-11-28) — an extension fault must take down only
+    // this throwaway process, never the daemon. The boxbg worker spawns
+    // `nvdesk.exe --shell-menu-worker <hwnd> <x> <y> <path>` and reads the
+    // outcome from stdout.
+    if args.len() == 5 && args[0] == "--shell-menu-worker" {
+        let hwnd = args[1].parse::<isize>().unwrap_or(0);
+        let x = args[2].parse::<i32>().unwrap_or(0);
+        let y = args[3].parse::<i32>().unwrap_or(0);
+        let path = std::path::PathBuf::from(&args[4]);
+        let outcome = nvdesk_bridge::shell_menu::show_item_menu(
+            hwnd as *mut core::ffi::c_void,
+            &path,
+            (x, y),
+        );
+        let tag = match outcome {
+            nvdesk_bridge::shell_menu::ItemMenuOutcome::Invoked => "invoked",
+            nvdesk_bridge::shell_menu::ItemMenuOutcome::Rename => "rename",
+            nvdesk_bridge::shell_menu::ItemMenuOutcome::Dismissed => "dismissed",
+        };
+        println!("{tag}");
+        std::process::exit(0);
+    }
+
     if let Err(error) = run(args, debug_requested).await {
         let _ = writeln!(std::io::stderr(), "fatal error: {error:#}");
         nvdesk_core::crash_ui::show_fatal_error_dialog(&format!("{error:#}"));
@@ -1879,6 +1910,9 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                                 dx_cells,
                                 dy_cells,
                             } => DesktopCardEvent::MoveCard(title, dx_cells, dy_cells),
+                            nvdesk_bridge::boxbg::BoxEvent::MoveItem { label, target } => {
+                                DesktopCardEvent::MoveItem { label, target }
+                            }
                         };
                         if bridge_tx.send(event).is_err() {
                             break;
@@ -2391,6 +2425,39 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                                 }
                                 Err(error) => warn!(error = %error, "card menu hide failed to update config"),
                             }
+                        }
+                    }
+                    DesktopCardEvent::MoveItem { label, target } => {
+                        // "未归类" is the SYNTHETIC overflow card (no GroupSpec
+                        // backs it) — a drop there means "clear my explicit
+                        // assignment", not "persist an unresolvable override".
+                        // A real user-configured card with that title stays a
+                        // real target.
+                        let synthetic = target.as_deref() == Some("未归类");
+                        let has_real_card = ORGANIZER_CONFIG
+                            .lock()
+                            .expect("organizer config lock")
+                            .as_ref()
+                            .is_some_and(|config| {
+                                config.groups.iter().any(|g| g.title == "未归类")
+                            });
+                        let target = if synthetic && !has_real_card { None } else { target };
+                        match nvdesk_bridge::organizer::set_override(&label, target.as_deref()) {
+                            Ok(()) => {
+                                info!(
+                                    label = %label,
+                                    target = ?target,
+                                    "card item regrouped"
+                                );
+                                let current = ORGANIZER_CONFIG
+                                    .lock()
+                                    .expect("organizer config lock")
+                                    .clone();
+                                if let Some(current) = current {
+                                    apply_organizer_async(&current);
+                                }
+                            }
+                            Err(error) => warn!(error = %error, "failed to persist item regroup"),
                         }
                     }
                     DesktopCardEvent::MoveCard(title, dx_cells, dy_cells) => {

@@ -1,4 +1,4 @@
-//! Desktop organizer v0.5 (桌面格子) — Lattice-style REAL-icon arrangement.
+﻿//! Desktop organizer v0.5 (桌面格子) — Lattice-style REAL-icon arrangement.
 //!
 //! Fences/腾讯桌面整理 model: the icons stay REAL (Explorer owns all
 //! interaction — right-click, drag, rename, delete); the organizer only
@@ -268,6 +268,100 @@ fn name_set(entries: &[String]) -> HashSet<String> {
         names.insert(lower);
     }
     names
+}
+
+/// Pure update of the drag-override list: `target == None` removes the
+/// label's assignment (back to natural classification), `Some(title)` adds or
+/// replaces it. Kept pure for tests; [`set_override`] is the file-backed wrapper.
+fn apply_override_change(
+    mut pairs: Vec<(String, String)>,
+    label: &str,
+    target: Option<&str>,
+) -> Vec<(String, String)> {
+    let key = label.trim().to_lowercase();
+    if key.is_empty() {
+        return pairs;
+    }
+    pairs.retain(|(existing, _)| *existing != key);
+    if let Some(title) = target {
+        let title = title.trim();
+        if !title.is_empty() {
+            pairs.push((key, title.to_string()));
+        }
+    }
+    pairs
+}
+
+/// Record one drag-made assignment from the virtual cards (or clear it with
+/// `None`). Persisted in `group-overrides.txt`, the same store the real-icon
+/// route uses, so both routes honour the user's manual regrouping.
+pub fn set_override(label: &str, target: Option<&str>) -> Result<()> {
+    let pairs = apply_override_change(load_overrides(), label, target);
+    save_overrides(&pairs)
+}
+
+/// `%LOCALAPPDATA%\nvdesk\card-item-order.txt` — one `card<TAB>label` pair
+/// per line, in slot order. Keeps existing icons' slots STABLE when files
+/// arrive or leave: the natural alphabetical sort would shift every icon
+/// after the insertion point (a file landing early in the alphabet jumps a
+/// whole card's contents).
+fn item_order_path() -> PathBuf {
+    crate::icons::state_dir().join("card-item-order.txt")
+}
+
+/// Pure parser for the `card<TAB>label` order journal. Malformed lines are
+/// skipped; case is preserved (compare case-insensitively at the call site).
+fn parse_item_order(body: &str) -> Vec<(String, String)> {
+    body.lines()
+        .filter_map(|line| {
+            let (card, label) = line.split_once('\t')?;
+            let (card, label) = (card.trim(), label.trim());
+            (!card.is_empty() && !label.is_empty())
+                .then(|| (card.to_string(), label.to_string()))
+        })
+        .collect()
+}
+
+/// Pure slot-order planner: order `items` by the card's persisted sequence;
+/// items with no saved position go to the END (alphabetical among
+/// themselves), and dropped items simply fall out of the saved list. Stable
+/// for equal ranks, so duplicates keep their scan order.
+fn order_items_stably(saved: &[String], items: &[SlotItem]) -> Vec<SlotItem> {
+    let rank = |label: &str| {
+        saved
+            .iter()
+            .position(|s| s.eq_ignore_ascii_case(label))
+    };
+    let mut out: Vec<SlotItem> = items.to_vec();
+    out.sort_by(|a, b| match (rank(&a.label), rank(&b.label)) {
+        (Some(ra), Some(rb)) => ra.cmp(&rb),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => a.label.to_lowercase().cmp(&b.label.to_lowercase()),
+    });
+    out
+}
+
+/// Persist the slot order of every card (panel order = display order). Must
+/// run AFTER all layout mutations, using the final `panels`.
+fn save_item_order(panels: &[Panel]) {
+    let mut body = String::new();
+    for panel in panels {
+        for label in &panel.labels {
+            body.push_str(&format!("{}\t{}\n", panel.group_title, label));
+        }
+    }
+    if let Err(error) = std::fs::write(item_order_path(), body) {
+        warn!(error = %error, "failed to write the card item order");
+    }
+}
+
+/// Load the persisted per-card item order.
+fn load_item_order() -> Vec<(String, String)> {
+    match std::fs::read_to_string(item_order_path()) {
+        Ok(body) => parse_item_order(&body),
+        Err(_) => Vec::new(),
+    }
 }
 
 /// Shell special icons never live in the Desktop folder — leave them where
@@ -546,11 +640,18 @@ pub struct OrganizeReport {
 /// the monitor's right side, flowing top→bottom then right→left. `monitor`
 /// is the anchor rect in client coords; `lattice`/`spacing` come from the
 /// icon snapshot. Returns panels with per-icon slot positions.
+///
+/// `keep_empty` (virtual route only) keeps cards with zero items visible as
+/// header-only boxes — Fences keeps emptied fences on the desktop, and a
+/// card vanishing the instant its last file leaves reads as a glitch. The
+/// real-icon route passes false: an empty glass box with no icons under it
+/// is just clutter there.
 fn compute_panels(
     groups: &[PanelGroup],
     snap: &crate::icons::IconSnapshot,
     monitor_client: (i32, i32, i32, i32),
     options: &OrganizerOptions,
+    keep_empty: bool,
 ) -> Vec<Panel> {
     let (sx, sy) = (snap.spacing.0.max(8), snap.spacing.1.max(8));
     let (lx, ly) = snap.lattice;
@@ -579,6 +680,45 @@ fn compute_panels(
     for group in groups {
         let title = group.title;
         let group_start = panels.len();
+        // Empty card (virtual route): a header-only box that keeps the card
+        // visible. It reserves one lattice row (title strip + one unused
+        // cell) so the next card never overlaps it.
+        if group.items.is_empty() {
+            if !keep_empty {
+                continue;
+            }
+            let slot = (slot_x(c0), slot_y(r_cursor));
+            let panel = Panel {
+                title: format!("{title} · 0 项"),
+                group_title: title.to_string(),
+                layout_key: format!("{title}#0"),
+                rect_client: (
+                    slot.0 - pad_x,
+                    slot.1 - title_h - panel_edge,
+                    slot.0 + sx + pad_x,
+                    slot.1 + sy - 6,
+                ),
+                rect_screen: (0, 0, 0, 0),
+                slots_client: Vec::new(),
+                cell: (sx, sy),
+                indices: Vec::new(),
+                labels: Vec::new(),
+                show_title: slot.1 - title_h - panel_edge > m_top,
+                color: group.color,
+                fill_alpha: options.fill_alpha,
+            };
+            panels.push(panel);
+            let title_rows = 1 + (title_h + panel_edge + sy - 1) / sy;
+            r_cursor += title_rows + 1;
+            if slot_y(r_cursor) + sy > m_bottom - margin {
+                c0 -= COLS_PER_PANEL as i32 + 1;
+                r_cursor = ceil_div(first_slot_top - ly, sy).max(0);
+                if c0 < 0 {
+                    return panels;
+                }
+            }
+            continue;
+        }
         let mut queue: &[SlotItem] = group.items.as_slice();
         while !queue.is_empty() {
             // rows that still fit above the monitor bottom
@@ -678,10 +818,7 @@ fn compute_panels(
 // --- journal ------------------------------------------------------------------
 
 fn journal_path() -> PathBuf {
-    let base = std::env::var("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("."));
-    base.join("nvdesk").join("icon-boxes.txt")
+    crate::icons::state_dir().join("icon-boxes.txt")
 }
 
 pub fn has_journal() -> bool {
@@ -695,7 +832,9 @@ fn save_journal(panels: &[Panel]) {
             body.push_str(&format!("{index}\t{label}\t{pi}\t{si}\n"));
         }
     }
-    let _ = std::fs::write(journal_path(), body);
+    if let Err(error) = std::fs::write(journal_path(), &body) {
+        warn!(error = %error, "failed to write the icon-boxes journal");
+    }
 }
 
 // --- target assignment / idempotency ------------------------------------------
@@ -1027,13 +1166,14 @@ fn push_step_valid(
     monitor: (i32, i32, i32, i32),
     spacing: (i32, i32),
     blocked: &HashSet<(i32, i32)>,
+    title_h: i32,
 ) -> bool {
     let (m_left, m_top, m_right, m_bottom) = monitor;
     let (sx, sy) = (spacing.0.max(8), spacing.1.max(8));
     let mut new_slots = Vec::with_capacity(panels[idx].slots_client.len());
     for &(x, y) in &panels[idx].slots_client {
         let (nx, ny) = (x + dx, y + dy);
-        if nx < m_left || nx > m_right - sx || ny < m_top || ny > m_bottom - sy - TITLE_H {
+        if nx < m_left || nx > m_right - sx || ny < m_top || ny > m_bottom - sy - title_h {
             return false;
         }
         if blocked.contains(&(nx, ny)) {
@@ -1069,6 +1209,7 @@ fn resolve_drag_collisions(
     monitor: (i32, i32, i32, i32),
     spacing: (i32, i32),
     blocked: &HashSet<(i32, i32)>,
+    title_h: i32,
 ) -> usize {
     let sx = spacing.0.max(8);
     let sy = spacing.1.max(8);
@@ -1121,6 +1262,7 @@ fn resolve_drag_collisions(
                         monitor,
                         spacing,
                         blocked,
+                        title_h,
                     )
                 });
                 if let Some((px, py)) = chosen {
@@ -1185,14 +1327,20 @@ fn compute_temp_slots(
 
 /// Rounded-rect (left, top, right, bottom) of a card built from its slot
 /// block: the title strip sits above the first icon row, the padding hugs the
-/// icons. Pure so the layout can be tested without a desktop.
+/// icons. Pure so the layout can be tested without a desktop. `scale` is the
+/// target monitor's DPI scale — an unscaled 64-px title strip cut into the
+/// first icon row on a 150 % screen (the design constants are 96-DPI pixels).
 fn rect_from_slots(
     slots: &[(i32, i32)],
     spacing: (i32, i32),
     monitor: (i32, i32, i32, i32),
+    scale: f32,
 ) -> Option<(i32, i32, i32, i32)> {
     let (sx, sy) = (spacing.0.max(8), spacing.1.max(8));
     let (m_left, m_top, m_right, m_bottom) = monitor;
+    let title_h = scaled_px(TITLE_H, scale);
+    let panel_edge = scaled_px(PANEL_EDGE, scale);
+    let pad_x = scaled_px(PANEL_PAD_X, scale);
     let first = *slots.first()?;
     let (mut min_x, mut max_x, mut min_y, mut max_y) = (first.0, first.0, first.1, first.1);
     for &(x, y) in slots {
@@ -1201,9 +1349,9 @@ fn rect_from_slots(
         min_y = min_y.min(y);
         max_y = max_y.max(y);
     }
-    let left = (min_x - PANEL_PAD_X).max(m_left);
-    let right = (max_x + sx + PANEL_PAD_X).min(m_right);
-    let top = (min_y - TITLE_H - PANEL_EDGE).max(m_top);
+    let left = (min_x - pad_x).max(m_left);
+    let right = (max_x + sx + pad_x).min(m_right);
+    let top = (min_y - title_h - panel_edge).max(m_top);
     let bottom = (max_y + sy - 6).min(m_bottom);
     if right <= left || bottom <= top {
         return None;
@@ -1308,7 +1456,9 @@ fn save_settle(settle: &Settle) {
     for (index, (tx, ty, ax, ay)) in entries {
         body.push_str(&format!("{index} {tx} {ty} {ax} {ay}\n"));
     }
-    let _ = std::fs::write(settle_path(), body);
+    if let Err(error) = std::fs::write(settle_path(), &body) {
+        warn!(error = %error, "failed to write the settle journal");
+    }
 }
 
 /// Would re-targeting this icon be churn? True only when Explorer refused the
@@ -1347,6 +1497,39 @@ fn display_label(name: &str) -> String {
     }
 }
 
+/// Items the classifier did NOT claim and the ignore list does not hide. In
+/// virtual mode these would be INVISIBLE — the real icon layer is hidden and
+/// the cards are the only view — so they get an explicit overflow card instead
+/// of disappearing (a disabled or missing 其他 card used to swallow files
+/// whole). Deliberately-ignored labels keep their "leave alone" semantics and
+/// stay hidden, matching the real-icon route.
+fn unclaimed_virtual_items(
+    scan: &[DesktopItem],
+    cards: &[Option<usize>],
+    ignored: &[String],
+) -> Vec<SlotItem> {
+    let (names, exts) = normalize_names(ignored);
+    scan.iter()
+        .enumerate()
+        .zip(cards.iter())
+        .filter_map(|((position, item), card)| {
+            if card.is_some() {
+                return None;
+            }
+            let lower = item.name.to_lowercase();
+            let stem = stem_of(&item.name);
+            let ext = ext_of(&item.name);
+            if is_ignored(&names, &exts, &lower, &stem, &ext) {
+                return None;
+            }
+            if SKIP_LABELS.iter().any(|s| s.eq_ignore_ascii_case(&item.name)) {
+                return None;
+            }
+            Some(SlotItem { index: position as i32, label: display_label(&item.name) })
+        })
+        .collect()
+}
+
 /// Depth counter of in-flight icon-moving passes (arrange passes AND live
 /// drag following) so the drag watcher cannot mistake transient positions for
 /// a user drop. A counter, not a flag: a live drag may open while an arrange
@@ -1374,10 +1557,7 @@ impl Drop for ArrangingGuard {
 /// `%LOCALAPPDATA%\nvdesk\group-overrides.txt` — label → card title pairs the
 /// user created by dragging icons between cards.
 fn overrides_path() -> PathBuf {
-    let base = std::env::var("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("."));
-    base.join("nvdesk").join("group-overrides.txt")
+    crate::icons::state_dir().join("group-overrides.txt")
 }
 
 pub fn load_overrides() -> Vec<(String, String)> {
@@ -1415,10 +1595,7 @@ pub fn clear_overrides() {
 /// `%LOCALAPPDATA%\nvdesk\card-offsets.txt` — per-card drag offsets in icon
 /// cells (`title<TAB>dx<TAB>dy`), produced by dragging a card's glass body.
 fn offsets_path() -> PathBuf {
-    let base = std::env::var("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("."));
-    base.join("nvdesk").join("card-offsets.txt")
+    crate::icons::state_dir().join("card-offsets.txt")
 }
 
 /// Offsets beyond these cell counts are not a drag — they are leftovers of the
@@ -1470,6 +1647,55 @@ pub fn save_offset(title: &str, dx: i32, dy: i32) -> Result<()> {
         body.push_str(&format!("{t}\t{ox}\t{oy}\n"));
     }
     std::fs::write(&path, body).context("write card offsets")
+}
+
+/// Overwrite one card's absolute drag offset (layout-side corrections use
+/// this — the drop clamp rewrites the user's raw gesture to the nearest
+/// non-overlapping spot so the persisted state matches what is on screen).
+pub fn set_offset(title: &str, dx: i32, dy: i32) -> Result<()> {
+    let mut offsets = load_offsets();
+    if dx == 0 && dy == 0 {
+        offsets.remove(title);
+    } else {
+        offsets.insert(title.to_string(), (dx, dy));
+    }
+    let path = offsets_path();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut body = String::new();
+    for (t, (ox, oy)) in &offsets {
+        body.push_str(&format!("{t}\t{ox}\t{oy}\n"));
+    }
+    std::fs::write(&path, body).context("write card offsets")
+}
+
+/// Walk a dragged card's offset back toward zero (whole cells — the offset IS
+/// a cell count; never mix pixels into the step) until it no longer overlaps
+/// anything. The base layout is disjoint, so this always terminates; the
+/// dominant axis steps first so the card stays as close to the drop point as
+/// possible. Pure → unit-testable.
+fn shrink_offset_until_clear(
+    start: (i32, i32),
+    mut overlaps: impl FnMut((i32, i32)) -> bool,
+) -> (i32, i32) {
+    let mut cur = start;
+    for _ in 0..80 {
+        if cur == (0, 0) || !overlaps(cur) {
+            return cur;
+        }
+        if cur.0.abs() >= cur.1.abs() && cur.0 != 0 {
+            cur.0 -= cur.0.signum();
+        } else {
+            cur.1 -= cur.1.signum();
+        }
+    }
+    (0, 0)
+}
+
+/// Axis-aligned rect overlap test.
+fn rects_overlap(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> bool {
+    a.0 < b.2 && b.0 < a.2 && a.1 < b.3 && b.1 < a.3
 }
 
 pub fn clear_offsets() {
@@ -1573,7 +1799,18 @@ pub fn arrange(
     let mon = pick_monitor(monitor)?;
     let mut options = options.clone();
     options.scale = ui_scale_for_monitor(mon.handle);
-    let scan = scan_desktop(&desktop_dir());
+    // BOTH desktop roots: Public Desktop entries appear in Explorer's icon
+    // list too, and without them a folder installed for all users is
+    // classified from its bare label (no is_dir knowledge) — it landed in
+    // 其他 instead of 文件夹.
+    let mut scan = scan_desktop(&desktop_dir());
+    let public = PathBuf::from(r"C:\Users\Public\Desktop");
+    let mut seen: HashSet<String> = scan.iter().map(|i| i.name.to_lowercase()).collect();
+    for item in scan_desktop(&public) {
+        if seen.insert(item.name.to_lowercase()) {
+            scan.push(item);
+        }
+    }
     let labels: Vec<String> = first_snap.icons.iter().map(|i| i.label.clone()).collect();
     let cards = classify_labels(&labels, &scan, group_specs, &options);
 
@@ -1609,7 +1846,7 @@ pub fn arrange(
     // Recorded for the live drag follower: between arrange passes it clamps
     // its quick-move targets to the same on-monitor range.
     *LAST_MONITOR_CLIENT.lock().unwrap_or_else(|e| e.into_inner()) = monitor_client;
-    let mut panels = compute_panels(&groups, &first_snap, monitor_client, &options);
+    let mut panels = compute_panels(&groups, &first_snap, monitor_client, &options, false);
 
     // Drag-moved cards: shift their icon slots by the persisted cell offset so
     // the real icons follow the glass card. Panel rects are re-derived from
@@ -1636,6 +1873,8 @@ pub fn arrange(
             // compress the block and throw half the slots off the lattice,
             // which Explorer re-snaps unpredictably. Shifting by whole cells
             // keeps every slot lattice-exact and the card rigid.
+            let title_h = scaled_px(TITLE_H, options.scale);
+            let panel_edge = scaled_px(PANEL_EDGE, options.scale);
             let extent = |pick: fn(&(i32, i32)) -> i32| {
                 let mut lo = i32::MAX;
                 let mut hi = i32::MIN;
@@ -1649,8 +1888,8 @@ pub fn arrange(
             let (min_y, max_y) = extent(|s| s.1);
             let max_left = if min_x > m_left { (min_x - m_left) / sx } else { 0 };
             let max_right = if max_x <= m_right - sx { (m_right - sx - max_x) / sx } else { 0 };
-            let max_up = if min_y > m_top + TITLE_H + PANEL_EDGE {
-                (min_y - m_top - TITLE_H - PANEL_EDGE) / sy
+            let max_up = if min_y > m_top + title_h + panel_edge {
+                (min_y - m_top - title_h - panel_edge) / sy
             } else {
                 0
             };
@@ -1696,6 +1935,7 @@ pub fn arrange(
             monitor_client,
             (first_snap.spacing.0.max(8), first_snap.spacing.1.max(8)),
             &blocked,
+            scaled_px(TITLE_H, options.scale),
         );
         if dropped > 0 {
             info!(dropped, "dropped slots no shove could clear off a dragged card");
@@ -1849,7 +2089,8 @@ pub fn arrange(
     // desktop — two glass boxes then crossed each other. The planned blocks
     // are disjoint by construction, so the cards cannot overlap.
     for panel in &mut panels {
-        let Some(rect) = rect_from_slots(&panel.slots_client, (fsx, fsy), monitor_client) else {
+        let Some(rect) = rect_from_slots(&panel.slots_client, (fsx, fsy), monitor_client, options.scale)
+        else {
             continue;
         };
         panel.rect_client = rect;
@@ -1928,12 +2169,34 @@ pub fn arrange_virtual(
                 label: display_label(&item.name),
             })
             .collect();
-        if !items.is_empty() {
-            groups.push(PanelGroup { title: spec.title.as_str(), items, color: spec.color });
-        }
+        // Empty cards stay in the flow (compute_panels keep_empty): a card
+        // vanishing the instant its last file leaves reads as a glitch.
+        groups.push(PanelGroup { title: spec.title.as_str(), items, color: spec.color });
     }
+    // Slot-order stability: order each card by the PERSISTED sequence
+    // (card-item-order.txt), not a fresh alphabetical sort — a new file
+    // landing early in the alphabet used to jump every later icon in the
+    // card. New items append at the end; vanished items fall out.
+    let saved_order = load_item_order();
     for group in &mut groups {
-        group.items.sort_by_key(|item| item.label.to_lowercase());
+        let saved: Vec<String> = saved_order
+            .iter()
+            .filter(|(card, _)| card.eq_ignore_ascii_case(group.title))
+            .map(|(_, label)| label.clone())
+            .collect();
+        group.items = order_items_stably(&saved, &group.items);
+    }
+    // Everything no enabled card claimed gets an explicit overflow card —
+    // invisible files read as data loss on the user's desktop.
+    let mut fallback = unclaimed_virtual_items(&scan, &cards, &options.ignored);
+    let saved_unclaimed: Vec<String> = saved_order
+        .iter()
+        .filter(|(card, _)| card.eq_ignore_ascii_case("未归类"))
+        .map(|(_, label)| label.clone())
+        .collect();
+    fallback = order_items_stably(&saved_unclaimed, &fallback);
+    if !fallback.is_empty() {
+        groups.push(PanelGroup { title: "未归类", items: fallback, color: None });
     }
 
     // Synthetic snapshot: the layout math is identical, the grid is ours.
@@ -1952,19 +2215,26 @@ pub fn arrange_virtual(
         client_origin_screen: (0, 0),
     };
     let monitor_client = (mon.left, mon.top, mon.right, mon.bottom);
-    let mut panels = compute_panels(&groups, &synthetic, monitor_client, &options);
+    let mut panels = compute_panels(&groups, &synthetic, monitor_client, &options, true);
     // A 1~2 item folder used to be a 116px sliver: the real path widens cards
     // to a readable minimum, virtual mode must do the same.
     widen_panels(&mut panels, monitor_client, scale);
 
     // Persisted card offsets: shift slots AND rects (client == screen here).
-    // Stable chunk key; the legacy full-title key is still honoured.
+    // Stable chunk key; the legacy full-title key is still honoured. Moved
+    // panels are collected so the drop clamp below can walk a card back off
+    // another card it was dropped onto.
     let saved_offsets = load_offsets();
-    for panel in &mut panels {
-        let Some(&(dc, dr)) = saved_offsets
-            .get(&panel.layout_key)
-            .or_else(|| saved_offsets.get(&panel.title))
-        else {
+    let mut moved: Vec<(usize, (i32, i32), (i32, i32), String)> = Vec::new();
+    for (index, panel) in panels.iter_mut().enumerate() {
+        let matched_key = if saved_offsets.contains_key(&panel.layout_key) {
+            panel.layout_key.clone()
+        } else if saved_offsets.contains_key(&panel.title) {
+            panel.title.clone()
+        } else {
+            continue;
+        };
+        let Some(&(dc, dr)) = saved_offsets.get(&matched_key) else {
             continue;
         };
         if dc == 0 && dr == 0 {
@@ -1983,6 +2253,7 @@ pub fn arrange_virtual(
         panel.rect_screen.1 += dy;
         panel.rect_screen.2 += dx;
         panel.rect_screen.3 += dy;
+        moved.push((index, (dc, dr), (dx, dy), matched_key));
     }
 
     // Attach the real file items (slot order) — the background painter draws
@@ -2005,8 +2276,14 @@ pub fn arrange_virtual(
     // Derive the card rects from the FINAL slots (mirrors the real path's
     // post-offset derivation). compute_panels filled rect_screen with (0,0,0,0)
     // — it only gets meaning after the real path's client→screen pass, which
-    // virtual mode skips (client == screen here).
+    // virtual mode skips (client == screen here). Empty cards carry their
+    // already-derived rect through unchanged.
     for panel in &mut panels {
+        if panel.slots_client.is_empty() {
+            panel.rect_screen = panel.rect_client;
+            panel.show_title = panel.rect_client.1 > mon.top;
+            continue;
+        }
         let (mut min_x, mut min_y) = (i32::MAX, i32::MAX);
         let (mut max_x, mut max_y) = (i32::MIN, i32::MIN);
         for &(sx, sy) in &panel.slots_client {
@@ -2029,10 +2306,70 @@ pub fn arrange_virtual(
         panel.show_title = rect.1 > mon.top;
     }
 
+    // Drop clamp: a dragged card must never land ON another card (virtual
+    // mode has no shove machinery — overlapping glass reads as a glitch and
+    // makes hit-testing ambiguous). Walk the offset back toward zero, whole
+    // cells, dominant axis first, until the card is clear; persist the
+    // corrected offset so the next drag starts from reality.
+    let mut corrections: Vec<(String, i32, i32)> = Vec::new();
+    for &(index, (dc, dr), (adx, ady), ref key) in &moved {
+        let base = {
+            let panel = &panels[index];
+            (
+                panel.rect_screen.0 - adx,
+                panel.rect_screen.1 - ady,
+                panel.rect_screen.2 - adx,
+                panel.rect_screen.3 - ady,
+            )
+        };
+        let cell = panels[index].cell;
+        let others: Vec<(i32, i32, i32, i32)> = panels
+            .iter()
+            .enumerate()
+            .filter(|(j, _)| *j != index)
+            .map(|(_, p)| p.rect_screen)
+            .collect();
+        let final_cells = shrink_offset_until_clear((dc, dr), |c| {
+            let (ox, oy) = (c.0 * cell.0, c.1 * cell.1);
+            let cand = (base.0 + ox, base.1 + oy, base.2 + ox, base.3 + oy);
+            others.iter().any(|other| rects_overlap(cand, *other))
+        });
+        if final_cells != (dc, dr) {
+            let (cdx, cdy) = (
+                (final_cells.0 - dc) * synthetic.spacing.0,
+                (final_cells.1 - dr) * synthetic.spacing.1,
+            );
+            let panel = &mut panels[index];
+            for slot in &mut panel.slots_client {
+                slot.0 += cdx;
+                slot.1 += cdy;
+            }
+            panel.rect_client.0 += cdx;
+            panel.rect_client.1 += cdy;
+            panel.rect_client.2 += cdx;
+            panel.rect_client.3 += cdy;
+            panel.rect_screen.0 += cdx;
+            panel.rect_screen.1 += cdy;
+            panel.rect_screen.2 += cdx;
+            panel.rect_screen.3 += cdy;
+            corrections.push((key.clone(), final_cells.0, final_cells.1));
+        }
+    }
+    for (key, dx, dy) in corrections {
+        if let Err(error) = set_offset(&key, dx, dy) {
+            warn!(error = %error, "failed to persist clamped card offset");
+        } else {
+            info!(key = %key, dx, dy, "card drop clamped to a clear spot");
+        }
+    }
+
     // The real icon layer is hidden: the cards ARE the desktop now.
     if let Err(error) = crate::icons::set_icons_visible_hardway(false) {
         info!(error = %error, "could not hide the real desktop icon layer");
     }
+    // Persist the final slot order so the NEXT scan keeps every icon's slot
+    // stable (new files append instead of reshuffling the card).
+    save_item_order(&panels);
 
     info!(
         total = scan.len(),
@@ -2211,8 +2548,8 @@ mod tests {
     fn card_layout_key_survives_item_count_changes() {
         let s = snap((0, 0), (96, 116), (2560, 1440));
         let mon = (0, 0, 2560, 1440);
-        let few = compute_panels(&groups(&[("文件夹", 2)]), &s, mon, &opts());
-        let many = compute_panels(&groups(&[("文件夹", 12)]), &s, mon, &opts());
+        let few = compute_panels(&groups(&[("文件夹", 2)]), &s, mon, &opts(), false);
+        let many = compute_panels(&groups(&[("文件夹", 12)]), &s, mon, &opts(), false);
         assert_eq!(few[0].layout_key, "文件夹#0");
         assert_eq!(many[0].layout_key, "文件夹#0", "the drag-offset key must not contain the count");
         assert_ne!(few[0].title, many[0].title, "the display title still shows the count");
@@ -2222,19 +2559,20 @@ mod tests {
     fn dpi_scale_grows_title_strip_and_widens_one_item_cards() {
         let mon = (0, 0, 2560, 1440);
         let g = groups(&[("文件夹", 2)]);
-        let low = compute_panels(&g, &snap((0, 0), (96, 116), (2560, 1440)), mon, &opts());
+        let low = compute_panels(&g, &snap((0, 0), (96, 116), (2560, 1440)), mon, &opts(), false);
         let mut hi_opts = opts();
         hi_opts.scale = 2.0;
         let hi = compute_panels(
             &g,
             &snap((0, 0), (192, 232), (2560, 1440)),
             mon,
-            &hi_opts,
+                        &hi_opts,
+            false,
         );
         assert!(hi[0].slots_client[0].1 > low[0].slots_client[0].1,
             "a 200% monitor must reserve a taller title strip");
 
-        let mut narrow = compute_panels(&g, &snap((0, 0), (96, 116), (2560, 1440)), mon, &opts());
+        let mut narrow = compute_panels(&g, &snap((0, 0), (96, 116), (2560, 1440)), mon, &opts(), false);
         widen_panels(&mut narrow, mon, 1.0);
         let w1 = narrow[0].rect_client.2 - narrow[0].rect_client.0;
         assert!(w1 >= MIN_PANEL_W, "one-item folders must not be a sliver");
@@ -2355,7 +2693,7 @@ mod tests {
         // Explorer-like: spacing 150x244, lattice origin (22, 171)
         let s = snap((22, 171), (150, 244), (2560, 1440));
         let g = groups(&[("文件夹", 40)]);
-        let panels = compute_panels(&g, &s, (0, 0, 2560, 1440), &opts());
+        let panels = compute_panels(&g, &s, (0, 0, 2560, 1440), &opts(), false);
         assert!(!panels.is_empty());
         for p in &panels {
             for (x, y) in &p.slots_client {
@@ -2372,7 +2710,7 @@ mod tests {
     fn panels_stack_without_overlapping_slots() {
         let s = snap((22, 171), (150, 244), (2560, 1440));
         let g = groups(&[("文件夹", 12), ("其他", 12)]);
-        let panels = compute_panels(&g, &s, (0, 0, 2560, 1440), &opts());
+        let panels = compute_panels(&g, &s, (0, 0, 2560, 1440), &opts(), false);
         // every slot must be inside its own panel rect and OUTSIDE every
         // other panel's slot area (the skipped lattice row guarantees it)
         for (i, p) in panels.iter().enumerate() {
@@ -2452,7 +2790,7 @@ mod tests {
         let s = snap((22, 171), (150, 244), (2560, 1440));
         let mut panel_groups = groups(&[("文档", 6)]);
         panel_groups[0].color = Some(0x00FF7F00);
-        let panels = compute_panels(&panel_groups, &s, (0, 0, 2560, 1440), &opts());
+        let panels = compute_panels(&panel_groups, &s, (0, 0, 2560, 1440), &opts(), false);
         assert_eq!(panels[0].color, Some(0x00FF7F00));
     }
 
@@ -2478,7 +2816,7 @@ mod tests {
         // 2560×1440 packs cards side by side: 文件夹 cols 13-14, 其他 cols 9-10.
         let s = snap((22, 171), (150, 244), (2560, 1440));
         let g = groups(&[("文件夹", 6), ("其他", 6)]);
-        let mut panels = compute_panels(&g, &s, (0, 0, 2560, 1440), &opts());
+        let mut panels = compute_panels(&g, &s, (0, 0, 2560, 1440), &opts(), false);
         assert_eq!(panels.len(), 2);
         let (sx, sy) = panels[0].cell;
         // Drag 文件夹 left until it sits exactly on 其他's slot block.
@@ -2498,6 +2836,7 @@ mod tests {
             (0, 0, 2560, 1440),
             (sx, sy),
             &HashSet::new(),
+            TITLE_H,
         );
         assert_eq!(dropped, 0, "an open desktop always finds a shove");
         assert_eq!(panels[0].slots_client, dropped_position, "the dropped card never moves again");
@@ -2516,7 +2855,7 @@ mod tests {
     fn pinned_stationary_card_falls_back_to_dropping_slots() {
         let s = snap((22, 171), (150, 244), (2560, 1440));
         let g = groups(&[("文件夹", 6), ("其他", 6)]);
-        let mut panels = compute_panels(&g, &s, (0, 0, 2560, 1440), &opts());
+        let mut panels = compute_panels(&g, &s, (0, 0, 2560, 1440), &opts(), false);
         let (sx, sy) = panels[0].cell;
         let dx_cells = (panels[0].slots_client[0].0 - panels[1].slots_client[0].0) / sx;
         for slot in &mut panels[0].slots_client {
@@ -2544,6 +2883,7 @@ mod tests {
             (0, 0, 2560, 1440),
             (sx, sy),
             &blocked,
+            TITLE_H,
         );
         let stationary = panels
             .iter()
@@ -2564,7 +2904,7 @@ mod tests {
     fn live_shift_carries_the_block_cell_by_cell() {
         let s = snap((22, 171), (150, 244), (2560, 1440));
         let g = groups(&[("文件夹", 6), ("其他", 6)]);
-        let panels = compute_panels(&g, &s, (0, 0, 2560, 1440), &opts());
+        let panels = compute_panels(&g, &s, (0, 0, 2560, 1440), &opts(), false);
         // 文件夹 sits at cols 13-14 rows 0-2; one lattice step left is open space.
         let moves = plan_live_shift(&panels, "文件夹", (0, 0), (-1, 0), (0, 0, 2560, 1440));
         assert_eq!(moves.len(), 6, "open space: every icon follows");
@@ -2587,7 +2927,7 @@ mod tests {
     fn live_shift_stalls_at_a_foreign_card() {
         let s = snap((22, 171), (150, 244), (2560, 1440));
         let g = groups(&[("文件夹", 6), ("其他", 6)]);
-        let panels = compute_panels(&g, &s, (0, 0, 2560, 1440), &opts());
+        let panels = compute_panels(&g, &s, (0, 0, 2560, 1440), &opts(), false);
         // From -2 cells the icons sit at cols 11-12; -3 would push the leftmost
         // column onto 其他's col 10, which cascade-blocks the whole shift.
         let stalled = plan_live_shift(&panels, "文件夹", (-2, 0), (-3, 0), (0, 0, 2560, 1440));
@@ -2642,7 +2982,7 @@ mod tests {
         // narrow monitor: only one panel column fits
         let s = snap((22, 171), (150, 244), (1000, 1440));
         let g = groups(&[("文件夹", 90)]);
-        let panels = compute_panels(&g, &s, (0, 0, 1000, 1440), &opts());
+        let panels = compute_panels(&g, &s, (0, 0, 1000, 1440), &opts(), false);
         let total_slots: usize = panels.iter().map(|p| p.slots_client.len()).sum();
         // 1000-wide monitor fits 1000/150 ≈ 6 lattice columns → 1 panel per
         // column band (3 cols each): some of the 90 items stay unplaced
@@ -2663,7 +3003,7 @@ mod tests {
             ],
             color: None,
         }];
-        let panels = compute_panels(&g, &s, (0, 0, 2560, 1440), &opts());
+        let panels = compute_panels(&g, &s, (0, 0, 2560, 1440), &opts(), false);
         let targets = plan_targets(&panels);
         assert_eq!(targets.len(), 3, "each item needs its own target");
         let mut slots: Vec<(i32, i32)> = targets.values().copied().collect();
@@ -2678,7 +3018,7 @@ mod tests {
         let s = snap((22, 171), (150, 244), (2560, 1440));
         let mut g = groups(&[("文件夹", 12)]);
         g[0].items[0].label = "占用槽".into();
-        let mut panels = compute_panels(&g, &s, (0, 0, 2560, 1440), &opts());
+        let mut panels = compute_panels(&g, &s, (0, 0, 2560, 1440), &opts(), false);
         // Pretend a special shell icon sits exactly on the first slot.
         let blocked_slot = panels[0].slots_client[0];
         let blocked: HashSet<(i32, i32)> = [blocked_slot].into_iter().collect();
@@ -2712,14 +3052,14 @@ mod tests {
     #[test]
     fn card_rect_follows_the_planned_slots_and_clips_to_the_monitor() {
         let slots = [(1800, 900), (1894, 900), (1800, 1029)];
-        let rect = rect_from_slots(&slots, (94, 129), (0, 0, 2560, 1440)).unwrap();
+        let rect = rect_from_slots(&slots, (94, 129), (0, 0, 2560, 1440), 1.0).unwrap();
         assert_eq!(rect.0, 1800 - PANEL_PAD_X);
         assert_eq!(rect.1, 900 - TITLE_H - PANEL_EDGE);
         assert!(rect.2 < 2560 && rect.3 <= 1440);
 
         // Monitor top below the title strip → the card is clipped to the
         // monitor (the title is dropped by the caller).
-        let rect2 = rect_from_slots(&slots, (94, 129), (0, 872, 2560, 1440)).unwrap();
+        let rect2 = rect_from_slots(&slots, (94, 129), (0, 872, 2560, 1440), 1.0).unwrap();
         assert_eq!(rect2.1, 872);
     }
 
@@ -2729,11 +3069,11 @@ mod tests {
         // not intersect, or the desktop shows two boxes crossing each other.
         let s = snap((61, 68), (75, 103), (6960, 2169));
         let g = groups(&[("文件夹", 40), ("文档", 9), ("其他", 6)]);
-        let mut panels = compute_panels(&g, &s, (4400, 0, 6960, 2169), &opts());
+        let mut panels = compute_panels(&g, &s, (4400, 0, 6960, 2169), &opts(), false);
         assert!(panels.len() > 2, "expected several cards");
         for panel in &mut panels {
             if let Some(rect) =
-                rect_from_slots(&panel.slots_client, (75, 103), (4400, 0, 6960, 2169))
+                rect_from_slots(&panel.slots_client, (75, 103), (4400, 0, 6960, 2169), 1.0)
             {
                 panel.rect_client = rect;
             }
@@ -2790,7 +3130,7 @@ mod tests {
         // primary monitor client x 4400..6960.
         let s = snap((61, 68), (75, 103), (6960, 2169));
         let g = groups(&[("文件夹", 30), ("其他", 20), ("文档", 5)]);
-        let panels = compute_panels(&g, &s, (4400, 0, 6960, 2169), &opts());
+        let panels = compute_panels(&g, &s, (4400, 0, 6960, 2169), &opts(), false);
         assert!(!panels.is_empty());
         let mut seen: HashSet<(i32, i32)> = HashSet::new();
         for panel in &panels {
@@ -2823,7 +3163,7 @@ mod tests {
         // each panel's rect includes the title strip above its first icon row.
         let s = snap((61, 68), (75, 103), (6960, 2169));
         let g = groups(&[("文件夹", 128)]);
-        let panels = compute_panels(&g, &s, (4400, 0, 6960, 2169), &opts());
+        let panels = compute_panels(&g, &s, (4400, 0, 6960, 2169), &opts(), false);
         assert!(panels.len() > 1, "expected the group to split");
         for (i, a) in panels.iter().enumerate() {
             for b in panels.iter().skip(i + 1) {
@@ -2844,13 +3184,13 @@ mod tests {
     fn small_groups_stack_in_one_column_and_get_a_readable_width() {
         let s = snap((61, 68), (75, 103), (6960, 2169));
         let g = groups(&[("文档", 3)]);
-        let mut panels = compute_panels(&g, &s, (4400, 0, 6960, 2169), &opts());
+        let mut panels = compute_panels(&g, &s, (4400, 0, 6960, 2169), &opts(), false);
         assert_eq!(panels.len(), 1);
         let xs: HashSet<i32> = panels[0].slots_client.iter().map(|&(x, _)| x).collect();
         assert_eq!(xs.len(), 1, "a 3-icon group must stack in one column");
         let slots = panels[0].slots_client.clone();
         panels[0].rect_client =
-            rect_from_slots(&slots, (75, 103), (4400, 0, 6960, 2169)).unwrap();
+            rect_from_slots(&slots, (75, 103), (4400, 0, 6960, 2169), 1.0).unwrap();
         widen_panels(&mut panels, (4400, 0, 6960, 2169), 1.0);
         assert!(
             panels[0].rect_client.2 - panels[0].rect_client.0 >= MIN_PANEL_W,
@@ -2863,7 +3203,7 @@ mod tests {
     fn panel_titles_report_their_own_count() {
         let s = snap((22, 171), (150, 244), (2560, 1440));
         let g = groups(&[("文档", 4), ("图片", 2)]);
-        let panels = compute_panels(&g, &s, (0, 0, 2560, 1440), &opts());
+        let panels = compute_panels(&g, &s, (0, 0, 2560, 1440), &opts(), false);
         for panel in &panels {
             assert!(
                 panel.title.ends_with(&format!("· {} 项", panel.labels.len())),
@@ -2880,7 +3220,7 @@ mod tests {
         // part it is, otherwise the desktop shows two identical titles.
         let s = snap((61, 68), (75, 103), (6960, 2169));
         let g = groups(&[("文件夹", 128)]);
-        let panels = compute_panels(&g, &s, (4400, 0, 6960, 2169), &opts());
+        let panels = compute_panels(&g, &s, (4400, 0, 6960, 2169), &opts(), false);
         assert!(panels.len() > 1, "expected the group to split");
         for (i, panel) in panels.iter().enumerate() {
             assert!(
@@ -2902,7 +3242,7 @@ mod tests {
     fn panels_follow_the_measured_half_cell_grid() {
         let s = snap((61, 49), (75, 122), (3480, 1084));
         let g = groups(&[("文件夹", 40), ("文档", 9), ("其他", 6)]);
-        let mut panels = compute_panels(&g, &s, (3800, 85, 6360, 1525), &opts());
+        let mut panels = compute_panels(&g, &s, (3800, 85, 6360, 1525), &opts(), false);
         assert!(panels.len() > 2, "expected several cards");
         for panel in &mut panels {
             for &(x, y) in &panel.slots_client {
@@ -2911,7 +3251,7 @@ mod tests {
                 assert!((3800..6360).contains(&x), "slot outside monitor: {x}");
             }
             if let Some(rect) =
-                rect_from_slots(&panel.slots_client, (75, 122), (3800, 85, 6360, 1525))
+                rect_from_slots(&panel.slots_client, (75, 122), (3800, 85, 6360, 1525), 1.0)
             {
                 panel.rect_client = rect;
             }
@@ -2930,6 +3270,164 @@ mod tests {
                 assert!(!overlap, "cards {i} and {j} overlap");
             }
         }
+    }
+
+    #[test]
+    fn unclaimed_items_get_a_fallback_card_but_ignored_stay_hidden() {
+        // Virtual mode hides the real icon layer; anything the classifier
+        // did not claim used to become INVISIBLE. The fallback group must
+        // catch unclaimed files while keeping deliberate ignores and shell
+        // specials hidden.
+        let scan = vec![
+            DesktopItem { path: PathBuf::from("C:/d/流浪.txt"), name: "流浪.txt".into(), is_dir: false },
+            DesktopItem { path: PathBuf::from("C:/d/临时.tmp"), name: "临时.tmp".into(), is_dir: false },
+            DesktopItem { path: PathBuf::from("C:/d/回收站"), name: "回收站".into(), is_dir: true },
+        ];
+        // cards: 流浪.txt unclaimed (None), others irrelevant.
+        let cards = vec![None, Some(1), None];
+        let options = OrganizerOptions { ignored: vec!["*.tmp".to_string()], ..opts() };
+        let fallback = unclaimed_virtual_items(&scan, &cards, &options.ignored);
+        assert_eq!(
+            fallback.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(),
+            vec!["流浪"],
+            "unclaimed file gets the overflow card, ignored/special stay hidden"
+        );
+    }
+
+    #[test]
+    fn dpi_scale_grows_real_mode_card_rects_too() {
+        // rect_from_slots must reserve a SCALED title strip: at 150 % the old
+        // unscaled 64-px strip cut into the first icon row.
+        let slots = [(1800, 900), (1894, 900), (1800, 1029)];
+        let lo = rect_from_slots(&slots, (94, 129), (0, 0, 2560, 1440), 1.0).unwrap();
+        let hi = rect_from_slots(&slots, (94, 129), (0, 0, 2560, 1440), 1.5).unwrap();
+        assert_eq!(hi.1, 900 - scaled_px(TITLE_H, 1.5) - scaled_px(PANEL_EDGE, 1.5));
+        assert!(hi.1 < lo.1, "150 % card top must sit higher (taller header)");
+        assert_eq!(hi.0, 1800 - scaled_px(PANEL_PAD_X, 1.5));
+    }
+
+    #[test]
+    fn item_order_keeps_saved_positions_and_appends_newcomers() {
+        let items: Vec<SlotItem> = ["宙斯", "报告", "阿尔法", "设置"]
+            .iter()
+            .enumerate()
+            .map(|(i, name)| SlotItem { index: i as i32, label: name.to_string() })
+            .collect();
+        // Saved order puts 报告 first; 阿尔法 is new (appended, alphabetical
+        // among the unsaved); 设置 fell out of the saved list.
+        let saved = vec!["报告".to_string(), "宙斯".to_string(), "设置".to_string()];
+        let ordered = order_items_stably(&saved, &items);
+        let labels: Vec<&str> = ordered.iter().map(|i| i.label.as_str()).collect();
+        assert_eq!(labels, vec!["报告", "宙斯", "设置", "阿尔法"]);
+        // indices travel with their items (they key the virtual_items map).
+        assert_eq!(ordered[0].index, 1);
+        assert_eq!(ordered[3].index, 2);
+    }
+
+    #[test]
+    fn item_order_without_journal_falls_back_to_alphabetical() {
+        let items: Vec<SlotItem> = ["b", "A", "c"]
+            .iter()
+            .enumerate()
+            .map(|(i, name)| SlotItem { index: i as i32, label: name.to_string() })
+            .collect();
+        let ordered = order_items_stably(&[], &items);
+        let labels: Vec<&str> = ordered.iter().map(|i| i.label.as_str()).collect();
+        assert_eq!(labels, vec!["A", "b", "c"], "case-insensitive alphabetical");
+    }
+
+    #[test]
+    fn item_order_journal_parses_and_skips_malformed_lines() {
+        let parsed = parse_item_order("文件夹\t项目\n其他\t报告 v2\nbroken\n\t\n文档\t\n");
+        assert_eq!(
+            parsed,
+            vec![
+                ("文件夹".to_string(), "项目".to_string()),
+                ("其他".to_string(), "报告 v2".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn override_change_sets_replaces_and_clears() {
+        let base = vec![("旧".to_string(), "文档".to_string())];
+        // Set a new one, replace an existing one, clear one.
+        let pairs = apply_override_change(base.clone(), "报告", Some("其他"));
+        assert!(pairs.contains(&("报告".to_string(), "其他".to_string())));
+        let pairs = apply_override_change(pairs, "报告", Some("文档"));
+        assert!(!pairs.contains(&("报告".to_string(), "其他".to_string())));
+        assert!(pairs.contains(&("报告".to_string(), "文档".to_string())));
+        let pairs = apply_override_change(pairs, "报告", None);
+        assert!(!pairs.iter().any(|(l, _)| l == "报告"), "clear removes the entry");
+        let pairs = apply_override_change(pairs, "  ", Some("x"));
+        assert_eq!(pairs.len(), 1, "blank label is a no-op");
+    }
+
+    #[test]
+    fn keep_empty_emits_header_only_cards() {
+        let s = snap((22, 171), (150, 244), (2560, 1440));
+        let g = groups(&[("音乐", 0), ("文件夹", 4)]);
+        let panels = compute_panels(&g, &s, (0, 0, 2560, 1440), &opts(), true);
+        assert_eq!(panels.len(), 2, "empty card stays, populated card follows");
+        assert_eq!(panels[0].title, "音乐 · 0 项");
+        assert!(panels[0].slots_client.is_empty());
+        assert!(panels[0].indices.is_empty());
+        assert_eq!(panels[0].layout_key, "音乐#0");
+        // Header strip + one unused lattice cell, clipped to the monitor.
+        assert!(panels[0].rect_client.2 - panels[0].rect_client.0 >= MIN_PANEL_W);
+        // The populated card sits BELOW the empty one, no overlap.
+        assert!(panels[1].rect_client.1 >= panels[0].rect_client.3);
+        assert_eq!(panels[1].title, "文件夹 · 4 项");
+    }
+
+    #[test]
+    fn keep_empty_false_preserves_real_route_behaviour() {
+        let s = snap((22, 171), (150, 244), (2560, 1440));
+        let g = groups(&[("音乐", 0), ("文件夹", 4)]);
+        let panels = compute_panels(&g, &s, (0, 0, 2560, 1440), &opts(), false);
+        assert_eq!(
+            panels.len(),
+            1,
+            "real-icon route has no icons under an empty box: skip it"
+        );
+        assert_eq!(panels[0].group_title, "文件夹");
+    }
+
+    #[test]
+    fn empty_cards_advance_the_layout_cursor() {
+        let s = snap((22, 171), (150, 244), (2560, 1440));
+        // Two empty cards stack without sharing rows.
+        let g = groups(&[("A", 0), ("B", 0), ("C", 2)]);
+        let panels = compute_panels(&g, &s, (0, 0, 2560, 1440), &opts(), true);
+        assert_eq!(panels.len(), 3);
+        for (i, a) in panels.iter().enumerate() {
+            for (j, b) in panels.iter().enumerate() {
+                if i == j {
+                    continue;
+                }
+                let overlap = a.rect_client.0 < b.rect_client.2
+                    && b.rect_client.0 < a.rect_client.2
+                    && a.rect_client.1 < b.rect_client.3
+                    && b.rect_client.1 < a.rect_client.3;
+                assert!(!overlap, "empty card {i} overlaps card {j}");
+            }
+        }
+    }
+
+    #[test]
+    fn shrink_offset_walks_back_to_the_nearest_clear_spot() {
+        // Horizontal drop onto an occupied card: dominant axis steps first.
+        let cleared = shrink_offset_until_clear((3, 0), |c| c.0 > 1);
+        assert_eq!(cleared, (1, 0), "stops as soon as the spot is clear");
+        // Vertical drop: walks y back only.
+        let cleared = shrink_offset_until_clear((0, 5), |c| c.1 >= 2);
+        assert_eq!(cleared, (0, 1));
+        // Everything occupied → falls back to the base spot (always clear).
+        let cleared = shrink_offset_until_clear((4, 4), |_| true);
+        assert_eq!(cleared, (0, 0));
+        // Already clear → untouched.
+        let cleared = shrink_offset_until_clear((2, 3), |_| false);
+        assert_eq!(cleared, (2, 3));
     }
 
     #[test]
