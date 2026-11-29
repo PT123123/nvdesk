@@ -1,4 +1,4 @@
-#![cfg_attr(windows, windows_subsystem = "windows")]
+﻿#![cfg_attr(windows, windows_subsystem = "windows")]
 
 //! The nvdesk daemon: the long-lived backend. Tray, scheduler, image sources,
 //! rotation and the wallpaper backends live here; the main window runs in the
@@ -1770,6 +1770,16 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
     write_startup_stage(debug_requested, "init_tracing");
     nvdesk_core::logging::init(&config.log_level);
     log_config_warnings(&loaded_config.warnings);
+    // Rework guard: a previous virtual-card install may have left the icon
+    // layer hidden (SW_HIDE on the ListView). Real-icon mode must never
+    // inherit that stranded state — restore before arranging.
+    if config.organizer.enabled && !config.organizer.virtual_icons && !nvdesk_bridge::icons::icons_visible() {
+        info!("desktop icon layer was hidden by an earlier virtual-card install; restoring");
+        if let Err(error) = nvdesk_bridge::icons::set_icons_visible_hardway(true) {
+            warn!(error = %error, "hard icon restore failed; trying the shell toggle");
+            let _ = nvdesk_bridge::icons::set_icons_visible(true);
+        }
+    }
     // 桌面格子: real-icon arrangement is independent of the wallpaper mode —
     // applied eagerly here, on config reloads and from the tray toggle.
     apply_organizer_async(&config.organizer);
@@ -2202,6 +2212,7 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                 stop_renderer(&mut renderer, "ctrl-c shutdown").await;
                 terminate_engine_session(&mut video_renderer, "ctrl-c shutdown");
                 terminate_engine_session(&mut overlay_session, "ctrl-c shutdown");
+                    restore_icons_for_exit();
                 playlist_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
                 if let Some(handle) = ORGANIZER_JOIN_HANDLE.lock().expect("organizer join-handle lock").take() {
                     join_shutdown_thread("organizer", handle);
@@ -3115,6 +3126,7 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                         stop_renderer(&mut renderer, "tray exit").await;
                         terminate_engine_session(&mut video_renderer, "tray exit");
                         terminate_engine_session(&mut overlay_session, "tray exit");
+                    restore_icons_for_exit();
                         if let Some(handle) = ORGANIZER_JOIN_HANDLE.lock().expect("organizer join-handle lock").take() {
                             join_shutdown_thread("organizer", handle);
                         }
@@ -3132,6 +3144,7 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                         stop_renderer(&mut renderer, "tray event channel closed").await;
                         terminate_engine_session(&mut video_renderer, "tray channel closed");
                         terminate_engine_session(&mut overlay_session, "tray channel closed");
+                    restore_icons_for_exit();
                         if let Some(handle) = ORGANIZER_JOIN_HANDLE.lock().expect("organizer join-handle lock").take() {
                             join_shutdown_thread("organizer", handle);
                         }
@@ -3679,6 +3692,7 @@ static ORGANIZER_VIRTUAL_ITEMS: std::sync::Mutex<
 /// Last desktop-directory fingerprint (0 = not sampled yet). A change means
 /// files were added/removed while the virtual cards were on screen.
 #[cfg(windows)]
+static LAST_ICONS_VISIBLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 static LAST_DESKTOP_FINGERPRINT: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 /// JoinHandle for the nvdesk-shell-revive thread (spawned by watchdog).
@@ -3710,6 +3724,7 @@ fn organizer_group_specs(
                 .color
                 .map(|[r, g, b]| ((b as u32) << 16) | ((g as u32) << 8) | r as u32),
             enabled: group.enabled,
+            monitor: group.monitor,
         })
         .collect()
 }
@@ -3836,17 +3851,38 @@ fn apply_organizer_async(config: &nvdesk_core::config::OrganizerConfig) {
     }
     *ORGANIZER_CONFIG.lock().expect("organizer config lock") = Some(config.clone());
     ORGANIZER_SHELL.store(nvdesk_bridge::icons::shell_host_window(), Ordering::Relaxed);
-    let virtual_mode = config.virtual_icons;
+    // Route selection (rework): the REAL-icon route needs visible icons —
+    // the raised-desktop video session hides the icon layer, and Explorer
+    // refuses moves on a hidden ListView. While the icons are hidden the
+    // organizer automatically uses the virtual cards (the only thing that
+    // can render there); when they come back, the real route takes over
+    // with native interaction. `virtual_icons = true` forces virtual.
+    let virtual_mode = config.virtual_icons || !nvdesk_bridge::icons::icons_visible();
     let organize_handle = std::thread::Builder::new()
         .name("nvdesk-organize".into())
         .spawn(move || {
             let virtual_mode = virtual_mode;
             let result = if virtual_mode {
-                // ADR 0002 route A: self-drawn cards, real icons hidden,
-                // zero cross-process icon moves.
+                // ADR 0002 route A (fallback route, opt-in): self-drawn cards,
+                // real icons hidden, zero cross-process icon moves.
                 nvdesk_bridge::organizer::arrange_virtual(monitor, &groups, &options)
             } else {
-                nvdesk_bridge::organizer::arrange(monitor, &groups, &options)
+                // Rework default: REAL icons, arranged into per-monitor panel
+                // regions. Groups carry their own monitor (default primary).
+                let mut by_monitor: Vec<(u32, Vec<nvdesk_bridge::organizer::GroupSpec>)> = Vec::new();
+                for spec in &groups {
+                    let m = spec.monitor.unwrap_or(0);
+                    if let Some(entry) = by_monitor.iter_mut().find(|(mm, _)| *mm == m) {
+                        entry.1.push(spec.clone());
+                    } else {
+                        by_monitor.push((m, vec![spec.clone()]));
+                    }
+                }
+                if by_monitor.is_empty() {
+                    nvdesk_bridge::organizer::arrange(monitor, &groups, &options)
+                } else {
+                    nvdesk_bridge::organizer::arrange_multi(&by_monitor, &options)
+                }
             };
             // A newer request superseded this pass: its config/route is now
             // authoritative. Publishing our older geometry or virtual items
@@ -3895,6 +3931,27 @@ fn apply_organizer_async(config: &nvdesk_core::config::OrganizerConfig) {
         .expect("organizer join-handle lock") = Some(organize_handle);
 }
 
+/// Graceful-exit icon restore: the fallback virtual route hides the icon
+/// layer, and a stranded hidden desktop is the worst possible goodbye. The
+/// real-icon route never hides anything, so this is a no-op for it.
+#[cfg(windows)]
+fn restore_icons_for_exit() {
+    if nvdesk_bridge::icons::icons_visible() {
+        return;
+    }
+    let virtual_active = ORGANIZER_VIRTUAL_ITEMS
+        .lock()
+        .map(|items| items.is_some())
+        .unwrap_or(false);
+    if virtual_active {
+        info!("restoring the desktop icon layer on exit (virtual route had it hidden)");
+        if let Err(error) = nvdesk_bridge::icons::set_icons_visible_hardway(true) {
+            warn!(error = %error, "hard icon restore failed on exit");
+        }
+        let _ = nvdesk_bridge::icons::set_icons_visible(true);
+    }
+}
+
 /// 2s monitor-poll watchdog: re-bottom + repaint the panel window after
 /// display changes / Explorer restarts.
 #[cfg(windows)]
@@ -3907,6 +3964,18 @@ fn organizer_watchdog_tick() {
     else {
         return;
     };
+    // The raised-desktop video session hides and re-shows the icon layer.
+    // Both transitions re-apply the organizer: an arrange that ran while
+    // the icons were hidden had every move refused (Explorer rejects moves
+    // on a hidden ListView), and the route itself flips between real icons
+    // and virtual cards with visibility (see apply_organizer_async).
+    let icons_visible = nvdesk_bridge::icons::icons_visible();
+    let was_visible = LAST_ICONS_VISIBLE.swap(icons_visible, Ordering::Relaxed);
+    if was_visible != icons_visible && config.enabled {
+        info!(icons_visible, "desktop icon visibility changed; re-applying the organizer");
+        apply_organizer_async(&config);
+        return;
+    }
     // Explorer restarted (new DefView host): it re-flows every desktop icon,
     // so the panels must be measured and painted again.
     let shell = nvdesk_bridge::icons::shell_host_window();
@@ -3924,7 +3993,8 @@ fn organizer_watchdog_tick() {
     // Sample BEFORE the empty-layout early return: after deleting the last
     // desktop file there are no panels, but creating a new one must still be
     // noticed (otherwise the cards can never come back without a manual nudge).
-    if config.virtual_icons {
+    // Both routes: real mode re-arranges icons, virtual mode repaints cards.
+    {
         let roots = [
             nvdesk_core_dirs::desktop_dir().unwrap_or_default(),
             PathBuf::from(r"C:\Users\Public\Desktop"),
@@ -3932,16 +4002,21 @@ fn organizer_watchdog_tick() {
         let fingerprint = nvdesk_bridge::organizer::desktop_fingerprint(&roots);
         let previous = LAST_DESKTOP_FINGERPRINT.swap(fingerprint, Ordering::Relaxed);
         if previous != 0 && previous != fingerprint && !nvdesk_bridge::boxbg::is_interacting() {
-            info!(
-                previous,
-                fingerprint, "desktop files changed; rescanning virtual cards"
-            );
+            info!(previous, fingerprint, "desktop files changed; re-applying organizer");
             apply_organizer_async(&config);
             return;
         }
     }
     let panels = ORGANIZER_PANELS.lock().expect("panels lock").clone();
     if panels.is_empty() {
+        // Real route: an empty result while the icons are visible means the
+        // last arrange bailed (icon layer was hidden by the video session at
+        // the time). Retry — the icons are back, so the desktop can be
+        // organised now.
+        if !config.virtual_icons && nvdesk_bridge::icons::icons_visible() {
+            info!("organizer has no panels but icons are visible; re-applying");
+            apply_organizer_async(&config);
+        }
         return;
     }
     // Drag-to-regroup: an icon dropped inside another card permanently joins

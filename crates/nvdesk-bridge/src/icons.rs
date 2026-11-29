@@ -75,6 +75,10 @@ fn shell_host() -> Option<HWND> {
 /// The icons list view: `host → SHELLDLL_DefView → SysListView32("FolderView")`.
 fn icon_list() -> Option<HWND> {
     let host = shell_host()?;
+    list_in_host(host)
+}
+
+fn list_in_host(host: HWND) -> Option<HWND> {
     unsafe {
         let def_class = wide("SHELLDLL_DefView");
         let def = FindWindowExW(host, std::ptr::null_mut(), def_class.as_ptr(), std::ptr::null());
@@ -85,6 +89,154 @@ fn icon_list() -> Option<HWND> {
         let list_name = wide("FolderView");
         let list = FindWindowExW(def, std::ptr::null_mut(), list_class.as_ptr(), list_name.as_ptr());
         (!list.is_null()).then_some(list)
+    }
+}
+
+/// One desktop icon host (the rework's unit of arrangement): a top-level
+/// window (Progman, or a per-monitor WorkerW) owning a
+/// `SHELLDLL_DefView → SysListView32("FolderView")`, bound to its monitor.
+#[derive(Debug, Clone)]
+pub struct DesktopHost {
+    pub host: HWND,
+    pub list: HWND,
+    /// EnumDisplayMonitors order (1-based), matching the daemon's monitor
+    /// indexing convention (0 = primary).
+    pub monitor: u32,
+    pub dpi: u32,
+    pub rect: (i32, i32, i32, i32),
+}
+
+/// Enumerate every desktop icon host on the machine. Windows keeps one
+/// icon list view per monitor (each with its own lattice flow), so the
+/// organizer can arrange every screen independently. Hosts whose monitor
+/// cannot be determined are dropped; an empty result means "no shell".
+pub fn desktop_hosts() -> Vec<DesktopHost> {
+    use windows_sys::Win32::Foundation::LPARAM;
+    use windows_sys::Win32::Graphics::Gdi::{
+        EnumDisplayMonitors, GetMonitorInfoW, MONITORINFO,
+    };
+    use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect;
+
+    unsafe {
+        // Monitors in OS enumeration order.
+        let mut monitors: Vec<(windows_sys::Win32::Graphics::Gdi::HMONITOR, (i32, i32, i32, i32))> =
+            Vec::new();
+        unsafe extern "system" fn mon_cb(
+            hmon: windows_sys::Win32::Graphics::Gdi::HMONITOR,
+            _hdc: windows_sys::Win32::Graphics::Gdi::HDC,
+            _rc: *mut windows_sys::Win32::Foundation::RECT,
+            lp: LPARAM,
+        ) -> i32 {
+            let out = &mut *(lp as *mut Vec<(windows_sys::Win32::Graphics::Gdi::HMONITOR, (i32, i32, i32, i32))>);
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(hmon, &mut mi) != 0 {
+                out.push((
+                    hmon,
+                    (mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right, mi.rcMonitor.bottom),
+                ));
+            }
+            1
+        }
+        EnumDisplayMonitors(
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            Some(mon_cb),
+            &mut monitors as *mut _ as LPARAM,
+        );
+
+        // Candidate hosts: Progman first, then every top-level WorkerW.
+        let mut candidates: Vec<HWND> = Vec::new();
+        let progman_class = wide("Progman");
+        let progman = FindWindowW(progman_class.as_ptr(), std::ptr::null());
+        if !progman.is_null() {
+            candidates.push(progman);
+        }
+        struct Ctx {
+            found: Vec<HWND>,
+        }
+        unsafe extern "system" fn host_cb(hwnd: HWND, lparam: LPARAM) -> i32 {
+            let ctx = &mut *(lparam as *mut Ctx);
+            let mut cls = [0u16; 64];
+            let n = windows_sys::Win32::UI::WindowsAndMessaging::GetClassNameW(
+                hwnd,
+                cls.as_mut_ptr(),
+                64,
+            ) as usize;
+            let want: Vec<u16> = "WorkerW".encode_utf16().collect();
+            if n == want.len() && cls[..n] == want[..] {
+                ctx.found.push(hwnd);
+            }
+            1
+        }
+        let mut ctx = Ctx { found: Vec::new() };
+        windows_sys::Win32::UI::WindowsAndMessaging::EnumWindows(
+            Some(host_cb),
+            &mut ctx as *mut Ctx as LPARAM,
+        );
+        candidates.extend(ctx.found);
+
+        let mut out: Vec<DesktopHost> = Vec::new();
+        for host in candidates {
+            let Some(list) = list_in_host(host) else {
+                continue;
+            };
+            // Which monitor? The list view's own rect centre.
+            let mut rc: windows_sys::Win32::Foundation::RECT = std::mem::zeroed();
+            if GetWindowRect(list, &mut rc) == 0 {
+                continue;
+            }
+            let cx = (rc.left + rc.right) / 2;
+            let cy = (rc.top + rc.bottom) / 2;
+            let mut matched: Option<(usize, (i32, i32, i32, i32))> = None;
+            for (i, (_hmon, rect)) in monitors.iter().enumerate() {
+                if cx >= rect.0 && cx < rect.2 && cy >= rect.1 && cy < rect.3 {
+                    matched = Some((i, *rect));
+                    break;
+                }
+            }
+            // A list view can be sized to the whole virtual desktop (spanning
+            // monitors): fall back to the host rect centre, then to primary.
+            let (index, rect) = match matched {
+                Some(m) => m,
+                None => {
+                    let mut hr: windows_sys::Win32::Foundation::RECT = std::mem::zeroed();
+                    GetWindowRect(host, &mut hr);
+                    let (hx, hy) = ((hr.left + hr.right) / 2, (hr.top + hr.bottom) / 2);
+                    monitors
+                        .iter()
+                        .enumerate()
+                        .find(|(_, r)| hx >= r.1 .0 && hx < r.1 .2 && hy >= r.1 .1 && hy < r.1 .3)
+                        .map(|(i, r)| (i, r.1))
+                        .unwrap_or((0, monitors.first().map(|m| m.1).unwrap_or((0, 0, 0, 0))))
+                }
+            };
+            let mut dpi_x = 0u32;
+            let mut dpi_y = 0u32;
+            let dpi = if GetDpiForMonitor(
+                monitors[index].0 as *mut std::ffi::c_void,
+                MDT_EFFECTIVE_DPI,
+                &mut dpi_x,
+                &mut dpi_y,
+            ) == 0
+            {
+                dpi_x
+            } else {
+                96
+            };
+            out.push(DesktopHost {
+                host,
+                list,
+                monitor: (index + 1) as u32,
+                dpi,
+                rect,
+            });
+        }
+        out.sort_by_key(|h| h.monitor);
+        out
     }
 }
 
@@ -1011,6 +1163,12 @@ pub struct IconSnapshot {
 /// Pick the candidate whose lattice explains the most current positions.
 pub fn snapshot_icons() -> Result<IconSnapshot> {
     let list = icon_list().context("no desktop icon list view found")?;
+    snapshot_list(list)
+}
+
+/// One host's icon sweep (multi-monitor rework): everything [`snapshot_icons`]
+/// does, for an explicit list view.
+pub fn snapshot_list(list: HWND) -> Result<IconSnapshot> {
     let style = unsafe { GetWindowLongPtrW(list, GWL_STYLE) } as i32;
     if style & LVS_AUTOARRANGE != 0 {
         anyhow::bail!("auto-arrange is enabled (Explorer owns the grid)");
@@ -1078,6 +1236,11 @@ pub fn save_restore_point() -> Result<usize> {
 impl IconMover {
     pub fn open() -> Result<Self> {
         let list = icon_list().context("no desktop icon list view found")?;
+        Ok(Self { list, remote: RemoteProcess::for_window(list)? })
+    }
+
+    /// Mover bound to one host's list view (multi-monitor rework).
+    pub fn for_list(list: HWND) -> Result<Self> {
         Ok(Self { list, remote: RemoteProcess::for_window(list)? })
     }
 

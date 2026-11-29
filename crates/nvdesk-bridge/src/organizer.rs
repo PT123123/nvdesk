@@ -23,10 +23,10 @@ use crate::icons::{snapshot_icons, IconMover};
 use anyhow::{bail, Context, Result};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tracing::{info, warn};
 use windows_sys::Win32::Foundation::POINT;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+
 use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForSystem, MDT_EFFECTIVE_DPI};
 use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
 
@@ -121,6 +121,9 @@ pub struct GroupSpec {
     /// Accent colour as Windows COLORREF (`0x00BBGGRR`); `None` = glass white.
     pub color: Option<u32>,
     pub enabled: bool,
+    /// Target monitor (0 = primary, 1..N = EnumDisplayMonitors order);
+    /// `None` = primary. Only meaningful for the real-icon route.
+    pub monitor: Option<u32>,
 }
 
 impl GroupSpec {
@@ -1535,9 +1538,6 @@ fn unclaimed_virtual_items(
 /// a user drop. A counter, not a flag: a live drag may open while an arrange
 /// is still settling, and neither may release the other's hold.
 static ARRANGING: AtomicUsize = AtomicUsize::new(0);
-/// True once the left button was seen down since the last check: only a real
-/// user drag may rewrite card membership.
-static DRAG_SEEN: AtomicBool = AtomicBool::new(false);
 
 struct ArrangingGuard;
 
@@ -1706,9 +1706,6 @@ fn point_in(rect: (i32, i32, i32, i32), x: i32, y: i32) -> bool {
     x >= rect.0 && x < rect.2 && y >= rect.1 && y < rect.3
 }
 
-fn left_button_down() -> bool {
-    unsafe { GetAsyncKeyState(VK_LBUTTON as i32) as u16 & 0x8000 != 0 }
-}
 
 /// True when the mouse pointer is still at the icon — a real drop. Without
 /// this, any bulk move (Explorer's own sort, "图标整理") that happens to land
@@ -1721,30 +1718,48 @@ fn cursor_near(x: i32, y: i32) -> bool {
     (point.x - x).abs() <= 160 && (point.y - y).abs() <= 160
 }
 
+/// Last harvest snapshot (label → screen position) for change detection.
+static LAST_HARVEST: std::sync::Mutex<Option<HashMap<String, (i32, i32)>>> =
+    std::sync::Mutex::new(None);
+
 /// Watch the REAL icons for drags between cards: dropping an icon inside a
 /// different card makes that card its owner. Returns the new assignments so
 /// the caller can re-arrange.
+///
+/// Detection is a snapshot DIFF (rework): every watchdog tick compares the
+/// icon positions with the previous tick's; icons that moved more than a few
+/// pixels AND sit near the cursor are drop candidates. The old button-state
+/// dance missed any drag shorter than the poll interval.
 pub fn harvest_drag_moves(panels: &[Panel]) -> Vec<(String, String)> {
     if panels.is_empty() || ARRANGING.load(Ordering::Relaxed) > 0 {
-        return Vec::new();
-    }
-    if left_button_down() {
-        DRAG_SEEN.store(true, Ordering::Relaxed);
-        return Vec::new();
-    }
-    // A click alone changes no position; without a drag since the last check
-    // there is nothing to harvest.
-    if !DRAG_SEEN.swap(false, Ordering::Relaxed) {
         return Vec::new();
     }
     let Ok(snap) = snapshot_icons() else {
         return Vec::new();
     };
     let (ox, oy) = snap.client_origin_screen;
+    let current: HashMap<String, (i32, i32)> = snap
+        .icons
+        .iter()
+        .map(|icon| (icon.label.to_lowercase(), (icon.x + ox, icon.y + oy)))
+        .collect();
+    let previous = LAST_HARVEST
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .replace(current);
+    let Some(previous) = previous else {
+        return Vec::new(); // first sample: nothing to diff against
+    };
     let mut overrides = load_overrides();
     let mut changed = Vec::new();
     for icon in &snap.icons {
         let (x, y) = (icon.x + ox, icon.y + oy);
+        let Some(&(px, py)) = previous.get(&icon.label.to_lowercase()) else {
+            continue; // icon appeared since the last tick: not a drop
+        };
+        if (x - px).abs() < 8 && (y - py).abs() < 8 {
+            continue; // did not move
+        }
         if !cursor_near(x, y) {
             continue; // not the icon the user just dropped
         }
@@ -1793,12 +1808,33 @@ pub fn arrange(
     group_specs: &[GroupSpec],
     options: &OrganizerOptions,
 ) -> Result<OrganizeOutput> {
+    arrange_multi(&[(monitor, group_specs.to_vec())], options)
+}
+
+/// Multi-monitor arrange (rework): one snapshot and one classification, then
+/// per-monitor panel planning inside each target monitor's rect (all in the
+/// single desktop ListView's client space), then ONE dependency-ordered move
+/// pass. Groups are assigned to monitors by `GroupSpec.monitor`; an icon can
+/// be claimed by at most one group across all monitors.
+pub fn arrange_multi(
+    monitors: &[(u32, Vec<GroupSpec>)],
+    options: &OrganizerOptions,
+) -> Result<OrganizeOutput> {
     let _arranging = ArrangingGuard::acquire();
     // classification is label-stable across passes — compute once
     let first_snap = snapshot_icons().context("icon snapshot failed")?;
-    let mon = pick_monitor(monitor)?;
-    let mut options = options.clone();
-    options.scale = ui_scale_for_monitor(mon.handle);
+    // The raised-desktop video session hides the icon layer; Explorer then
+    // refuses every position change (measured 93/93 refused). Bail early —
+    // the daemon retries when the session ends and the icons come back.
+    if !crate::icons::icons_visible() {
+        info!("skipping arrange: the desktop icon layer is hidden (video session owns the desktop)");
+        return Ok(OrganizeOutput {
+            report: OrganizeReport { total: 0, moved: 0, panels: 0, unplaced: 0 },
+            panels: Vec::new(),
+            virtual_items: HashMap::new(),
+        });
+    }
+    let (cox, coy) = first_snap.client_origin_screen;
     // BOTH desktop roots: Public Desktop entries appear in Explorer's icon
     // list too, and without them a folder installed for all users is
     // classified from its bare label (no is_dir knowledge) — it landed in
@@ -1812,106 +1848,117 @@ pub fn arrange(
         }
     }
     let labels: Vec<String> = first_snap.icons.iter().map(|i| i.label.clone()).collect();
-    let cards = classify_labels(&labels, &scan, group_specs, &options);
-
-    // group movable icons per configured card (display order), skipping
-    // specials. Entries carry the ListView index — duplicate labels stay
-    // distinct. Disabled cards claim nothing, so their icons fall through to
-    // a later card (titles are user-editable).
-    let mut groups: Vec<PanelGroup> = Vec::new();
-    for (index, spec) in group_specs.iter().enumerate() {
-        if !spec.enabled {
-            continue;
-        }
-        let items: Vec<SlotItem> = first_snap
-            .icons
-            .iter()
-            .zip(&cards)
-            .filter(|(_, card)| **card == Some(index))
-            .map(|(icon, _)| SlotItem { index: icon.index, label: icon.label.clone() })
-            .collect();
-        if !items.is_empty() {
-            groups.push(PanelGroup { title: spec.title.as_str(), items, color: spec.color });
-        }
-    }
-    for group in &mut groups {
-        group.items.sort_by_key(|item| item.label.to_lowercase());
-    }
-
-    // Layout from the first snapshot. Targets are unique lattice cells, so
-    // the placement below only has to deal with cells that other icons still
-    // occupy — not with re-deriving the grid on every pass.
-    let (cox, coy) = first_snap.client_origin_screen;
-    let monitor_client = (mon.left - cox, mon.top - coy, mon.right - cox, mon.bottom - coy);
-    // Recorded for the live drag follower: between arrange passes it clamps
-    // its quick-move targets to the same on-monitor range.
-    *LAST_MONITOR_CLIENT.lock().unwrap_or_else(|e| e.into_inner()) = monitor_client;
-    let mut panels = compute_panels(&groups, &first_snap, monitor_client, &options, false);
-
-    // Drag-moved cards: shift their icon slots by the persisted cell offset so
-    // the real icons follow the glass card. Panel rects are re-derived from
-    // the moved slots below, so only the slots need adjusting here.
     let saved_offsets = load_offsets();
-    let mut moved_groups: HashSet<String> = HashSet::new();
-    if !saved_offsets.is_empty() {
-        let (sx, sy) = (first_snap.spacing.0.max(8), first_snap.spacing.1.max(8));
-        let (m_left, m_top, m_right, m_bottom) = monitor_client;
-        for panel in &mut panels {
-            // Offsets use the stable "组#块" key so split chunks drag
-            // independently AND survive a file-count change. Fall back to the
-            // old full-title key for offsets saved by earlier builds.
-            let Some(&(dc, dr)) = saved_offsets
-                .get(&panel.layout_key)
-                .or_else(|| saved_offsets.get(&panel.title))
-            else {
-                continue;
-            };
-            if dc == 0 && dr == 0 {
+    let spacing = (first_snap.spacing.0.max(8), first_snap.spacing.1.max(8));
+
+    struct Segment {
+        monitor_client: (i32, i32, i32, i32),
+        scale: f32,
+        panels: Vec<Panel>,
+        moved_groups: HashSet<String>,
+    }
+    let mut segments: Vec<Segment> = Vec::new();
+    let mut claimed_indices: HashSet<i32> = HashSet::new();
+
+    for (si, &(monitor_index, ref specs)) in monitors.iter().enumerate() {
+        let mon = pick_monitor(monitor_index)?;
+        let mut opts = options.clone();
+        opts.scale = ui_scale_for_monitor(mon.handle);
+        let cards = classify_labels(&labels, &scan, specs, &opts);
+
+        // group movable icons per configured card (display order), skipping
+        // specials. Entries carry the ListView index — duplicate labels stay
+        // distinct. An icon already claimed by an earlier monitor is skipped
+        // so overlapping configs cannot assign it twice.
+        let mut groups: Vec<PanelGroup> = Vec::new();
+        for (index, spec) in specs.iter().enumerate() {
+            if !spec.enabled {
                 continue;
             }
-            // Clamp the CELL shift, not the per-slot pixels: pixel clamps can
-            // compress the block and throw half the slots off the lattice,
-            // which Explorer re-snaps unpredictably. Shifting by whole cells
-            // keeps every slot lattice-exact and the card rigid.
-            let title_h = scaled_px(TITLE_H, options.scale);
-            let panel_edge = scaled_px(PANEL_EDGE, options.scale);
-            let extent = |pick: fn(&(i32, i32)) -> i32| {
-                let mut lo = i32::MAX;
-                let mut hi = i32::MIN;
-                for slot in &panel.slots_client {
-                    lo = lo.min(pick(slot));
-                    hi = hi.max(pick(slot));
+            let mut items: Vec<SlotItem> = Vec::new();
+            for (icon, card) in first_snap.icons.iter().zip(&cards) {
+                if *card == Some(index) && !claimed_indices.contains(&icon.index) {
+                    claimed_indices.insert(icon.index);
+                    items.push(SlotItem { index: icon.index, label: icon.label.clone() });
                 }
-                (lo, hi)
-            };
-            let (min_x, max_x) = extent(|s| s.0);
-            let (min_y, max_y) = extent(|s| s.1);
-            let max_left = if min_x > m_left { (min_x - m_left) / sx } else { 0 };
-            let max_right = if max_x <= m_right - sx { (m_right - sx - max_x) / sx } else { 0 };
-            let max_up = if min_y > m_top + title_h + panel_edge {
-                (min_y - m_top - title_h - panel_edge) / sy
-            } else {
-                0
-            };
-            let max_down = if max_y <= m_bottom - sy { (m_bottom - sy - max_y) / sy } else { 0 };
-            let (dc, dr) = (dc.clamp(-max_left, max_right), dr.clamp(-max_up, max_down));
-            if dc == 0 && dr == 0 {
-                continue;
             }
-            moved_groups.insert(panel.group_title.clone());
-            let (dx, dy) = (dc * sx, dr * sy);
-            for slot in &mut panel.slots_client {
-                slot.0 += dx;
-                slot.1 += dy;
+            if !items.is_empty() {
+                groups.push(PanelGroup { title: spec.title.as_str(), items, color: spec.color });
             }
         }
+        for group in &mut groups {
+            group.items.sort_by_key(|item| item.label.to_lowercase());
+        }
+
+        let monitor_client = (mon.left - cox, mon.top - coy, mon.right - cox, mon.bottom - coy);
+        if si == 0 {
+            // Kept for the (now unused) live-shift planner; harmless.
+            *LAST_MONITOR_CLIENT.lock().unwrap_or_else(|e| e.into_inner()) = monitor_client;
+        }
+        let mut panels = compute_panels(&groups, &first_snap, monitor_client, &opts, false);
+
+        // Drag-moved cards: shift their icon slots by the persisted cell
+        // offset so the real icons follow the glass card.
+        let mut moved_groups: HashSet<String> = HashSet::new();
+        if !saved_offsets.is_empty() {
+            let (sx, sy) = spacing;
+            let (m_left, m_top, m_right, m_bottom) = monitor_client;
+            for panel in &mut panels {
+                let Some(&(dc, dr)) = saved_offsets
+                    .get(&panel.layout_key)
+                    .or_else(|| saved_offsets.get(&panel.title))
+                else {
+                    continue;
+                };
+                if dc == 0 && dr == 0 {
+                    continue;
+                }
+                // Clamp the CELL shift, not the per-slot pixels: pixel clamps
+                // can compress the block and throw half the slots off the
+                // lattice, which Explorer re-snaps unpredictably.
+                let title_h = scaled_px(TITLE_H, opts.scale);
+                let panel_edge = scaled_px(PANEL_EDGE, opts.scale);
+                let extent = |pick: fn(&(i32, i32)) -> i32| {
+                    let mut lo = i32::MAX;
+                    let mut hi = i32::MIN;
+                    for slot in &panel.slots_client {
+                        lo = lo.min(pick(slot));
+                        hi = hi.max(pick(slot));
+                    }
+                    (lo, hi)
+                };
+                let (min_x, max_x) = extent(|s| s.0);
+                let (min_y, max_y) = extent(|s| s.1);
+                let max_left = if min_x > m_left { (min_x - m_left) / sx } else { 0 };
+                let max_right = if max_x <= m_right - sx { (m_right - sx - max_x) / sx } else { 0 };
+                let max_up = if min_y > m_top + title_h + panel_edge {
+                    (min_y - m_top - title_h - panel_edge) / sy
+                } else {
+                    0
+                };
+                let max_down = if max_y <= m_bottom - sy { (m_bottom - sy - max_y) / sy } else { 0 };
+                let (dc, dr) = (dc.clamp(-max_left, max_right), dr.clamp(-max_up, max_down));
+                if dc == 0 && dr == 0 {
+                    continue;
+                }
+                moved_groups.insert(panel.group_title.clone());
+                let (dx, dy) = (dc * sx, dr * sy);
+                for slot in &mut panel.slots_client {
+                    slot.0 += dx;
+                    slot.1 += dy;
+                }
+            }
+        }
+        segments.push(Segment { monitor_client, scale: opts.scale, panels, moved_groups });
     }
 
     // Cells of icons we will NOT move (shell specials such as 回收站/此电脑,
     // and overflow icons): computed BEFORE the resolver so a shoved card can
     // steer around them, and re-checked afterwards.
-    let assigned: HashSet<i32> =
-        panels.iter().flat_map(|p| p.indices.iter().copied()).collect();
+    let assigned: HashSet<i32> = segments
+        .iter()
+        .flat_map(|s| s.panels.iter().flat_map(|p| p.indices.iter().copied()))
+        .collect();
     let blocked: HashSet<(i32, i32)> = first_snap
         .icons
         .iter()
@@ -1919,39 +1966,62 @@ pub fn arrange(
         .map(|icon| (icon.x, icon.y))
         .collect();
 
-    // A dragged card must not land on another card's cells: the two glass
-    // boxes would overlap and the icons would fight for the same cell
-    // (Explorer refuses the second move, so the icons and the glass drift
-    // apart). The stationary cards are SHOVED out of the way now — the old
-    // behaviour dropped the dragged card's colliding slots, which stranded
-    // those icons outside their card: the user dragged, the glass moved, the
-    // icons stayed behind. Whatever no shove can clear still falls back to
-    // dropping the slots.
-    if !moved_groups.is_empty() {
-        let dropped = resolve_drag_collisions(
-            &mut panels,
-            &moved_groups,
-            &saved_offsets,
-            monitor_client,
-            (first_snap.spacing.0.max(8), first_snap.spacing.1.max(8)),
-            &blocked,
-            scaled_px(TITLE_H, options.scale),
-        );
-        if dropped > 0 {
-            info!(dropped, "dropped slots no shove could clear off a dragged card");
+    // Resolve dragged-card collisions per monitor, then derive each panel's
+    // rect from its PLANNED slot block (disjoint by construction).
+    let mut panels: Vec<Panel> = Vec::new();
+    for mut seg in segments {
+        if !seg.moved_groups.is_empty() {
+            let dropped = resolve_drag_collisions(
+                &mut seg.panels,
+                &seg.moved_groups,
+                &saved_offsets,
+                seg.monitor_client,
+                spacing,
+                &blocked,
+                scaled_px(TITLE_H, seg.scale),
+            );
+            if dropped > 0 {
+                info!(dropped, "dropped slots no shove could clear off a dragged card");
+            }
         }
-    }
-
-    // Slots already occupied by icons we will NOT move can never host a panel
-    // icon: Explorer snaps the move away from the occupied cell, which is
-    // what left stray icons at the screen top and stretched panel rects.
-    let dropped = drop_blocked_slots(&mut panels, &blocked);
-    if dropped > 0 {
-        info!(dropped, "organizer slots blocked by non-movable icons");
+        let dropped = drop_blocked_slots(&mut seg.panels, &blocked);
+        if dropped > 0 {
+            info!(dropped, "organizer slots blocked by non-movable icons");
+        }
+        let (fsx, fsy) = spacing;
+        for panel in &mut seg.panels {
+            let Some(rect) =
+                rect_from_slots(&panel.slots_client, (fsx, fsy), seg.monitor_client, seg.scale)
+            else {
+                continue;
+            };
+            panel.rect_client = rect;
+            panel.show_title = rect.1 > seg.monitor_client.1;
+        }
+        widen_panels(&mut seg.panels, seg.monitor_client, seg.scale);
+        for panel in &mut seg.panels {
+            panel.rect_screen = (
+                panel.rect_client.0 + cox,
+                panel.rect_client.1 + coy,
+                panel.rect_client.2 + cox,
+                panel.rect_client.3 + coy,
+            );
+        }
+        panels.extend(seg.panels);
     }
 
     // Stable per-icon targets: ListView index → lattice slot.
     let targets = plan_targets(&panels);
+    // Race guard: the video session can start between the snapshot and the
+    // moves (measured: every move refused while the layer is hidden).
+    if !targets.is_empty() && !crate::icons::icons_visible() {
+        info!("aborting arrange: the icon layer went hidden mid-pass");
+        return Ok(OrganizeOutput {
+            report: OrganizeReport { total: 0, moved: 0, panels: 0, unplaced: 0 },
+            panels: Vec::new(),
+            virtual_items: HashMap::new(),
+        });
+    }
     let previous = load_settle();
     let mut settle: Settle = HashMap::new();
     let mover = IconMover::open()?;
@@ -2058,7 +2128,6 @@ pub fn arrange(
     // landed. Only icons that stayed near the slot block count — a refused
     // icon must not stretch a panel across the screen.
     let final_snap = snapshot_icons().context("final icon snapshot failed")?;
-    let (fsx, fsy) = (final_snap.spacing.0.max(8), final_snap.spacing.1.max(8));
     let actual: HashMap<i32, (i32, i32)> =
         final_snap.icons.iter().map(|icon| (icon.index, (icon.x, icon.y))).collect();
     let mut moved_icons: HashSet<i32> = HashSet::new();
@@ -2082,33 +2151,6 @@ pub fn arrange(
         targets = targets.len(),
         "organizer placed icons (dependency order)"
     );
-
-    // The glass card follows its PLANNED slot block. The old version measured
-    // where the icons actually landed and grew the card to cover them, which
-    // let a neighbouring card's drifted icon stretch a card across the
-    // desktop — two glass boxes then crossed each other. The planned blocks
-    // are disjoint by construction, so the cards cannot overlap.
-    for panel in &mut panels {
-        let Some(rect) = rect_from_slots(&panel.slots_client, (fsx, fsy), monitor_client, options.scale)
-        else {
-            continue;
-        };
-        panel.rect_client = rect;
-        // The title strip needs room above the first icon row; when the card
-        // sits against the monitor's top edge there is none.
-        panel.show_title = rect.1 > monitor_client.1;
-    }
-    // A one-column card is too narrow for its title — widen it into the free
-    // space around it, never into a neighbour.
-    widen_panels(&mut panels, monitor_client, options.scale);
-    for panel in &mut panels {
-        panel.rect_screen = (
-            panel.rect_client.0 + cox,
-            panel.rect_client.1 + coy,
-            panel.rect_client.2 + cox,
-            panel.rect_client.3 + coy,
-        );
-    }
 
     let total = first_snap.icons.len();
     let placed = panels.iter().map(|p| p.indices.len()).sum::<usize>();
@@ -2743,6 +2785,7 @@ mod tests {
                 include: Vec::new(),
                 color: None,
                 enabled: true,
+                monitor: None,
             },
             GroupSpec {
                 title: "安装包".into(),
@@ -2751,6 +2794,7 @@ mod tests {
                 include: Vec::new(),
                 color: None,
                 enabled: true,
+                monitor: None,
             },
             GroupSpec {
                 title: "文件夹".into(),
@@ -2759,6 +2803,7 @@ mod tests {
                 include: Vec::new(),
                 color: None,
                 enabled: true,
+                monitor: None,
             },
             GroupSpec {
                 title: "其他".into(),
@@ -2767,6 +2812,7 @@ mod tests {
                 include: Vec::new(),
                 color: None,
                 enabled: true,
+                monitor: None,
             },
         ]
     }

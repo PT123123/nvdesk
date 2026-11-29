@@ -1,4 +1,4 @@
-import { Button, CheckBox, ComboBox, GroupBox, HorizontalBox, LineEdit, ListView, ScrollView, Spinner, SpinBox, Switch, VerticalBox } from "std-widgets.slint";
+﻿import { Button, CheckBox, ComboBox, GroupBox, HorizontalBox, LineEdit, ListView, ScrollView, Spinner, SpinBox, Switch, VerticalBox } from "std-widgets.slint";
 
 struct WallpaperCell {
     path: string,
@@ -660,6 +660,7 @@ export component NvdeskWindow inherits Window {
     in-out property <int> weather-font-scale: 1000;
     in-out property <int> weather-monitor: 0;
     in-out property <bool> organizer-enabled: false;
+    in-out property <bool> organizer-virtual: false;
     in-out property <int> organizer-monitor: 0;
     // Card fill opacity in percent and the "leave alone" list.
     in-out property <int> organizer-opacity: 20;
@@ -2373,6 +2374,11 @@ export component NvdeskWindow inherits Window {
                                         text: "启用桌面格子（把桌面文件按类型收进格子）";
                                         checked: root.organizer-enabled;
                                         toggled => { root.organizer-enabled = self.checked; }
+                                    }
+                                    CheckBox {
+                                        text: "自绘卡片模式（隐藏真实桌面图标，卡片自己画图标——旧版回退通道）";
+                                        checked: root.organizer-virtual;
+                                        toggled => { root.organizer-virtual = self.checked; }
                                     }
                                     HorizontalBox {
                                         spacing: 8px;

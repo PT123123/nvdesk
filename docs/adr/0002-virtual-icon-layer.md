@@ -289,3 +289,40 @@ MN_GETHMENU+GetMenuItemRect+真实点击代替；生产用户鼠标点击菜单�
 
 boxcount 新增 `panel`/`cell`/`rbtn`/`cardmenu`/`gpaint` 计数（env 门控），
 外部测试可从日志拿到真实面板与图标格矩形。
+
+## 11. 全面重做：真图标基座（2026-11-29）
+
+**背景**：第 8–10 轮的修补之后，用户仍判定组件「交互难用、布局乱、不稳定」。
+两份代码审计（真路线就绪度 + 虚拟路线耦合图）确认：三类痛点几乎全部来自
+虚拟路线的结构——交互全靠自造（自定义拖拽/菜单/重命名）、布局只支持单显示
+器且卡片会漂移、稳定性被「图标隐藏状态机」绑架（daemon 崩溃/退出不恢复图
+标、菜单焦点、shell 扩展崩溃）。真图标路线的骨架完整但自 1.3.12 起从未作为
+默认被认真做完。
+
+**决策（用户授权「全面重做」）**：基座翻转为真图标，虚拟路线保留为
+`organizer.virtual_icons = true` 的回退通道（默认 false）。
+
+**关键真机事实（先探测后设计）**：本机三屏只有 **1 个**桌面 ListView
+（挂在 200% 的 DISPLAY1 上，client 6960×2169 跨全部屏幕，94 个图标）——
+多显示器不是「每屏一个 ListView」，而是**一个 client 空间里的多块显示器
+矩形**。因此多显示器布局 = 同一快照、按目标显示器矩形分区布局（比逐 host
+设计更简单）。`icons.rs` 新增 `desktop_hosts()` 枚举（Progman + 各 WorkerW
+→ DefView → FolderView，带显示器矩形/DPI），`snapshot_list`/`IconMover::
+for_list` 参数化（旧签名保留 compat）。
+
+**实现要点**：
+- `organizer::arrange_multi(&[(monitor, Vec<GroupSpec>)])`：一次快照、一次
+  分类，逐显示器分段（compute_panels/offsets/推挤/blocked/矩形），合并为
+  一次依赖序移动 + settle。图标可被任一显示器上的分组认领（跨屏搬运）。
+- `DesktopGroupConfig.monitor`（HCL `groups[].monitor`，默认主显示器）；
+  设置 UI 加「自绘卡片模式」开关（virtual_icons）。
+- boxbg：真路线下玻璃拖拽**不再联动真图标**（旧「拖拽卡」根源）——松手提交
+  MoveCard，daemon 重排落位；孔洞穿透对真面板无条件生效。
+- harvest 改**快照 diff**：每 watchdog tick 对比位置，移动>8px 且光标附近
+  的图标即拖放候选（旧的按键状态机漏检短拖拽）。
+- 生命周期：启动守护（发现图标层被旧虚拟安装隐藏且当前非虚拟 → 自动恢复）；
+  三条优雅退出路径在虚拟路线激活时恢复图标层；真路线永不隐藏任何东西
+  （daemon 死亡桌面零残留）。
+- 轻量收敛：排列后重测偏离半格以上的目标重试（settle 既有）。
+
+**验证**：（见下方真机清单，逐项过。）
