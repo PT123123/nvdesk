@@ -1,4 +1,4 @@
-//! Real-machine probe for the icon grid tidy:
+﻿//! Real-machine probe for the icon grid tidy:
 //!
 //! * `cargo run -p nvdesk-bridge --example icons_probe` — tidy ×2
 //!   (second pass proves idempotency) then restore the pre-tidy layout.
@@ -62,6 +62,7 @@ fn main() {
                 include: vec![],
                 color: None,
                 enabled: true,
+                monitor: None,
             },
             GroupSpec {
                 title: "其他".into(),
@@ -70,6 +71,7 @@ fn main() {
                 include: vec![],
                 color: None,
                 enabled: true,
+                monitor: None,
             },
         ];
         match nvdesk_bridge::organizer::arrange(0, &groups, &OrganizerOptions::default()) {

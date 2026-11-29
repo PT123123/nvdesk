@@ -872,7 +872,7 @@ fn worker_loop(rx: std::sync::mpsc::Receiver<BgCmd>) {
                 guard.pending_anim = None;
             }
             let has_hold = !expired && pending.is_some();
-            let drag_card = drag.as_ref().map(|d| d.card);
+            let _drag_card = drag.as_ref().map(|d| d.card);
             let mut active = drag.clone().or(pending);
             // Release animation: while a hold is animating, override the
             // drawn delta with the ease-out interpolation toward the snapped
@@ -921,53 +921,12 @@ fn worker_loop(rx: std::sync::mpsc::Receiver<BgCmd>) {
                     unsafe { drag_repaint(&mut state, active) };
                     last_refresh = std::time::Instant::now();
                 }
-                // Carry the REAL icons along cell by cell on the follower
-                // thread (fire-and-forget; the arrange on release re-verifies
-                // everything). The parked drag watcher must not see these
-                // transient positions — the follower holds ARRANGING.
-                if let Some(card) = drag_card {
-                    let is_virtual = state
-                        .panels
-                        .get(card)
-                        .map(|p| state.items.contains_key(&p.title))
-                        .unwrap_or(false);
-                    if is_virtual {
-                        // ADR 0002 route A: virtual cards own their icons —
-                        // NOTHING may move the real desktop icons. The glass
-                        // still follows the pointer (smooth), the release
-                        // commits the cell offset via MoveCard as usual.
-                        state.live = None;
-                    } else {
-                        let (cw, ch) = state.panels.get(card).map(|p| p.cell).unwrap_or((75, 122));
-                        let (cells_x, cells_y) = (
-                            ((active.dx as f32 / cw.max(1) as f32).round() as i32),
-                            ((active.dy as f32 / ch.max(1) as f32).round() as i32),
-                        );
-                        let mut live = state.live.take();
-                        if live.is_none() {
-                            // Start tracking from the BASE plan (0,0) — exactly what
-                            // the follower thread assumes its icons sit at. Seeding
-                            // with the current cells instead would swallow the first
-                            // shift of a fast flick (first frame already >0 cells),
-                            // leaving the icons behind until the NEXT cell change.
-                            live = crate::organizer::begin_live_drag()
-                                .ok()
-                                .map(|handle| (handle, 0, 0));
-                        }
-                        if let Some((handle, from_x, from_y)) = &mut live {
-                            if (*from_x, *from_y) != (cells_x, cells_y) {
-                                if let Some(group) =
-                                    state.panels.get(card).map(|p| p.group_title.clone())
-                                {
-                                    handle.shift(&state.panels, &group, (cells_x, cells_y));
-                                }
-                                *from_x = cells_x;
-                                *from_y = cells_y;
-                            }
-                        }
-                        state.live = live;
-                    }
-                }
+                // Rework: the glass drag never moves the REAL icons live.
+                // Following them cross-process cell-by-cell was the old
+                // "dragging feels laggy" root cause; the release commits the
+                // cell offset (MoveCard) and the daemon's arrange re-places
+                // every icon on the lattice.
+                state.live = None;
                 state.last_active = Some(key);
                 was_dragging = true;
             } else {

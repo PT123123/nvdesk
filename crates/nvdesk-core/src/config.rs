@@ -1,4 +1,4 @@
-use crate::errors::Result;
+﻿use crate::errors::Result;
 use anyhow::{bail, Context};
 use serde::Deserialize;
 use std::fs;
@@ -405,9 +405,12 @@ struct RawDesktopGroup {
     /// Comma separated names that always join this card.
     include: Option<Lenient<String>>,
     enabled: Option<Lenient<bool>>,
+    /// Target monitor (1-based EnumDisplayMonitors order); omitted = primary.
+    monitor: Option<Lenient<u32>>,
     #[serde(flatten)]
     extra: hcl::Map<String, hcl::Value>,
 }
+
 
 #[derive(Debug, Clone, Deserialize)]
 struct RawNoteConfig {
@@ -813,9 +816,10 @@ pub struct OrganizerConfig {
     pub opacity: u8,
     /// Names/extensions the organizer must leave alone (`*.tmp`, `desktop.ini`).
     pub ignore: Vec<String>,
-    /// Virtual cards (ADR 0002 route A): the cards draw their own icons and
-    /// labels, the real desktop icon layer is hidden, and NO cross-process
-    /// icon moves happen at all. Default true.
+    /// Virtual cards (ADR 0002 route A, fallback route): the cards draw their
+    /// own icons and labels, the real desktop icon layer is hidden, and NO
+    /// cross-process icon moves happen at all. The rework default is FALSE —
+    /// real icons with native interaction; set true to go back.
     pub virtual_icons: bool,
 }
 
@@ -827,7 +831,7 @@ impl Default for OrganizerConfig {
             groups: default_desktop_groups(),
             opacity: 70,
             ignore: Vec::new(),
-            virtual_icons: true,
+            virtual_icons: false,
         }
     }
 }
@@ -857,6 +861,8 @@ pub struct DesktopGroupConfig {
     /// into a Fences box).
     pub include: Vec<String>,
     pub enabled: bool,
+    /// Target monitor (1-based EnumDisplayMonitors order); None = primary.
+    pub monitor: Option<u32>,
 }
 
 /// The cards a fresh config starts with — same categories the hard-coded
@@ -869,6 +875,7 @@ pub fn default_desktop_groups() -> Vec<DesktopGroupConfig> {
         color: Some(color),
         include: Vec::new(),
         enabled: true,
+        monitor: None,
     };
     vec![
         ext(
@@ -916,6 +923,7 @@ pub fn default_desktop_groups() -> Vec<DesktopGroupConfig> {
             color: Some([255, 180, 127]),
             include: Vec::new(),
             enabled: true,
+            monitor: None,
         },
         DesktopGroupConfig {
             title: "其他".to_string(),
@@ -924,6 +932,7 @@ pub fn default_desktop_groups() -> Vec<DesktopGroupConfig> {
             color: Some([216, 216, 224]),
             include: Vec::new(),
             enabled: true,
+            monitor: None,
         },
     ]
 }
@@ -2201,6 +2210,10 @@ fn parse_desktop_groups(
             Some(Lenient::Valid(enabled)) => enabled,
             _ => true,
         };
+        let monitor = match raw_group.monitor {
+            Some(Lenient::Valid(monitor)) => Some(monitor),
+            _ => None,
+        };
         groups.push(DesktopGroupConfig {
             title,
             kind,
@@ -2208,6 +2221,7 @@ fn parse_desktop_groups(
             color,
             include,
             enabled,
+            monitor,
         });
     }
     groups
@@ -2995,24 +3009,24 @@ image = {{
     }
 
     #[test]
-    fn organizer_virtual_icons_defaults_on_and_honours_false() {
+    fn organizer_virtual_icons_defaults_off_and_honours_true() {
         let tmp = tempdir().unwrap();
         let path = tmp.path().join("nvdesk.hcl");
 
         let cfg = parse_from_str("organizer = { enabled = true }\n", &path).unwrap();
         assert!(
-            cfg.organizer.virtual_icons,
-            "route A (virtual cards) is the default"
+            !cfg.organizer.virtual_icons,
+            "rework default: real icons (native interaction, no hidden layer)"
         );
 
         let cfg = parse_from_str(
-            "organizer = {\n  enabled = true\n  virtual_icons = false\n}\n",
+            "organizer = {\n  enabled = true\n  virtual_icons = true\n}\n",
             &path,
         )
         .unwrap();
         assert!(
-            !cfg.organizer.virtual_icons,
-            "HCL must be able to select real icons"
+            cfg.organizer.virtual_icons,
+            "HCL must be able to opt back into the virtual-card fallback route"
         );
     }
 

@@ -1,4 +1,4 @@
-//! Slint-based settings window (Windows only).
+﻿//! Slint-based settings window (Windows only).
 //!
 //! The tray "Settings" item previously handed the `.hcl` config file to the
 //! shell (`ShellExecuteW`), which on machines without an `.hcl` association
@@ -655,6 +655,7 @@ fn fill_ui_from_config(ui: &NvdeskWindow, config: &NvdeskConfig, config_path: &P
     ui.set_weather_font_scale(config.weather.font_scale as i32);
     ui.set_weather_monitor(config.weather.monitor as i32);
     ui.set_organizer_enabled(config.organizer.enabled);
+    ui.set_organizer_virtual(config.organizer.virtual_icons);
     ui.set_organizer_monitor(config.organizer.monitor as i32);
     ui.set_organizer_opacity(config.organizer.opacity as i32);
     ui.set_organizer_ignore(config.organizer.ignore.join(", ").into());
@@ -1295,6 +1296,7 @@ fn save_config_from_ui(
     set_in_object_number(weather, "monitor", ui.get_weather_monitor() as i64)?;
     let organizer = ensure_object(&mut root, "organizer")?;
     set_in_object_bool(organizer, "enabled", ui.get_organizer_enabled())?;
+    set_in_object_bool(organizer, "virtual_icons", ui.get_organizer_virtual())?;
     set_in_object_number(organizer, "monitor", ui.get_organizer_monitor() as i64)?;
     set_in_object_number(organizer, "opacity", ui.get_organizer_opacity() as i64)?;
     set_in_object_string(organizer, "ignore", &ui.get_organizer_ignore())?;

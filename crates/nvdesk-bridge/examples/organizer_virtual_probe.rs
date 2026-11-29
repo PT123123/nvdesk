@@ -1,4 +1,4 @@
-//! Virtual-arrange diagnostic: runs arrange_virtual with a minimal spec and
+﻿//! Virtual-arrange diagnostic: runs arrange_virtual with a minimal spec and
 //! prints the resulting panels/items so layout regressions are visible.
 
 #![cfg(windows)]
@@ -14,6 +14,7 @@ fn main() {
             include: Vec::new(),
             enabled: true,
             color: None,
+            monitor: None,
         },
         GroupSpec {
             title: "其他".into(),
@@ -22,6 +23,7 @@ fn main() {
             include: Vec::new(),
             enabled: true,
             color: None,
+            monitor: None,
         },
     ];
     let options = OrganizerOptions {
